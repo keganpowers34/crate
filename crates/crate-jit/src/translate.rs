@@ -2899,6 +2899,30 @@ mod tests {
     }
 
     #[test]
+    fn an_el0_block_goes_on_past_a_tbz_whose_cold_copy_is_far() {
+        let pc = 0x4000_0000u64;
+        let words = [
+            0xf940_0001, // ldr x1, [x0]
+            0x3618_0082, // tbz x2, #3, +16
+            0xf940_0403, // ldr x3, [x0, #8]
+            0xf940_0805, // ldr x5, [x0, #16]
+            0xd65f_03c0, // ret
+        ];
+        let ctx = Ctx {
+            el: 0,
+            ..block().ctx
+        };
+        let mut t = translate(ctx, pc, &words, 512, Spare::default());
+        if superblock_branches() > 0 {
+            assert_eq!(t.guest_len(), 5, "the block goes on past the TBZ");
+        }
+        // The group off x0 spans the TBZ, so its cold copy has one too, far
+        // from the taken way's tail after the block: it must still reach.
+        let base = 0x10_0000;
+        t.asm.finish_split(base, base + 0x8_0000);
+    }
+
+    #[test]
     fn copies_read_and_write_what_they_name() {
         let x = |r: u32| 1u32 << r;
         // add x1, x2, x3 ; add x1, x1, #1 ; movk x5, #1 ; bfi x1, x2, #4, #8
