@@ -58,7 +58,11 @@ fn cpus_racing_through_shared_code_all_compute_the_same() {
                     cpu.state.x[2] = 0;
                     cpu.state.pc = RAM;
                     cpu.state.pstate = 0b0101; // EL1h, MMU off
-                    assert_eq!(cpu.run(&mut cache), Stop::Brk(1), "thread {t} round {round}");
+                    assert_eq!(
+                        cpu.run(&mut cache),
+                        Stop::Brk(1),
+                        "thread {t} round {round}"
+                    );
                     assert_eq!(cpu.state.x[0], 3 * LOOPS, "thread {t} round {round}");
                     assert_eq!(cpu.state.x[2], LOOPS, "thread {t} round {round}");
                     // Now and then a page's code is invalidated, as by an IC

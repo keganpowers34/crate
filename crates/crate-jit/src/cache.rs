@@ -155,6 +155,8 @@ pub struct CodeCache {
     /// The shared code's generation for the page whose words are about to
     /// be translated (`reading_code`).
     read_gen: Option<(u64, u64)>,
+    /// The shared code's epoch this CPU's code last ran in.
+    sepoch: u64,
     /// Shared blocks this CPU looked up (statistics).
     pub shared_views: u64,
 }
@@ -198,8 +200,15 @@ pub struct SharedCode {
     published: AtomicU64,
     /// Guard slots handed out (stored before `published` moves).
     slots: std::sync::atomic::AtomicU32,
-    /// No more blocks fit.
+    /// No more blocks fit: new ones go to each CPU's cache until the space
+    /// is reclaimed.
     full: std::sync::atomic::AtomicBool,
+    /// Bumped when the region is to be emptied for reuse: a CPU that sees it
+    /// move forgets every shared block before it runs guest code again
+    /// (`CodeCache::entering`), and chains recorded before are not patched.
+    epoch: AtomicU64,
+    /// Times the region was emptied and reused (statistics).
+    pub reclaimed: AtomicU64,
     smp: Option<Arc<crate::smp::Smp>>,
     /// Per hash of a physical page, and for all pages, how many times their
     /// shared code was dropped: a block translated from words read before a
@@ -239,6 +248,12 @@ struct SharedInner {
     /// With `CRATE_JIT_SHARE_VERIFY=1`, the guest words each block was
     /// translated from, to compare with what a CPU reads when it takes it.
     guest: FastMap<BlockKey, Vec<u32>>,
+    /// Where blocks start, after the stubs.
+    stubs_end: usize,
+    /// The emptying asked for: the CPUs then running guest code, with their
+    /// generations. Once each has left it, none runs the old code again
+    /// before it has forgotten it, and the space is reused.
+    reclaim: Option<Vec<(usize, u64)>>,
 }
 
 /// The most guard slots: a CPU's table is at most 8 MiB.
@@ -270,8 +285,14 @@ impl SharedInner {
 impl SharedCode {
     /// Shared code in `region`, whose slow path calls `helper`, for the CPUs
     /// of `smp` (None: one thread only, as in tests).
-    pub fn new(region: JitRegion, helper: u64, fast: bool, smp: Option<Arc<crate::smp::Smp>>) -> Arc<Self> {
+    pub fn new(
+        region: JitRegion,
+        helper: u64,
+        fast: bool,
+        smp: Option<Arc<crate::smp::Smp>>,
+    ) -> Arc<Self> {
         let cache = CodeCache::with_region(region, helper, fast);
+        let stubs_end = cache.cursor;
         let base = cache.exec(0);
         let end = cache.exec(cache.capacity);
         Arc::new(SharedCode {
@@ -284,12 +305,16 @@ impl SharedCode {
                 next_slot: 0,
                 seq: 0,
                 guest: FastMap::default(),
+                stubs_end,
+                reclaim: None,
             }),
             base,
             end,
             published: AtomicU64::new(0),
             slots: Default::default(),
             full: Default::default(),
+            epoch: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
             smp,
             gens: (0..PAGE_GENS).map(|_| AtomicU64::new(0)).collect(),
             all_gen: AtomicU64::new(0),
@@ -348,11 +373,11 @@ impl SharedCode {
             self.stale.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if self.full.load(Ordering::Relaxed) {
+        if self.full.load(Ordering::Relaxed) && !self.reuse(&mut inner) {
             return None;
         }
         if inner.next_slot + MAX_BLOCK as u32 > MAX_GUARD_SLOTS {
-            self.full.store(true, Ordering::Relaxed);
+            self.retire(&mut inner);
             return None;
         }
         let inner = &mut *inner;
@@ -377,7 +402,7 @@ impl SharedCode {
         }
         let before = inner.cache.cursor;
         let Ok(entry) = inner.cache.install(key, block, None) else {
-            self.full.store(true, Ordering::Relaxed);
+            self.retire(inner);
             return None;
         };
         self.made.fetch_add(1, Ordering::Relaxed);
@@ -404,7 +429,12 @@ impl SharedCode {
             // all at or after where its code went.
             let start = (entry - self.base) as usize;
             debug_assert!(start >= before);
-            let offs: Vec<usize> = inner.cache.pages.get(&page).into_iter().flatten()
+            let offs: Vec<usize> = inner
+                .cache
+                .pages
+                .get(&page)
+                .into_iter()
+                .flatten()
                 .filter_map(|k| inner.cache.blocks.get(k).copied())
                 .filter(|&o| o >= start && o < inner.cache.cursor)
                 .collect();
@@ -415,13 +445,70 @@ impl SharedCode {
         Some(entry)
     }
 
-    /// Patches the direct chain at `site` (a branch in shared code) to the
-    /// shared block entered at `entry`, if every CPU may already run it.
-    fn chain(&self, site: u64, entry: u64) {
+    /// The region is full: forgets every block, so nothing new leads into
+    /// it, and asks every CPU to forget them too (`epoch`). The space is
+    /// reused once none can run the old code (`reuse`).
+    fn retire(&self, inner: &mut SharedInner) {
+        self.full.store(true, Ordering::Relaxed);
+        if inner.reclaim.is_some() {
+            return;
+        }
+        let c = &mut inner.cache;
+        c.blocks.clear();
+        c.pages.clear();
+        c.entry_pages.clear();
+        inner.sites.clear();
+        inner.entry_seq.clear();
+        inner.unsettled.clear();
+        inner.guest.clear();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        inner.reclaim = Some(self.smp.as_ref().map(|s| s.running()).unwrap_or_default());
+    }
+
+    /// Empties the region for new blocks if every CPU has left guest code
+    /// since it was retired: a CPU then enters only after seeing the new
+    /// epoch (the sequentially consistent order of its `Smp::enter` and the
+    /// epoch's increment), and forgets the old blocks before it runs any
+    /// code. Returns whether there is room again.
+    fn reuse(&self, inner: &mut SharedInner) -> bool {
+        let Some(running) = &inner.reclaim else {
+            return false;
+        };
+        if !self.smp.as_ref().is_none_or(|s| s.passed(running)) {
+            return false;
+        }
+        inner.reclaim = None;
+        let c = &mut inner.cache;
+        // The stubs stay where they are, unchanged.
+        c.cursor = inner.stubs_end;
+        c.cold = c.segment;
+        c.dirty.clear();
+        c.epoch += 1;
+        inner.next_slot = 0;
+        self.slots.store(0, Ordering::SeqCst);
+        inner.settled = inner.seq;
+        self.full.store(false, Ordering::Relaxed);
+        self.reclaimed.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The epoch translated code runs in (`CodeCache::entering`).
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Patches the direct chain at `site` (a branch in shared code that ran
+    /// in `epoch`) to the shared block entered at `entry`, if every CPU may
+    /// already run it.
+    fn chain(&self, site: u64, entry: u64, epoch: u64) {
         if !self.contains(entry) {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        if self.epoch.load(Ordering::Relaxed) != epoch {
+            // The site may lie in reused space by now.
+            return;
+        }
         let off = (entry - self.base) as usize;
         if !inner.cache.entry_pages.contains_key(&off) || !inner.settled(off, self.smp.as_deref()) {
             return;
@@ -438,11 +525,18 @@ impl SharedCode {
     /// block entered at `entry`, unless it already goes elsewhere or not
     /// every CPU may run the block yet. Returns the chain's slot and the
     /// physical page of the block when the branch goes there.
-    fn chain_guarded(&self, literal: u64, entry: u64) -> Option<(u32, u64)> {
-        if !self.contains(entry) || !self.contains(literal) || literal + 16 > self.end || literal & 7 != 0 {
+    fn chain_guarded(&self, literal: u64, entry: u64, epoch: u64) -> Option<(u32, u64)> {
+        if !self.contains(entry)
+            || !self.contains(literal)
+            || literal + 16 > self.end
+            || literal & 7 != 0
+        {
             return None;
         }
         let mut inner = self.inner.lock().unwrap();
+        if self.epoch.load(Ordering::Relaxed) != epoch {
+            return None;
+        }
         let base = self.base;
         let cursor = inner.cache.cursor as u64;
         // SAFETY: inside the region, a literal written before it was
@@ -451,7 +545,11 @@ impl SharedCode {
         let off = (entry - base) as usize;
         let page = *inner.cache.entry_pages.get(&off)?;
         let delta = entry.wrapping_sub(site) as i64;
-        if site < base || site >= base + cursor || !(-(1 << 27)..(1 << 27)).contains(&delta) || slot >= MAX_GUARD_SLOTS as u64 {
+        if site < base
+            || site >= base + cursor
+            || !(-(1 << 27)..(1 << 27)).contains(&delta)
+            || slot >= MAX_GUARD_SLOTS as u64
+        {
             return None;
         }
         match inner.sites.get(&site) {
@@ -753,6 +851,7 @@ impl CodeCache {
             guard_into: FastMap::default(),
             seen: 0,
             read_gen: None,
+            sepoch: 0,
             shared_views: 0,
         };
         cache.cold = cache.segment;
@@ -789,9 +888,24 @@ impl CodeCache {
     /// code (`Smp::enter`): if shared code was published since the last
     /// time, synchronizes this CPU's instruction fetch with it (ISB) and
     /// makes the guard table cover its slots. Returns the table's address.
+    ///
+    /// `Err` if the shared region was emptied for reuse since this CPU last
+    /// ran: it has now forgotten every shared block (its lookups and guard
+    /// keys), and must leave guest code, drop its jump caches' entries and
+    /// find its block again.
     #[inline]
-    pub fn entering(&mut self) -> Option<u64> {
-        let code = self.scode.as_ref()?;
+    pub fn entering(&mut self) -> Result<Option<u64>, ()> {
+        let Some(code) = self.scode.as_ref() else {
+            return Ok(None);
+        };
+        let epoch = code.epoch();
+        if epoch != self.sepoch {
+            self.sepoch = epoch;
+            self.views.clear();
+            self.view_pages.clear();
+            self.forget_shared_guards();
+            return Err(());
+        }
         let published = code.published.load(Ordering::SeqCst);
         if published != self.seen {
             self.seen = published;
@@ -802,7 +916,7 @@ impl CodeCache {
                 self.guard_table.resize(n, translate::NEVER_KEY);
             }
         }
-        Some(self.guard_table.as_ptr() as u64)
+        Ok(Some(self.guard_table.as_ptr() as u64))
     }
 
     /// Where the stubs are from the start of the region: caches with the
@@ -1191,7 +1305,12 @@ impl CodeCache {
     pub fn chain(&mut self, site: u64, epoch: u64, entry: u64) {
         if let Some(code) = &self.scode {
             if code.contains(site) {
-                code.chain(site, entry);
+                code.chain(site, entry, self.sepoch);
+                return;
+            }
+            if code.contains(entry) {
+                // Not from this CPU's own code into shared code: a chain
+                // into it must not outlive its space (see `entering`).
                 return;
             }
         }
@@ -1222,7 +1341,7 @@ impl CodeCache {
         if let Some(code) = &self.scode {
             if code.contains(literal) {
                 // Shared code: the branch is everyone's, the key this CPU's.
-                if let Some((slot, page)) = code.chain_guarded(literal, entry) {
+                if let Some((slot, page)) = code.chain_guarded(literal, entry, self.sepoch) {
                     let Some(k) = self.guard_table.get_mut(slot as usize) else {
                         return;
                     };
@@ -1332,17 +1451,18 @@ impl CodeCache {
                 viewed = true;
             }
         }
-        viewed | match self.pages.remove(&(pa >> 12)) {
-            Some(keys) => {
-                for k in keys {
-                    if let Some(off) = self.blocks.remove(&k) {
-                        self.entry_pages.remove(&off);
+        viewed
+            | match self.pages.remove(&(pa >> 12)) {
+                Some(keys) => {
+                    for k in keys {
+                        if let Some(off) = self.blocks.remove(&k) {
+                            self.entry_pages.remove(&off);
+                        }
                     }
+                    true
                 }
-                true
+                None => false,
             }
-            None => false,
-        }
     }
 
     /// Whether any block was translated from the 4 KiB physical page at `pa`.
@@ -1761,7 +1881,11 @@ mod tests {
         assert_eq!(code.usage().1, 2);
         let r = tr(&mut caches[1], after, pc + 12, &CODE[3..], 1);
         assert!(r > a && code.contains(r));
-        assert_eq!(code.made.load(Ordering::Relaxed), 1, "found, not translated");
+        assert_eq!(
+            code.made.load(Ordering::Relaxed),
+            1,
+            "found, not translated"
+        );
         // EL0 code and debug blocks are each CPU's own.
         let user = BlockKey {
             pa: 0x4000_1000,
@@ -1837,7 +1961,10 @@ mod tests {
         caches[1].reading_code(key.pa);
         code.invalidate_page(key.pa);
         let old = tr(&mut caches[1], key, 0x7000, &CODE, 1);
-        assert!(in_region(&caches[1], old), "CPU 1's own, dropped when it applies the drop");
+        assert!(
+            in_region(&caches[1], old),
+            "CPU 1's own, dropped when it applies the drop"
+        );
         assert_eq!(code.stale.load(Ordering::Relaxed), 1);
         let mut new = CODE;
         new[0] = 0x9100_0c00;
@@ -1847,23 +1974,70 @@ mod tests {
     }
 
     #[test]
-    fn a_full_shared_region_leaves_new_blocks_to_each_cpu() {
+    fn a_full_shared_region_is_reused_once_every_cpu_forgot_it() {
         let (code, mut caches) = shared_pair(64 << 10);
-        let mut private = 0;
+        for c in caches.iter_mut() {
+            assert_eq!(c.entering(), Ok(Some(c.guard_table.as_ptr() as u64)));
+        }
+        let key = |i: u64| BlockKey {
+            pa: 0x4000_0000 + (i << 12),
+            mode: 1,
+        };
+        let mut private = None;
+        let mut first = None;
         for i in 0..400u64 {
-            let key = BlockKey {
-                pa: 0x4000_0000 + (i << 12),
-                mode: 1,
-            };
-            let e = tr(&mut caches[0], key, i << 12, &CODE, 0);
+            let e = tr(&mut caches[0], key(i), i << 12, &CODE, 0);
+            if first.is_none() {
+                first = Some(e);
+                assert_eq!(tr(&mut caches[1], key(0), 0, &CODE, 1), e);
+            }
             if in_region(&caches[0], e) {
-                private += 1;
-            } else {
-                assert!(code.contains(e));
+                // The one that did not fit: CPU 0's own.
+                private = Some(i);
+                break;
             }
         }
-        assert!(private > 0 && code.made.load(Ordering::Relaxed) > 0);
-        assert!(code.full.load(Ordering::Relaxed));
+        let full_at = private.expect("the region filled");
+        assert_eq!(code.epoch(), 1, "every CPU is asked to forget it");
+        assert_eq!(code.usage().1, 0, "nothing new leads into it");
+        assert_eq!(
+            caches[1].lookup(&key(0)),
+            Some(first.unwrap()),
+            "until CPU 1 enters"
+        );
+        // A chain recorded while the old code ran is not patched.
+        let before = code.chains.load(Ordering::Relaxed);
+        caches[1].chain(first.unwrap() + 4, 0, first.unwrap());
+        assert_eq!(code.chains.load(Ordering::Relaxed), before);
+        // No CPU is in guest code (no machine): the next block reuses the
+        // space from its start.
+        let e = tr(
+            &mut caches[1],
+            key(full_at + 1),
+            (full_at + 1) << 12,
+            &CODE,
+            1,
+        );
+        assert_eq!(code.reclaimed.load(Ordering::Relaxed), 1);
+        assert_eq!(e, first.unwrap(), "the space is reused");
+        assert_eq!(
+            caches[1].entering(),
+            Err(()),
+            "CPU 1 must find its blocks again"
+        );
+        assert_eq!(caches[1].lookup(&key(0)), None);
+        assert!(caches[1].entering().is_ok());
+        assert_eq!(caches[0].entering(), Err(()));
+        assert_eq!(
+            tr(
+                &mut caches[0],
+                key(full_at + 1),
+                (full_at + 1) << 12,
+                &CODE,
+                0
+            ),
+            e
+        );
     }
 
     #[test]
@@ -1895,17 +2069,34 @@ mod tests {
         let literal = cold + 8 * i as u64;
         let site = words[i + 1];
         for c in caches.iter_mut() {
-            c.entering();
+            let _ = c.entering();
             assert!(c.guard_table.len() >= 1);
         }
         let k0 = 0x5000 ^ (3 << 48);
         caches[0].chain_guarded(literal, 0, t, k0);
         assert_eq!(caches[0].guard_table[0], k0);
-        assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY, "CPU 1's key is its own");
+        assert_eq!(
+            caches[1].guard_table[0],
+            translate::NEVER_KEY,
+            "CPU 1's key is its own"
+        );
         let word = unsafe { (site as *const u32).read() };
-        assert_eq!(word, b(t as i64 - site as i64), "the branch goes to the target");
+        assert_eq!(
+            word,
+            b(t as i64 - site as i64),
+            "the branch goes to the target"
+        );
         // Another target is refused: the branch is patched once.
-        let other = tr(&mut caches[1], BlockKey { pa: 0x4000_6000, mode: 1 }, 0x6000, &CODE, 1);
+        let other = tr(
+            &mut caches[1],
+            BlockKey {
+                pa: 0x4000_6000,
+                mode: 1,
+            },
+            0x6000,
+            &CODE,
+            1,
+        );
         caches[1].chain_guarded(literal, 0, other, 0x6000);
         assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY);
         assert_eq!(unsafe { (site as *const u32).read() }, word);

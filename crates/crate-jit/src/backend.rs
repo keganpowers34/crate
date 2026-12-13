@@ -18,8 +18,8 @@ use crate_core::board::Board;
 use crate_core::memory::GuestMemory;
 use crate_host::jit::JitRegion;
 
-pub use crate::cache::{CodeCache, SharedCode};
 use crate::cache::{BlockKey, FastHasher};
+pub use crate::cache::{CodeCache, SharedCode};
 use crate::mmu::{self, Access};
 use crate::smp::{Remote, Smp};
 use crate::state::{
@@ -202,6 +202,15 @@ impl SharedCode {
             None,
         ))
     }
+}
+
+/// The size of the shared code's region: `default`, or a smaller
+/// `CRATE_JIT_SHARED_MB` (for testing the reuse of a full region).
+fn shared_bytes(default: usize) -> usize {
+    std::env::var("CRATE_JIT_SHARED_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(default, |mb| (mb << 20).clamp(1 << 20, default))
 }
 
 /// Whether the environment turns the fast paths off (`CRATE_JIT_SLOW=1`), so
@@ -711,8 +720,13 @@ impl Cpu {
             self.state.page_va = self.state.pc & !0xfff;
             self.state.chain_site = 0;
             let epoch = cache.epoch();
-            if let Some(table) = cache.entering() {
-                self.state.guard_table = table;
+            match cache.entering() {
+                Ok(Some(table)) => self.state.guard_table = table,
+                Ok(None) => {}
+                Err(()) => {
+                    self.code_dropped();
+                    continue;
+                }
             }
             // SAFETY: the state is a stable heap box; the enter trampoline runs
             // the block at `target` and returns the exit code.
@@ -1443,8 +1457,16 @@ impl Cpu {
                 self.apply_remote(cache);
                 continue;
             }
-            if let Some(table) = cache.entering() {
-                self.state.guard_table = table;
+            match cache.entering() {
+                Ok(Some(table)) => self.state.guard_table = table,
+                Ok(None) => {}
+                Err(()) => {
+                    // The shared code was emptied: find the block again.
+                    smp.leave(self.cpu);
+                    self.code_dropped();
+                    chain = None;
+                    continue;
+                }
             }
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
@@ -2297,7 +2319,9 @@ impl Jit {
                     .map(|_| CodeCache::with_mode(*bytes, self.fast))
                     .collect::<crate_core::Result<Vec<_>>>()?;
                 let region = if shared {
-                    Some(JitRegion::new_dual((*bytes).min(crate::cache::MAX_REGION))?)
+                    Some(JitRegion::new_dual(shared_bytes(
+                        (*bytes).min(crate::cache::MAX_REGION),
+                    ))?)
                 } else {
                     None
                 };
@@ -2307,6 +2331,13 @@ impl Jit {
                 let parts = count + shared as usize;
                 let mut slices = region.clone().split(parts, crate::cache::MAX_REGION)?;
                 let scode = if shared { Some(slices.remove(0)) } else { None };
+                let scode = match scode {
+                    Some(s) if shared_bytes(s.len()) < s.len() => {
+                        // Only the start of the slice (testing).
+                        Some(Arc::new(s).split(1, shared_bytes(usize::MAX))?.remove(0))
+                    }
+                    s => s,
+                };
                 if slices[0].len() < MIN_CPU_REGION {
                     return Err(crate_core::Error::Jit(format!(
                         "{} KiB of code for each of {count} CPUs; each needs {} KiB",
@@ -2558,9 +2589,16 @@ impl Cpu {
                 c.jc_misses = self.state.jc_misses;
                 c.jc_lookups = self.state.jc_lookups;
                 let (scode, sblocks) = cache.shared_code().map_or((0, 0), |c| c.usage());
-                let scounts = cache.shared_code().map_or([0; 5], |c| {
-                    [&c.made, &c.refused, &c.stale, &c.chains, &c.stale_hits]
-                        .map(|n| n.load(Ordering::Relaxed))
+                let scounts = cache.shared_code().map_or([0; 6], |c| {
+                    [
+                        &c.made,
+                        &c.refused,
+                        &c.stale,
+                        &c.chains,
+                        &c.reclaimed,
+                        &c.stale_hits,
+                    ]
+                    .map(|n| n.load(Ordering::Relaxed))
                 });
                 eprintln!(
                     "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} scounts={:?} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
