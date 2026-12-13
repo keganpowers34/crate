@@ -191,7 +191,7 @@ impl Store {
 
 /// The most memory templates take. Code that one CPU alone runs leaves its
 /// templates here until their generation goes.
-const MAX_TEMPLATE_BYTES: usize = 8 << 20;
+const MAX_TEMPLATE_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct TemplateKey {
