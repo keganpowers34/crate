@@ -219,9 +219,25 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
     asm.emit(movz(true, 0, Exit::Branch as u32, 0));
     asm.emit(str_imm(2, 0, SP, offsets::EXIT));
     asm.b_abs(save);
+    // The return's lookup takes the PC from X30 (the guest's link register,
+    // which RET names nearly always): what leaves for the dispatcher from it
+    // first copies it to X16, where the exits expect it.
+    let kicked30 = asm.label();
+    let miss30 = asm.label();
+    asm.bind(kicked30);
+    asm.emit(mov(JUMP_REG, 30));
+    asm.b(kicked);
+    asm.bind(miss30);
+    asm.emit(mov(JUMP_REG, 30));
+    asm.b(miss);
     // A chain's lookup first records its site for the dispatcher, and on a
     // hit the entry and key it found.
     let lookup = |asm: &mut Asm, ret: bool, chain: bool| {
+        let (src, kicked, miss) = if ret {
+            (30, kicked30, miss30)
+        } else {
+            (JUMP_REG, kicked, miss)
+        };
         if chain {
             asm.emit(stp(15, XZR, SP, offsets::PENDING_SITE as i32));
         }
@@ -234,16 +250,16 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
         asm.cbnz(false, 17, kicked);
         // The target block computes guest addresses from its page; a miss
         // leaves for the dispatcher, which sets it again.
-        asm.emit(and_imm(true, 15, JUMP_REG, !0xfff));
+        asm.emit(and_imm(true, 15, src, !0xfff));
         asm.emit(str_imm(3, 15, SP, offsets::PAGE_VA));
         // The key: the PC, and for EL0 code the address space's context
         // number in the top bits.
         let key = if el == 0 {
             asm.emit(ldr_imm(3, 17, SP, offsets::jc_key(0)));
-            asm.emit(eor_reg(true, 17, 17, JUMP_REG, LSL, 0));
+            asm.emit(eor_reg(true, 17, 17, src, LSL, 0));
             17
         } else {
-            JUMP_REG
+            src
         };
         asm.emit(eor_reg(true, 15, key, key, LSR, crate::state::JC_FOLD));
         asm.emit(ubfx(15, 15, 2, crate::state::JC_BITS));
@@ -251,7 +267,7 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
         let off = offsets::jc(el);
         debug_assert_eq!(off & 0xfff, 0);
         asm.emit(add_imm(true, 15, 15, off >> 12, true));
-        // The tag goes where the key is not.
+        // The tag goes where the key is not (never X30, the guest's).
         let tag = if key == 17 { JUMP_REG } else { 17 };
         asm.emit(ldp(tag, 15, 15, 0));
         asm.emit(sub_reg(true, tag, tag, key));

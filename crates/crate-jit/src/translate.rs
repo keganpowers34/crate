@@ -2118,17 +2118,21 @@ impl Block {
             );
             return;
         }
+        let el = self.ctx.el.min(1) as usize;
+        // The return's lookup reads the PC from X30 itself; a RET that names
+        // another register takes the indirect branch's.
+        if ret && rn == 30 && link.is_none() {
+            self.sync();
+            self.asm.b_abs(self.ctx.stubs.jc_ret[el]);
+            self.terminated = true;
+            return;
+        }
         self.target_into_jump_reg(rn);
         if let Some(link) = link {
             emit::guest_va(&mut self.asm, 30, link, self.page << 12, 31);
         }
-        let el = self.ctx.el.min(1) as usize;
         let stubs = &self.ctx.stubs;
-        self.asm.b_abs(if ret {
-            stubs.jc_ret[el]
-        } else {
-            stubs.jc_for(el, pc)
-        });
+        self.asm.b_abs(stubs.jc_for(el, pc));
         self.terminated = true;
     }
 

@@ -316,11 +316,23 @@ has 32 copies of the stub, and a site branches to the one its guest address
 picks, so the CPU predicts each copy's indirect branch from the few sites
 that share it instead of one branch from all of them (a cold start of node
 took 8% fewer cycles).
+An EL0 block does not end at a conditional branch either (up to eight of
+them, `CRATE_JIT_SUPERBLOCK`): the code the branch falls through to is
+translated right after it, and the branch goes to a tail after the block's
+code that continues at the target as a block end would. Falling through then
+costs nothing, where it used to be a second branch, and a group of accesses
+may span the branch. A forward branch to the same page ends its tail in a
+chain followed by a marker (a UDF holding the distance back to the branch);
+when the dispatcher patches the chain it also points the conditional branch
+itself at the target block if that is within reach, so the taken way is a
+single branch too. The block's guest-instruction length covers everything it
+was translated from, so invalidation and template checks see all of it.
 Calls (BL, BLR) do not end a block: a call is a host BL to a tail that sets the
 link and goes to the target, and the code the call returns to is translated
 right after the BL, as an entry of the block of its own (the block for that
-PC from then on). A return's lookup, in a second stub per EL, jumps to the
-entry it finds with RET, and the CPU's return stack, filled by the host BL,
+PC from then on). A return's lookup, in a second stub per EL, reads the PC from X30 itself (no
+copy to X16 first; a RET naming another register takes the indirect
+branch's lookup), jumps to the entry it finds with RET, and the CPU's return stack, filled by the host BL,
 predicts it; a return was 38% of a compile's lookups, and through one shared
 indirect branch it was mostly mispredicted. EL0
 entries carry a per-CPU context number for the address space (ASID and TTBR0)
