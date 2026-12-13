@@ -370,10 +370,16 @@ retires the jump caches' context numbers sets the exit request, so the
 dispatcher forgets chain keys before more code runs. A jump-cache miss calls
 the helper too (with a null site), which finds an already translated block as
 the dispatcher would, fills the entry and enters it; it exits only to
-translate or for a fetch fault. A guarded chain's lookup goes there on a hit
-as well and the chain is patched at once: in long runs of translated code a
-later lookup would otherwise overwrite the record before the dispatcher saw
-it. EL0 jump-cache keys put a spread of the context number in bits 18..33,
+translate or for a fetch fault. A guarded chain's lookup that hits a block of
+the CPU's own region goes there as well and the chain is patched at once: in
+long runs of translated code a later lookup would otherwise overwrite the
+record before the dispatcher saw it. (Chains in the shared code, which often
+may not be patched yet, and chains into another region keep the record for
+the dispatcher: calling the helper at every pass of an unpatchable chain cost
+more than it saved.) The instruction-fetch translations the dispatcher and
+the helper look blocks up with are kept per EL and half of the address space:
+a context switch drops the lower half's only, and a TLBI of one address only
+its page's entry, unless a block mapping larger than a page may cover it. EL0 jump-cache keys put a spread of the context number in bits 18..33,
 which the index folds in, so a parent and its forked child, running the same
 code at the same addresses, do not evict each other's entries at every
 switch. `CRATE_JIT_FAST_EXC=0` turns the exception paths and lookups off,

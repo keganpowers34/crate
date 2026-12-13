@@ -439,7 +439,14 @@ struct FetchTlb {
     /// Per EL and entry: (page | 1 for valid, physical page, mapping size
     /// with `FETCH_GLOBAL` for a global mapping, generation).
     entries: Box<[[FetchEntry; 256]; 2]>,
-    generation: u32,
+    /// Per EL and half of the address space (by VA bit 55): the generation
+    /// its valid entries carry, so a context switch drops only the lower
+    /// half's and keeps the kernel's.
+    gens: [[u32; 2]; 2],
+    /// Per EL and half: some entry since the last generation came from a
+    /// mapping larger than 4 KiB, which entries of other pages share (a TLBI
+    /// of one address then drops the whole half).
+    large: [[bool; 2]; 2],
 }
 
 type FetchEntry = (u64, u64, u32, u32);
@@ -465,11 +472,21 @@ fn el0_jc_key(ctx: u16) -> u64 {
 const CONTEXTS: u16 = 0x8000;
 
 impl FetchTlb {
+    fn new() -> Self {
+        FetchTlb {
+            entries: Box::new([[(0, 0, 0, 0); 256]; 2]),
+            gens: [[1; 2]; 2],
+            large: [[false; 2]; 2],
+        }
+    }
+
     /// The physical address `va` fetches from, the log2 size of its mapping,
     /// and whether the mapping is global.
     fn lookup(&self, el: u32, va: u64) -> Option<(u64, u32, bool)> {
-        let e = &self.entries[el.min(1) as usize][((va >> 12) & 255) as usize];
-        (e.0 == (va >> 12 << 1 | 1) && e.3 == self.generation).then_some((
+        let el = el.min(1) as usize;
+        let e = &self.entries[el][((va >> 12) & 255) as usize];
+        let generation = self.gens[el][(va >> 55 & 1) as usize];
+        (e.0 == (va >> 12 << 1 | 1) && e.3 == generation).then_some((
             e.1 | (va & 0xfff),
             e.2 & !FETCH_GLOBAL,
             e.2 & FETCH_GLOBAL != 0,
@@ -477,17 +494,54 @@ impl FetchTlb {
     }
 
     fn insert(&mut self, el: u32, va: u64, t: &mmu::Translation) {
+        let el = el.min(1) as usize;
+        let half = (va >> 55 & 1) as usize;
         let size = t.size_shift | if t.global { FETCH_GLOBAL } else { 0 };
-        self.entries[el.min(1) as usize][((va >> 12) & 255) as usize] =
-            (va >> 12 << 1 | 1, t.pa & !0xfff, size, self.generation);
+        if t.size_shift > 12 {
+            self.large[el][half] = true;
+        }
+        self.entries[el][((va >> 12) & 255) as usize] =
+            (va >> 12 << 1 | 1, t.pa & !0xfff, size, self.gens[el][half]);
+    }
+
+    /// Drops the entries of one EL's half of the address space.
+    fn drop_half(&mut self, el: usize, half: usize) {
+        self.large[el][half] = false;
+        self.gens[el][half] = self.gens[el][half].wrapping_add(1);
+        if self.gens[el][half] == 0 {
+            // Wrapped: forget every entry of the EL for real.
+            self.entries[el].fill((0, 0, 0, 0));
+            self.gens[el][half] = 1;
+        }
     }
 
     fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            // Wrapped: forget every entry for real.
-            self.entries.iter_mut().for_each(|t| t.fill((0, 0, 0, 0)));
-            self.generation = 1;
+        for el in 0..2 {
+            for half in 0..2 {
+                self.drop_half(el, half);
+            }
+        }
+    }
+
+    /// Drops the lower half's entries (a change of address space).
+    fn clear_low(&mut self) {
+        self.drop_half(0, 0);
+        self.drop_half(1, 0);
+    }
+
+    /// Drops what may translate `va` (a TLBI of it): its page's entry, or
+    /// the whole half where a larger mapping may cover it.
+    fn forget(&mut self, va: u64) {
+        let half = (va >> 55 & 1) as usize;
+        for el in 0..2 {
+            if self.large[el][half] {
+                self.drop_half(el, half);
+            } else {
+                let e = &mut self.entries[el][((va >> 12) & 255) as usize];
+                if e.0 == (va >> 12 << 1 | 1) {
+                    e.0 = 0;
+                }
+            }
         }
     }
 }
@@ -663,10 +717,7 @@ impl Cpu {
             tlbs: TlbBook::new(),
             walk: mmu::WalkCache::default(),
             counters: Counters::default(),
-            fetch: FetchTlb {
-                entries: Box::new([[(0, 0, 0, 0); 256]; 2]),
-                generation: 1,
-            },
+            fetch: FetchTlb::new(),
             jc: JcBook {
                 filled: [Filled::new(), Filled::new()],
                 pages: [HashSet::default(), HashSet::default()],
@@ -988,7 +1039,7 @@ impl Cpu {
     /// and the chain is patched at once, as the dispatcher would after the
     /// run: in a long run of translated code a later lookup would overwrite
     /// the record and the chain would stay unpatched.
-    pub(crate) fn jc_lookup(&mut self) -> u64 {
+    pub(crate) fn jc_lookup(&mut self, chain_hit: bool) -> u64 {
         let pc = self.state.next_pc;
         if self.cache_ptr.is_null()
             || self.state.exc_slow != 0
@@ -1006,10 +1057,13 @@ impl Cpu {
             return 0;
         }
         let epoch = cache.epoch();
-        if self.state.pending_site != 0 && self.state.pending_host != 0 {
-            // A guarded chain's lookup hit: patch the chain now, as the
-            // dispatcher would after the run (a later lookup would overwrite
-            // the record), and go where it found.
+        if chain_hit {
+            // A guarded chain's lookup hit (in this CPU's own code): patch
+            // the chain now, as the dispatcher would after the run (a later
+            // lookup would overwrite the record), and go where it found.
+            if self.state.pending_site == 0 || self.state.pending_host == 0 {
+                return 0;
+            }
             let entry = self.state.pending_host;
             self.take_pending_chain(cache, epoch);
             cache.sync();
@@ -1039,8 +1093,12 @@ impl Cpu {
         };
         let el_i = el.min(1) as usize;
         self.jc_remember(el_i, pc, entry, size_shift, global);
-        let site = std::mem::take(&mut self.state.pending_site);
-        if site != 0 {
+        // A record with an entry is an earlier chain's hit (in shared code,
+        // or another region's block), left for the dispatcher; one without
+        // is this lookup's own, a chain's miss.
+        let site = self.state.pending_site;
+        if site != 0 && self.state.pending_host == 0 {
+            self.state.pending_site = 0;
             // A guarded chain's lookup missed: patch it to what was found,
             // with its guard's key (as `find_block` does).
             let key = pc ^ self.state.jc_key[el_i];
@@ -1200,7 +1258,7 @@ impl Cpu {
             self.tlbs.large[t][0].clear();
             self.tlbs.blocks[t][0].clear();
         }
-        self.fetch.clear();
+        self.fetch.clear_low();
         // The walk cache's lower-half entries are tagged with their table.
         if self.jc.el1_low {
             self.jc_flush(1);
@@ -1343,7 +1401,7 @@ impl Cpu {
                 self.tlb_drop(t, TlbList::Large(half), covers);
             }
         }
-        self.fetch.clear();
+        self.fetch.forget(va);
         if !leaf {
             self.walk.clear();
         }
@@ -3485,6 +3543,57 @@ mod tests {
         // SAFETY: kept alive by `smp`.
         let s = unsafe { &*(late as *const CpuState) };
         assert_eq!(s.exit_request().load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn the_fetch_tlb_keeps_the_kernel_across_a_switch_and_drops_one_page_for_a_tlbi() {
+        let page = |pa, size_shift| mmu::Translation {
+            pa,
+            writable: false,
+            page_shift: 12,
+            size_shift,
+            global: false,
+        };
+        let user = 0x0000_aaaa_0000_1000u64;
+        let kernel = 0xffff_8000_1000_0000u64;
+        let mut f = FetchTlb::new();
+        f.insert(0, user, &page(0x4000_1000, 12));
+        f.insert(0, user + 0x1000, &page(0x4000_5000, 12));
+        f.insert(1, kernel, &page(0x4100_0000, 21));
+        // A TLBI of one user page drops it alone.
+        f.forget(user);
+        assert_eq!(f.lookup(0, user), None);
+        assert_eq!(f.lookup(0, user + 0x1000).map(|t| t.0), Some(0x4000_5000));
+        assert!(f.lookup(1, kernel).is_some());
+        // A context switch drops the lower half and keeps the kernel's.
+        f.clear_low();
+        assert_eq!(f.lookup(0, user + 0x1000), None);
+        assert_eq!(f.lookup(1, kernel + 0x10).map(|t| t.0), Some(0x4100_0010));
+        // A TLBI inside a block drops every entry of its half.
+        f.insert(1, kernel + 0x1000, &page(0x4100_1000, 21));
+        f.forget(kernel + 0x5000);
+        assert_eq!(f.lookup(1, kernel), None);
+        assert_eq!(f.lookup(1, kernel + 0x1000), None);
+    }
+
+    #[test]
+    fn el0_jump_cache_keys_keep_tags_unique_and_spread_the_index() {
+        // Tags of (PC, context) pairs never collide: the top 16 bits hold
+        // the context, where PCs' own bits are all zeros or all ones.
+        let pcs = [0x0000_aaaa_bbbb_c000u64, 0xffff_8000_0001_0000, 0x40_0000];
+        let mut tags = std::collections::HashSet::new();
+        for ctx in [1u16, 2, 3, 0x7fff] {
+            assert_eq!(el0_jc_key(ctx) & 3, 0, "never NEVER_KEY");
+            for pc in pcs {
+                assert!(tags.insert(pc ^ el0_jc_key(ctx)));
+            }
+        }
+        // The same PC in two address spaces lands on different entries.
+        let pc = pcs[0];
+        assert_ne!(
+            JcEntry::index(pc ^ el0_jc_key(1)),
+            JcEntry::index(pc ^ el0_jc_key(2))
+        );
     }
 
     #[test]

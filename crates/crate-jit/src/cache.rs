@@ -113,6 +113,9 @@ pub struct CodeCache {
     helper: u64,
     /// Fast paths on in the code this cache makes.
     pub fast: bool,
+    /// Whether the jump-cache helper patches this region's guarded chains
+    /// on a lookup's hit (not for the shared code's region).
+    own_chains: bool,
     /// Bumped whenever the cache is emptied, so a chain site recorded before
     /// it is known to be gone.
     epoch: u64,
@@ -300,7 +303,7 @@ impl SharedCode {
         fast: bool,
         smp: Option<Arc<crate::smp::Smp>>,
     ) -> Arc<Self> {
-        let cache = CodeCache::with_region(region, helper, fast);
+        let cache = CodeCache::with_region_for(region, helper, fast, false);
         let stubs_end = cache.cursor;
         let base = cache.exec(0);
         let end = cache.exec(cache.capacity);
@@ -842,6 +845,13 @@ pub enum TranslateError {
 impl CodeCache {
     /// A cache in `region`, whose slow path calls `helper`.
     pub fn with_region(region: JitRegion, helper: u64, fast: bool) -> Self {
+        Self::with_region_for(region, helper, fast, true)
+    }
+
+    /// `with_region`; `own_chains` false for the shared code's region, whose
+    /// guarded chains the jump-cache helper does not patch from a hit (they
+    /// often cannot be patched yet, and would call it at every pass).
+    fn with_region_for(region: JitRegion, helper: u64, fast: bool, own_chains: bool) -> Self {
         let capacity = region.len().min(MAX_REGION);
         let mut cache = CodeCache {
             capacity,
@@ -874,6 +884,7 @@ impl CodeCache {
             read_gen: None,
             sepoch: 0,
             shared_views: 0,
+            own_chains,
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -996,6 +1007,13 @@ impl CodeCache {
             let mut asm = Asm::new();
             let base = self.exec(self.cursor);
             let lookups = crate::translate::fast_exceptions() && self.fast;
+            // A chain's lookup that hits calls the helper to patch the chain
+            // only when both ends are in this region's first 2^n bytes (a
+            // block's own region; a chain into shared code is never patched).
+            let own = (lookups && self.own_chains).then(|| {
+                let shift = usize::BITS - 1 - self.capacity.leading_zeros();
+                (self.exec(0), shift)
+            });
             let at = emit::jc_stubs(
                 &mut asm,
                 el,
@@ -1003,6 +1021,7 @@ impl CodeCache {
                 stats,
                 emit::JC_COPIES,
                 lookups.then_some(self.helper),
+                own,
             );
             self.place(asm);
             let el = el as usize;

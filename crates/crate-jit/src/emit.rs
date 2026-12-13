@@ -225,6 +225,7 @@ pub fn jc_stubs(
     stats: bool,
     copies: usize,
     helper: Option<u64>,
+    own: Option<(u64, u32)>,
 ) -> JcStubs {
     let miss = asm.label();
     let kicked = asm.label();
@@ -247,6 +248,9 @@ pub fn jc_stubs(
     let call = asm.label();
     if let Some(helper) = helper {
         let none = asm.label();
+        // The site the helper is called with: 0 for a miss, 1 for a chain's
+        // hit (see `mem::jit_mem`).
+        asm.emit(str_imm(3, XZR, SP, offsets::SLOW_SITE));
         asm.bind(call);
         asm.emit(str_imm(3, 0, SP, offsets::x(0)));
         asm.emit(str_imm(3, 30, SP, offsets::x(30)));
@@ -258,7 +262,6 @@ pub fn jc_stubs(
         asm.emit(mrs(0, NZCV));
         asm.emit(str_imm(3, 0, SP, offsets::NZCV));
         save_vectors(asm);
-        asm.emit(str_imm(3, XZR, SP, offsets::SLOW_SITE));
         call_rust(asm, helper, true);
         asm.cbz(true, 0, none);
         asm.emit(mov(15, 0));
@@ -299,15 +302,30 @@ pub fn jc_stubs(
     // A chain's lookup that hit, when a helper patches chains: the PC back in
     // X16 (for EL0 the tag replaced it; the key, in X17, has it), then the
     // call.
+    // Only for an entry in the region's own first 2^shift bytes (`own`): X15
+    // the entry, the key stored in PENDING_KEY, X17 free (EL0's key is in
+    // PENDING_KEY; EL1's tag compared equal), the flags the guest's.
     let chain_hit = asm.label();
-    if helper.is_some() {
+    if let (Some(_), Some((base, shift))) = (helper, own) {
+        let not_own = asm.label();
         asm.bind(chain_hit);
+        asm.mov_imm(17, base);
+        asm.emit(sub_reg(true, 17, 15, 17));
+        asm.emit(lsr_imm(17, 17, shift));
+        asm.cbnz(true, 17, not_own);
         if el == 0 {
             asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::jc_key(0)));
+            asm.emit(ldr_imm(3, 17, SP, offsets::PENDING_HOST + 8));
             asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
         }
         asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        asm.emit(movz(true, 17, 1, 0));
+        asm.emit(str_imm(3, 17, SP, offsets::SLOW_SITE));
         asm.b(call);
+        // Another region's block: go there, the record left for the
+        // dispatcher as before.
+        asm.bind(not_own);
+        asm.emit(br(15));
     }
     let lookup = |asm: &mut Asm, ret: bool, chain: bool| {
         if chain {
@@ -346,7 +364,7 @@ pub fn jc_stubs(
         asm.cbnz(true, tag, miss);
         if chain {
             asm.emit(stp(15, key, SP, offsets::PENDING_HOST as i32));
-            if helper.is_some() {
+            if helper.is_some() && own.is_some() {
                 asm.b(chain_hit);
                 return;
             }
