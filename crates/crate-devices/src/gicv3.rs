@@ -175,9 +175,41 @@ impl Cpu {
     }
 }
 
+/// The shared peripheral interrupts, with a note of whether any may be
+/// pending, so the search for the highest pending interrupt (several times
+/// for every interrupt a CPU takes, and whenever it looks) skips them while
+/// none is. Every change to one goes through `get_mut`, which sets the note;
+/// a search that finds none pending clears it.
+struct Spis {
+    irqs: Vec<Irq>,
+    maybe_pending: std::cell::Cell<bool>,
+}
+
+impl Spis {
+    fn new(count: usize) -> Self {
+        Spis {
+            irqs: vec![Irq::default(); count],
+            maybe_pending: std::cell::Cell::new(false),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.irqs.len()
+    }
+
+    fn get(&self, spi: usize) -> Option<&Irq> {
+        self.irqs.get(spi)
+    }
+
+    fn get_mut(&mut self, spi: usize) -> Option<&mut Irq> {
+        self.maybe_pending.set(true);
+        self.irqs.get_mut(spi)
+    }
+}
+
 struct State {
     ctlr: u32,
-    spis: Vec<Irq>,
+    spis: Spis,
     routes: Vec<u64>,
     cpus: Vec<Cpu>,
 }
@@ -235,9 +267,16 @@ impl State {
         for (intid, irq) in self.cpus[cpu].private.iter().enumerate() {
             consider(intid, irq);
         }
-        for (spi, irq) in self.spis.iter().enumerate() {
-            if candidate(irq) && self.routed_to(spi, cpu) {
-                consider(PRIVATE + spi, irq);
+        if self.spis.maybe_pending.get() {
+            let mut any = false;
+            for (spi, irq) in self.spis.irqs.iter().enumerate() {
+                any |= irq.pending();
+                if candidate(irq) && self.routed_to(spi, cpu) {
+                    consider(PRIVATE + spi, irq);
+                }
+            }
+            if !any {
+                self.spis.maybe_pending.set(false);
             }
         }
         best
@@ -338,7 +377,7 @@ impl GicV3 {
         Arc::new(GicV3 {
             state: Mutex::new(State {
                 ctlr: 0,
-                spis: vec![Irq::default(); spis],
+                spis: Spis::new(spis),
                 routes: vec![0; spis],
                 cpus: mpidrs.iter().map(|&m| Cpu::new(m)).collect(),
             }),
@@ -916,6 +955,36 @@ mod tests {
         assert_eq!(dist.read(0x0304, 4), 0);
         assert!(!gic.irq_pending(1));
         assert_eq!(gic.read_sysreg(1, ICC_IAR1_EL1), Some(SPURIOUS));
+    }
+
+    #[test]
+    fn spis_pended_after_a_search_that_found_none_are_seen() {
+        let (gic, _) = gic(1);
+        linux_init(&gic);
+        let dist = gic.distributor();
+        dist.write(0x0104, 4, 0b111);
+        // Nothing pending: the search notes that no SPI is.
+        assert!(!gic.irq_pending(0));
+        assert_eq!(gic.read_sysreg(0, ICC_HPPIR1_EL1), Some(SPURIOUS));
+        // Pended by SETSPI_NSR.
+        dist.write(0x0040, 4, 33);
+        assert!(gic.irq_pending(0));
+        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(33));
+        gic.write_sysreg(0, ICC_EOIR1_EL1, 33);
+        assert!(!gic.irq_pending(0));
+        // Pended by ISPENDR.
+        dist.write(0x0204, 4, 1 << 2);
+        assert!(gic.irq_pending(0));
+        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(34));
+        gic.write_sysreg(0, ICC_EOIR1_EL1, 34);
+        assert!(!gic.irq_pending(0));
+        // A line raised while the interrupt is disabled, then enabled.
+        dist.write(0x0184, 4, 1);
+        gic.set_spi(0, true);
+        assert!(!gic.irq_pending(0));
+        dist.write(0x0104, 4, 1);
+        assert!(gic.irq_pending(0));
+        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(32));
     }
 
     #[test]
