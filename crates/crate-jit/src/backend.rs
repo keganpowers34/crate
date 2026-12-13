@@ -278,6 +278,69 @@ pub(crate) struct TlbBook {
     /// none), so an invalidation of one address looks for the pieces of a
     /// block only among the entries the largest block around it could have.
     max_shift: [u8; 4],
+    /// The blocks the pieces in `large` came from, by TLB and half, so an
+    /// invalidation of an address no block covers (a page of vmalloc space,
+    /// a user page: almost every TLBI VAE1) skips the pieces altogether.
+    blocks: [[BlockSet; 2]; 4],
+}
+
+/// The distinct blocks (log2 of the size, VA >> size) entries were filled
+/// from since the list of their pieces was last emptied.
+#[derive(Default)]
+struct BlockSet {
+    /// Each block as `size << 56 | VA >> size`.
+    set: HashSet<u64, BuildHasherDefault<FastHasher>>,
+    /// Bit n set: some block of 2^n bytes is in `set`.
+    shifts: u64,
+    /// Some entry came from no translation at all (the MMU off): it covers
+    /// every address.
+    all: bool,
+    /// The last block added, which most fills repeat.
+    last: u64,
+}
+
+impl BlockSet {
+    fn key(shift: u32, va: u64) -> u64 {
+        (shift as u64) << 56 | va >> shift
+    }
+
+    fn add(&mut self, shift: u32, va: u64) {
+        if shift >= 64 {
+            self.all = true;
+            return;
+        }
+        let key = Self::key(shift, va);
+        if key != self.last {
+            self.last = key;
+            self.set.insert(key);
+            self.shifts |= 1 << shift;
+        }
+    }
+
+    /// Whether a block some entry came from may hold `va`.
+    fn may_cover(&self, va: u64) -> bool {
+        if self.all {
+            return true;
+        }
+        let mut shifts = self.shifts;
+        while shifts != 0 {
+            let shift = shifts.trailing_zeros();
+            if self.set.contains(&Self::key(shift, va)) {
+                return true;
+            }
+            shifts &= shifts - 1;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        if !self.set.is_empty() {
+            self.set.clear();
+        }
+        self.shifts = 0;
+        self.all = false;
+        self.last = 0;
+    }
 }
 
 const META_NG: u8 = 1 << 7;
@@ -298,6 +361,7 @@ impl TlbBook {
             ng_high: [false; 4],
             shared: [false; 4],
             max_shift: [0; 4],
+            blocks: Default::default(),
         }
     }
 
@@ -318,6 +382,7 @@ impl TlbBook {
         // pieces of the page a TLBI names).
         if shift as u32 > mmu::PAGE_MAX_SHIFT {
             self.large[tlb][high as usize].push(i);
+            self.blocks[tlb][high as usize].add(shift as u32, va);
             self.max_shift[tlb] = self.max_shift[tlb].max(shift);
         }
     }
@@ -327,6 +392,8 @@ impl TlbBook {
         self.low[tlb].clear();
         self.large[tlb][0].clear();
         self.large[tlb][1].clear();
+        self.blocks[tlb][0].clear();
+        self.blocks[tlb][1].clear();
         self.ng_high[tlb] = false;
         self.shared[tlb] = false;
         self.max_shift[tlb] = 0;
@@ -972,6 +1039,7 @@ impl Cpu {
             self.tlb_drop(t, TlbList::Low, |tag, _| tag >> (55 - 12) & 1 == 0);
             self.tlbs.low[t].clear();
             self.tlbs.large[t][0].clear();
+            self.tlbs.blocks[t][0].clear();
         }
         self.fetch.clear();
         self.walk.clear();
@@ -1082,6 +1150,9 @@ impl Cpu {
                 if self.state.tlb[t].entries[i].tag == piece >> TLB_SHIFT {
                     self.state.tlb[t].entries[i].tag = TLB_INVALID;
                 }
+            }
+            if !self.tlbs.blocks[t][half].may_cover(va) {
+                continue; // no piece of a block can hold `va`
             }
             let covers = |tag: u64, meta: u8| {
                 let shift = (meta & !META_NG) as u32;
@@ -2801,6 +2872,40 @@ mod tests {
         cpu.flush_va(block + 0x5123, None);
         assert!((0..512).all(|p| !holds(&cpu, t, block + (p << 12))));
         assert!(holds(&cpu, t, other));
+    }
+
+    #[test]
+    fn a_tlbi_outside_every_block_keeps_their_pieces_and_one_inside_drops_them() {
+        let (mut cpu, _, _, _) = two_page_cpu();
+        let t = tlb_index(1, TlbKind::Load);
+        let block = 0xffff_0000_4020_0000u64;
+        for p in 0..8 {
+            put(&mut cpu, t, block + (p << 12), 21, true);
+        }
+        // A 1 GiB block elsewhere, and a page of vmalloc space.
+        let gig = 0xffff_0001_0000_0000u64;
+        put(&mut cpu, t, gig + 0x1234_5000, 30, true);
+        let page = 0xffff_8000_0123_4000u64;
+        put(&mut cpu, t, page, 12, true);
+        cpu.flush_va(page, None);
+        assert!(!holds(&cpu, t, page));
+        for p in 0..8 {
+            assert!(holds(&cpu, t, block + (p << 12)), "a piece no TLBI reached");
+        }
+        assert!(holds(&cpu, t, gig + 0x1234_5000));
+        // Any address inside the 2 MiB block drops every piece of it.
+        cpu.flush_va(block + 0x1f_f000, None);
+        for p in 0..8 {
+            assert!(!holds(&cpu, t, block + (p << 12)));
+        }
+        assert!(holds(&cpu, t, gig + 0x1234_5000));
+        cpu.flush_va(gig + 0x3fff_f000, None);
+        assert!(!holds(&cpu, t, gig + 0x1234_5000));
+        // After the TLB is emptied the blocks are forgotten as well.
+        cpu.tlb_empty(t);
+        put(&mut cpu, t, block, 21, true);
+        cpu.flush_va(gig, None);
+        assert!(holds(&cpu, t, block));
     }
 
     #[test]
