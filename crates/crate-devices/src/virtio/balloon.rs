@@ -109,7 +109,10 @@ impl BalloonControl {
         if self.shared.target.swap(pages, Ordering::AcqRel) == pages {
             return;
         }
-        debug!("virtio-balloon: target {} MiB", (pages as u64 * PAGE_SIZE) >> 20);
+        debug!(
+            "virtio-balloon: target {} MiB",
+            (pages as u64 * PAGE_SIZE) >> 20
+        );
         if let Some(interrupt) = &*self.shared.interrupt.lock().unwrap() {
             interrupt.signal_config();
         }
@@ -137,7 +140,12 @@ struct Inflated {
 
 impl Inflated {
     fn new(memory: &GuestMemory) -> Self {
-        let base = memory.regions().iter().map(|r| r.guest_base()).min().unwrap_or(0);
+        let base = memory
+            .regions()
+            .iter()
+            .map(|r| r.guest_base())
+            .min()
+            .unwrap_or(0);
         let end = memory
             .regions()
             .iter()
@@ -258,7 +266,10 @@ impl Active {
                 break;
             }
             used = true;
-            let granule = self.memory.discard_granule(self.inflated.base).max(PAGE_SIZE);
+            let granule = self
+                .memory
+                .discard_granule(self.inflated.base)
+                .max(PAGE_SIZE);
             let mut bad = 0;
             for addr in page_addresses(&bytes) {
                 if self.memory.host_range(addr, PAGE_SIZE).is_err() {
@@ -281,7 +292,11 @@ impl Active {
                 warn!("virtio-balloon: {bad} page numbers outside guest RAM ignored");
             }
         }
-        let queue = if inflate { &self.inflate } else { &self.deflate };
+        let queue = if inflate {
+            &self.inflate
+        } else {
+            &self.deflate
+        };
         if used && queue.needs_interrupt() {
             self.interrupt.signal_used();
         }
@@ -398,8 +413,8 @@ impl VirtioDevice for Balloon {
 
 #[cfg(test)]
 mod tests {
-    use super::super::queue::testing::*;
     use super::super::queue::QueueConfig;
+    use super::super::queue::testing::*;
     use super::*;
     use crate_core::irq::{IrqLine, LevelRecorder};
 
@@ -481,7 +496,11 @@ mod tests {
         r.dev.write_config(4, &100u32.to_le_bytes());
         r.dev.write_config(0, &7u32.to_le_bytes());
         r.dev.read_config(0, &mut c);
-        assert_eq!(u32::from_le_bytes(c[0..4].try_into().unwrap()), 128, "num_pages is the host's");
+        assert_eq!(
+            u32::from_le_bytes(c[0..4].try_into().unwrap()),
+            128,
+            "num_pages is the host's"
+        );
         assert_eq!(u32::from_le_bytes(c[4..8].try_into().unwrap()), 100);
         control.set_target(u64::MAX);
         assert_eq!(control.stats().target_pages, 0x100, "no more than RAM");
@@ -513,11 +532,11 @@ mod tests {
         let mut r = rig(F_VERSION_1 | F_REPORTING);
         r.memory.fill(POOL, 0x4_0000, 0xee).unwrap();
         r.drivers[2].offer(&[
-            (0x1000, 0x1000, true),                    // below RAM
-            (RAM_BASE + 0xf_f000, 0x2000, true),       // runs off the end
-            (u64::MAX - 0xfff, 0x1000, true),          // wraps
-            (POOL + 0x800, 0x1000, true),              // no whole page in it
-            (POOL + 0x2000, u32::MAX, true),           // far too long
+            (0x1000, 0x1000, true),              // below RAM
+            (RAM_BASE + 0xf_f000, 0x2000, true), // runs off the end
+            (u64::MAX - 0xfff, 0x1000, true),    // wraps
+            (POOL + 0x800, 0x1000, true),        // no whole page in it
+            (POOL + 0x2000, u32::MAX, true),     // far too long
         ]);
         r.dev.notify(REPORTING);
         assert_eq!(r.drivers[2].take_used(), Some((0, 0)), "still completed");
@@ -546,7 +565,13 @@ mod tests {
         let list = pfns(
             &r,
             POOL + 0x3_f000,
-            &[POOL, POOL + 0x5000, 0x2000, 0xffff_f000 << 12, RAM_BASE + 0x10_0000],
+            &[
+                POOL,
+                POOL + 0x5000,
+                0x2000,
+                0xffff_f000 << 12,
+                RAM_BASE + 0x10_0000,
+            ],
         );
         r.drivers[0].offer(&[(list.0, list.1, false)]);
         r.dev.notify(INFLATE);

@@ -202,7 +202,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
                         Some((mib.parse::<u64>().ok()?, secs.parse::<f64>().ok()?))
                     });
                     args.balloon_targets.push(
-                        parsed.ok_or_else(|| format!("--balloon-target: {step} is not MIB@SECS"))?,
+                        parsed
+                            .ok_or_else(|| format!("--balloon-target: {step} is not MIB@SECS"))?,
                     );
                 }
                 args.balloon = true;
@@ -553,7 +554,9 @@ fn balloon_thread(
         if wake.is_infinite() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_secs_f64((wake - now).clamp(0.01, 1.0)));
+        std::thread::sleep(std::time::Duration::from_secs_f64(
+            (wake - now).clamp(0.01, 1.0),
+        ));
     }
 }
 

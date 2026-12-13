@@ -283,10 +283,7 @@ impl GuestMemory {
             return Ok(0);
         }
         Ok(
-            if region
-                .block
-                .discard(start as usize, (end - start) as usize)
-            {
+            if region.block.discard(start as usize, (end - start) as usize) {
                 end - start
             } else {
                 0

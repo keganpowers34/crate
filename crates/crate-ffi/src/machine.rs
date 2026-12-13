@@ -537,7 +537,10 @@ pub struct BalloonStats {
 ///
 /// `machine` is NULL or a live machine.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn crate_machine_set_balloon_target(machine: *mut Machine, bytes: u64) -> Status {
+pub unsafe extern "C" fn crate_machine_set_balloon_target(
+    machine: *mut Machine,
+    bytes: u64,
+) -> Status {
     guarded(|| {
         // SAFETY: the caller's contract.
         let m = match unsafe { machine_ref(machine) } {
