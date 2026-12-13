@@ -150,6 +150,9 @@ pub struct CodeCache {
     /// `SharedCode::published` when this CPU last synchronized its
     /// instruction fetch with it.
     seen: u64,
+    /// The shared code's generation for the page whose words are about to
+    /// be translated (`reading_code`).
+    read_gen: Option<(u64, u64)>,
     /// Shared blocks this CPU looked up (statistics).
     pub shared_views: u64,
 }
@@ -196,10 +199,24 @@ pub struct SharedCode {
     /// No more blocks fit.
     full: std::sync::atomic::AtomicBool,
     smp: Option<Arc<crate::smp::Smp>>,
+    /// Per hash of a physical page, and for all pages, how many times their
+    /// shared code was dropped: a block translated from words read before a
+    /// drop is not shared (`get`).
+    gens: Box<[AtomicU64]>,
+    all_gen: AtomicU64,
     /// Blocks translated here, and translations kept by one CPU instead.
     pub made: AtomicU64,
     pub refused: AtomicU64,
+    /// Translations not shared because their page's code was dropped since
+    /// their words were read.
+    pub stale: AtomicU64,
+    /// Chains patched into shared code: direct ones, and guarded ones'
+    /// branches.
+    pub chains: AtomicU64,
 }
+
+/// Buckets of `SharedCode::gens`.
+const PAGE_GENS: usize = 4096;
 
 struct SharedInner {
     cache: CodeCache,
@@ -265,9 +282,24 @@ impl SharedCode {
             slots: Default::default(),
             full: Default::default(),
             smp,
+            gens: (0..PAGE_GENS).map(|_| AtomicU64::new(0)).collect(),
+            all_gen: AtomicU64::new(0),
             made: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            chains: AtomicU64::new(0),
         })
+    }
+
+    fn gen_slot(&self, pa: u64) -> &AtomicU64 {
+        let h = ((pa >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % PAGE_GENS;
+        &self.gens[h]
+    }
+
+    /// The generation of the shared code of the page at `pa`: read before
+    /// the guest words a block is translated from.
+    pub fn page_gen(&self, pa: u64) -> u64 {
+        self.gen_slot(pa).load(Ordering::Acquire) + self.all_gen.load(Ordering::Acquire)
     }
 
     fn contains(&self, a: u64) -> bool {
@@ -283,10 +315,18 @@ impl SharedCode {
     /// The shared block for `key`, translating it here if there is none.
     /// None if the block may not be shared (it is the CPU's own) or the
     /// region is full: the CPU translates it into its own cache.
-    fn get(&self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> Option<u64> {
+    fn get(&self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx, seen_gen: u64) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(e) = inner.cache.lookup(&key) {
             return Some(e);
+        }
+        // The words were read before another CPU dropped the page's code
+        // (under this lock): they may be the old code, which this CPU may
+        // still run until it applies the drop, but which must not become
+        // every CPU's. A drop after this point removes what is added here.
+        if self.page_gen(key.pa) != seen_gen {
+            self.stale.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
         if self.full.load(Ordering::Relaxed) {
             return None;
@@ -364,6 +404,9 @@ impl SharedCode {
         }
         let epoch = inner.cache.epoch;
         inner.cache.chain(site, epoch, entry);
+        if !inner.cache.dirty.is_empty() {
+            self.chains.fetch_add(1, Ordering::Relaxed);
+        }
         inner.cache.sync();
     }
 
@@ -401,6 +444,7 @@ impl SharedCode {
                 inner.cache.dirty.push((at, 4));
                 inner.cache.sync();
                 inner.sites.insert(site, entry);
+                self.chains.fetch_add(1, Ordering::Relaxed);
             }
         }
         Some((slot as u32, page))
@@ -410,12 +454,14 @@ impl SharedCode {
     /// `pa`: CPUs translate it afresh. (Their space is not reused.)
     pub fn invalidate_page(&self, pa: u64) {
         let mut inner = self.inner.lock().unwrap();
+        self.gen_slot(pa).fetch_add(1, Ordering::Release);
         inner.cache.invalidate_page(pa);
     }
 
     /// Drops every shared block.
     pub fn invalidate_all(&self) {
         let mut inner = self.inner.lock().unwrap();
+        self.all_gen.fetch_add(1, Ordering::Release);
         let c = &mut inner.cache;
         c.blocks.clear();
         c.pages.clear();
@@ -682,6 +728,7 @@ impl CodeCache {
             guard_set: Vec::new(),
             guard_into: FastMap::default(),
             seen: 0,
+            read_gen: None,
             shared_views: 0,
         };
         cache.cold = cache.segment;
@@ -703,6 +750,15 @@ impl CodeCache {
     /// The shared code, if this cache runs any.
     pub fn shared_code(&self) -> Option<&Arc<SharedCode>> {
         self.scode.as_ref()
+    }
+
+    /// Called before reading the guest words of the 4 KiB page at `pa` to
+    /// translate them: notes the generation of the page's shared code.
+    #[inline]
+    pub fn reading_code(&mut self, pa: u64) {
+        if let Some(code) = &self.scode {
+            self.read_gen = Some((pa >> 12, code.page_gen(pa)));
+        }
     }
 
     /// Before translated code runs, once this CPU counts as running guest
@@ -831,8 +887,13 @@ impl CodeCache {
         let limit = if ctx.debug { 1 } else { MAX_BLOCK };
         // Kernel code: the block every CPU runs, if it may be shared.
         if let Some(code) = &self.scode {
+            let seen_gen = match self.read_gen.take() {
+                Some((page, g)) if page == key.pa >> 12 => g,
+                // Words read without noting it (tests): as of now.
+                _ => code.page_gen(key.pa),
+            };
             if key.mode == 1 && !ctx.debug && ctx.fast {
-                if let Some(entry) = code.get(key, pc, words, ctx) {
+                if let Some(entry) = code.get(key, pc, words, ctx, seen_gen) {
                     self.shared_views += 1;
                     if self.views.insert(key, entry).is_none() {
                         self.view_pages.entry(key.pa >> 12).or_default().push(key);
@@ -1738,6 +1799,27 @@ mod tests {
         assert!(caches[1].invalidate_page(key.pa));
         assert_eq!(caches[1].lookup(&key), None);
         assert_eq!(tr(&mut caches[1], key, 0x2000, &new, 1), b);
+    }
+
+    #[test]
+    fn words_read_before_a_drop_are_not_shared() {
+        let (code, mut caches) = shared_pair(1 << 20);
+        let key = BlockKey {
+            pa: 0x4000_7000,
+            mode: 1,
+        };
+        // CPU 1 reads the old words; CPU 0 rewrites them and drops the
+        // page's code before CPU 1 translates what it read.
+        caches[1].reading_code(key.pa);
+        code.invalidate_page(key.pa);
+        let old = tr(&mut caches[1], key, 0x7000, &CODE, 1);
+        assert!(in_region(&caches[1], old), "CPU 1's own, dropped when it applies the drop");
+        assert_eq!(code.stale.load(Ordering::Relaxed), 1);
+        let mut new = CODE;
+        new[0] = 0x9100_0c00;
+        caches[0].reading_code(key.pa);
+        let e = tr(&mut caches[0], key, 0x7000, &new, 0);
+        assert!(code.contains(e));
     }
 
     #[test]

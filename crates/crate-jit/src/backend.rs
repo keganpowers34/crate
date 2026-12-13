@@ -854,6 +854,8 @@ impl Cpu {
                 if let Some(smp) = self.smp() {
                     smp.note_code(page);
                 }
+                // And note how fresh the shared code of the page is.
+                cache.reading_code(page);
                 let n = ((0x1000 - off) / 4).min(512);
                 let mut words = [0u32; 512];
                 // SAFETY: inside the page host_range checked; guest code may be
@@ -2557,17 +2559,19 @@ impl Cpu {
                 c.jc_lookups = self.state.jc_lookups;
                 let (scode, sblocks) = cache.shared_code().map_or((0, 0), |c| c.usage());
                 let (smade, srefused) = cache.shared_code().map_or((0, 0), |c| {
-                    (c.made.load(Ordering::Relaxed), c.refused.load(Ordering::Relaxed))
+                    let stale = c.stale.load(Ordering::Relaxed);
+                    (c.made.load(Ordering::Relaxed), c.refused.load(Ordering::Relaxed) << 32 | stale)
                 });
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} smade={} srefused={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} smade={} srefused={} sstale={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
                     self.cpu,
                     cache.block_count(),
                     cache.shared_views,
                     scode >> 10,
                     sblocks,
                     smade,
-                    srefused,
+                    srefused >> 32,
+                    srefused & 0xffff_ffff,
                     cache.shared_hits,
                     cache.template_bytes().1 >> 10,
                     cache.template_counts(),

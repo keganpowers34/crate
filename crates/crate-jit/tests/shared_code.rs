@@ -49,7 +49,11 @@ fn cpus_racing_through_shared_code_all_compute_the_same() {
                 let mut cpu = Cpu::new(mem);
                 let mut cache = CodeCache::new(1 << 20).unwrap();
                 cache.share_code(code.clone());
-                for round in 0..60u64 {
+                let rounds = std::env::var("CRATE_STRESS_ROUNDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(60u64);
+                for round in 0..rounds {
                     cpu.state.x[0] = 0;
                     cpu.state.x[2] = 0;
                     cpu.state.pc = RAM;
@@ -75,4 +79,6 @@ fn cpus_racing_through_shared_code_all_compute_the_same() {
     let (_, blocks) = code.usage();
     assert!(blocks > 0);
     assert!(code.made.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    // Chains were patched into the code the others were running.
+    assert!(code.chains.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
