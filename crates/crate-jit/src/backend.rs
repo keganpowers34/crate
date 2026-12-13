@@ -2267,11 +2267,12 @@ impl Cpu {
                 c.jc_misses = self.state.jc_misses;
                 c.jc_lookups = self.state.jc_lookups;
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} shared={} templates={}K verified={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
                     self.cpu,
                     cache.block_count(),
                     cache.shared_hits,
                     cache.template_bytes().1 >> 10,
+                    cache.template_counts(),
                     crate::cache::VERIFIED.load(Ordering::Relaxed),
                     cache.used() >> 10,
                     top.join(" ")

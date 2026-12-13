@@ -146,6 +146,11 @@ pub struct Templates {
     /// Templates used, and translations made, while sharing.
     pub hits: AtomicU64,
     pub made: AtomicU64,
+    /// Templates found stale, replaced by a second translation, and times
+    /// the store was emptied for its size.
+    pub stale: AtomicU64,
+    pub replaced: AtomicU64,
+    pub cleared: AtomicU64,
 }
 
 #[derive(Default)]
@@ -241,6 +246,9 @@ impl Templates {
             cpus,
             hits: AtomicU64::new(0),
             made: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
+            cleared: AtomicU64::new(0),
         })
     }
 
@@ -264,6 +272,7 @@ impl Templates {
         if !fits {
             // Stale (the guest rewrote the code): the next translation
             // replaces it.
+            self.stale.fetch_add(1, Ordering::Relaxed);
             store.remove(&k);
             return None;
         }
@@ -279,10 +288,14 @@ impl Templates {
         let bytes = t.bytes();
         let mut store = self.store.lock().unwrap();
         if store.bytes + bytes > MAX_TEMPLATE_BYTES {
+            self.cleared.fetch_add(1, Ordering::Relaxed);
             store.map.clear();
             store.bytes = 0;
         }
-        store.remove(&k);
+        if store.map.contains_key(&k) {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+            store.remove(&k);
+        }
         store.bytes += bytes;
         store.peak = store.peak.max(store.bytes);
         store.map.insert(k, (Arc::new(t), 0));
@@ -372,6 +385,13 @@ impl CodeCache {
             at(s.jc_chain[0]),
             at(s.jc_chain[1]),
         ]
+    }
+
+    /// The sharing counters: made, used, stale, replaced, store emptied.
+    pub fn template_counts(&self) -> [u64; 5] {
+        self.shared.as_ref().map_or([0; 5], |t| {
+            [&t.made, &t.hits, &t.stale, &t.replaced, &t.cleared].map(|c| c.load(Ordering::Relaxed))
+        })
     }
 
     /// What the templates this cache shares take: now, at most (bytes).
