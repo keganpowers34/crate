@@ -2266,12 +2266,30 @@ impl Block {
             rt
         };
         let at = (!self.asm.is_cold()).then(|| self.asm.here());
+        // TBZ and TBNZ reach 32 KiB: from a group's copy in the cold section,
+        // or from far up a long block, the inverse test skips a B instead.
+        let near = at.is_some_and(|here| {
+            let rest = (self.ops.len() - self.at) as u32;
+            here + rest * 64 + 4096 < 30 * 1024
+        });
         match kind {
             CondKind::Cond => self.asm.b_cond(word & 0xf, label),
             CondKind::Cbz { sf, .. } => self.asm.cbz(sf, r, label),
             CondKind::Cbnz { sf, .. } => self.asm.cbnz(sf, r, label),
-            CondKind::Tbz { bit, .. } => self.asm.tbz(r, bit, label),
-            CondKind::Tbnz { bit, .. } => self.asm.tbnz(r, bit, label),
+            CondKind::Tbz { bit, .. } if near => self.asm.tbz(r, bit, label),
+            CondKind::Tbnz { bit, .. } if near => self.asm.tbnz(r, bit, label),
+            CondKind::Tbz { bit, .. } | CondKind::Tbnz { bit, .. } => {
+                let skip = self.asm.label();
+                if matches!(kind, CondKind::Tbz { .. }) {
+                    self.asm.tbnz(r, bit, skip);
+                } else {
+                    self.asm.tbz(r, bit, skip);
+                }
+                self.asm.b(label);
+                self.asm.bind(skip);
+                // Not the conditional branch to the tail: no direct chain.
+                return None;
+            }
         }
         at
     }
