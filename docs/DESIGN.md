@@ -375,9 +375,15 @@ entry ran that ISB. A patch is one aligned 32-bit store of a B over a B,
 which other CPUs may execute concurrently, each seeing one branch or the
 other, both correct; a guarded chain's branch is patched at most once, so a
 CPU's key for it always describes where it goes. Space is never reused while
-another CPU may run it: dropped blocks' space stays, and when the region is
-full new blocks go to each CPU's cache, as before (the templates still serve
-those and all EL0 code). The CPU that issues an IC IVAU drops the page's
+another CPU may run it: dropped blocks' space stays until the region is full;
+then every block is forgotten at once and a shared epoch moves, and new
+blocks go to each CPU's own cache (as before, with the templates, which also
+still serve all EL0 code) until every CPU that was in guest code has left
+it. A CPU checks the epoch after it counts itself in guest code and, if it
+moved, forgets its lookups and guard keys, empties its jump caches and finds
+its block again, so none runs old code after the space is reused; chains
+recorded while the old code ran are not patched, and no CPU's own code chains
+into shared code. The CPU that issues an IC IVAU drops the page's
 shared blocks (the others drop their own lookups of them as they apply it),
 and a block translated from words read before such a drop is not shared, so
 an old translation cannot become everyone's.

@@ -189,8 +189,8 @@ pub struct CodeCache {
 /// concurrently, seeing either branch. A guarded chain's branch is patched at
 /// most once, so a CPU's key for it always describes where it goes. Nothing
 /// is ever written over code another CPU may run: dropped blocks' space is
-/// not reused, and when the region fills, new blocks go to each CPU's own
-/// cache as before.
+/// reused only when the whole region is, after every CPU has forgotten it
+/// (`retire`, `reuse`); meanwhile new blocks go to each CPU's own cache.
 pub struct SharedCode {
     inner: Mutex<SharedInner>,
     /// The region's executable range.
@@ -791,6 +791,11 @@ impl Templates {
     }
 }
 
+/// The shared code was emptied for reuse since a CPU last ran guest code
+/// (`CodeCache::entering`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Emptied;
+
 /// A context synchronization event: this thread's instruction fetch sees
 /// the code made visible (to the point of unification, by any CPU) before.
 #[inline]
@@ -894,7 +899,7 @@ impl CodeCache {
     /// keys), and must leave guest code, drop its jump caches' entries and
     /// find its block again.
     #[inline]
-    pub fn entering(&mut self) -> Result<Option<u64>, ()> {
+    pub fn entering(&mut self) -> Result<Option<u64>, Emptied> {
         let Some(code) = self.scode.as_ref() else {
             return Ok(None);
         };
@@ -904,7 +909,7 @@ impl CodeCache {
             self.views.clear();
             self.view_pages.clear();
             self.forget_shared_guards();
-            return Err(());
+            return Err(Emptied);
         }
         let published = code.published.load(Ordering::SeqCst);
         if published != self.seen {
@@ -2022,12 +2027,12 @@ mod tests {
         assert_eq!(e, first.unwrap(), "the space is reused");
         assert_eq!(
             caches[1].entering(),
-            Err(()),
+            Err(Emptied),
             "CPU 1 must find its blocks again"
         );
         assert_eq!(caches[1].lookup(&key(0)), None);
         assert!(caches[1].entering().is_ok());
-        assert_eq!(caches[0].entering(), Err(()));
+        assert_eq!(caches[0].entering(), Err(Emptied));
         assert_eq!(
             tr(
                 &mut caches[0],

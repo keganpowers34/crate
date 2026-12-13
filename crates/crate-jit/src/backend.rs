@@ -723,7 +723,7 @@ impl Cpu {
             match cache.entering() {
                 Ok(Some(table)) => self.state.guard_table = table,
                 Ok(None) => {}
-                Err(()) => {
+                Err(crate::cache::Emptied) => {
                     self.code_dropped();
                     continue;
                 }
@@ -1460,7 +1460,7 @@ impl Cpu {
             match cache.entering() {
                 Ok(Some(table)) => self.state.guard_table = table,
                 Ok(None) => {}
-                Err(()) => {
+                Err(crate::cache::Emptied) => {
                     // The shared code was emptied: find the block again.
                     smp.leave(self.cpu);
                     self.code_dropped();
