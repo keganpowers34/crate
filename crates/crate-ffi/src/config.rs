@@ -101,6 +101,8 @@ pub struct Config {
     pub(crate) networks: Vec<Network>,
     pub(crate) consoles: Vec<Console>,
     pub(crate) audio: Option<sound::Output>,
+    /// A virtio balloon with free page reporting (on unless turned off).
+    pub(crate) balloon: bool,
     pub(crate) displays: Vec<crate::display::Display>,
     /// CRATE_INPUT_* bits.
     pub(crate) input: u32,
@@ -195,6 +197,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         networks: Vec::new(),
         consoles: Vec::new(),
         audio: None,
+        balloon: true,
         displays: Vec::new(),
         input: 0,
         state: None,
@@ -281,6 +284,22 @@ pub unsafe extern "C" fn crate_config_set_memory(config: *mut Config, bytes: u64
                 );
             }
             c.memory = bytes;
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_config_set_balloon`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_balloon(config: *mut Config, enabled: bool) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            c.balloon = enabled;
             Status::Ok
         })
     }
@@ -716,6 +735,22 @@ mod tests {
     fn new() -> *mut Config {
         // SAFETY: a literal C string.
         unsafe { crate_config_new(c"virt".as_ptr()) }
+    }
+
+    #[test]
+    fn the_balloon_is_on_unless_turned_off() {
+        // SAFETY: the config lives through all calls.
+        unsafe {
+            let config = new();
+            assert!((*config).balloon);
+            assert_eq!(crate_config_set_balloon(config, false), Status::Ok);
+            assert!(!(*config).balloon);
+            assert_eq!(
+                crate_config_set_balloon(std::ptr::null_mut(), true),
+                Status::InvalidArgument
+            );
+            crate_config_free(config);
+        }
     }
 
     #[test]

@@ -3,7 +3,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Guest RAM as an anonymous private mapping: pages cost nothing until the
-//! guest touches them.
+//! guest touches them, and pages a balloon reports free go back to the host.
+//!
+//! Giving pages back: Linux drops them with `MADV_DONTNEED` (the next touch
+//! maps a zero page). On Darwin `MADV_DONTNEED` only deactivates pages and
+//! leaves them in the task's footprint, which is what jetsam kills iOS apps
+//! by; `MADV_FREE_REUSABLE` takes them out of it at once (the kernel frees
+//! them when it likes; until then a touch may find the old bytes). That is
+//! what libmalloc and WebKit use for freed memory. A guest never relies on
+//! what a free page held, so either outcome is fine. When the guest uses a
+//! page again it simply touches it; the kernel faults it back in (libmalloc
+//! calls `MADV_FREE_REUSE` first only to keep its accounting exact).
 
 use crate_core::memory::RamBlock;
 use crate_core::{Error, Result};
@@ -11,6 +21,9 @@ use crate_core::{Error, Result};
 pub struct AnonymousRam {
     ptr: *mut u8,
     len: usize,
+    page: usize,
+    /// The first madvise failure is logged, not every one.
+    warned: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the mapping belongs to this value and is only reached through raw
@@ -46,6 +59,8 @@ impl AnonymousRam {
         Ok(AnonymousRam {
             ptr: ptr.cast(),
             len,
+            page,
+            warned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -64,5 +79,61 @@ unsafe impl RamBlock for AnonymousRam {
     }
     fn len(&self) -> usize {
         self.len
+    }
+    fn discard_granule(&self) -> usize {
+        self.page
+    }
+    fn discard(&self, offset: usize, len: usize) -> bool {
+        if offset % self.page != 0
+            || len % self.page != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        #[cfg(target_vendor = "apple")]
+        let advice = libc::MADV_FREE_REUSABLE;
+        #[cfg(not(target_vendor = "apple"))]
+        let advice = libc::MADV_DONTNEED;
+        // SAFETY: the span is page-aligned and inside our own mapping; the
+        // pages stay mapped, so every pointer into guest RAM stays valid.
+        let rc = unsafe { libc::madvise(self.ptr.add(offset).cast(), len, advice) };
+        if rc != 0 {
+            if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate_core::warn!(
+                    "giving {len:#x} bytes of guest RAM back failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_pages_stay_usable() {
+        let ram = AnonymousRam::new(1 << 20).unwrap();
+        let page = ram.discard_granule();
+        assert!(page >= 4096);
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::write_bytes(ram.as_ptr(), 0x5a, 1 << 20) };
+        assert!(ram.discard(page, 2 * page));
+        assert!(!ram.discard(1, page), "unaligned");
+        assert!(!ram.discard(0, (1 << 20) + page), "past the end");
+        // SAFETY: inside the mapping, which stays mapped.
+        unsafe {
+            assert_eq!(*ram.as_ptr(), 0x5a);
+            let b = *ram.as_ptr().add(page);
+            assert!(b == 0 || b == 0x5a, "zero or the old bytes");
+            #[cfg(target_os = "linux")]
+            assert_eq!(b, 0, "Linux maps a zero page");
+            *ram.as_ptr().add(page) = 7;
+            assert_eq!(*ram.as_ptr().add(page), 7);
+            assert_eq!(*ram.as_ptr().add(3 * page), 0x5a);
+        }
     }
 }

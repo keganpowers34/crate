@@ -98,6 +98,14 @@ crate_status crate_config_set_cpus(crate_config *config, uint32_t count);
 /* A multiple of 2 MiB, from 64 MiB up to 63 GiB on virt. */
 crate_status crate_config_set_memory(crate_config *config, uint64_t bytes);
 
+/* A virtio balloon (on by default). With it, memory the guest frees goes
+   back to the host a few seconds later (free page reporting), so crate's
+   footprint follows what the guest uses rather than the most it ever
+   touched, and crate_machine_set_balloon_target can ask the guest to give
+   memory back. Needs a guest kernel with virtio_balloon (CONFIG_VIRTIO_BALLOON,
+   CONFIG_PAGE_REPORTING); without it the device just sits there. */
+crate_status crate_config_set_balloon(crate_config *config, bool enabled);
+
 /* Executable memory for the translator.
  *
  * On a Mac or Linux crate gets its own by default: a region mapped twice (once
@@ -392,6 +400,25 @@ crate_status crate_machine_kill(crate_machine *machine);
 crate_status crate_machine_wait(crate_machine *machine, int64_t timeout_ms);
 
 crate_state crate_machine_state(const crate_machine *machine);
+
+/* Asks the guest to give `bytes` of its RAM back (rounded down to 4 KiB, at
+   most all of it), for when the host is short of memory; 0 gives it all
+   back. The guest's balloon driver takes the pages from its free memory and
+   cache when it can; one under memory pressure itself gives them back
+   rather than kill a process. Returns at once.
+   CRATE_ERR_UNSUPPORTED without a balloon. */
+crate_status crate_machine_set_balloon_target(crate_machine *machine, uint64_t bytes);
+
+typedef struct crate_balloon_stats {
+    bool active;             /* the guest's driver is up */
+    bool reporting;          /* it reports free pages */
+    uint64_t target_bytes;   /* asked for */
+    uint64_t actual_bytes;   /* the guest says it has given */
+    uint64_t reported_bytes; /* reported free, all told */
+    uint64_t released_bytes; /* host memory released, all told */
+} crate_balloon_stats;
+
+crate_status crate_machine_balloon_stats(const crate_machine *machine, crate_balloon_stats *stats);
 
 /* Kills the machine if it is running, then frees it. Called from one of the
    machine's own callbacks, it does not wait for the machine's thread. */

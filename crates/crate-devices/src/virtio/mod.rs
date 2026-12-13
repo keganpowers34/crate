@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate_core::irq::IrqLine;
 use crate_core::memory::GuestMemory;
 
+pub mod balloon;
 pub mod block;
 pub mod console;
 pub mod gpu;

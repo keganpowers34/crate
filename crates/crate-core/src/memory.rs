@@ -36,6 +36,20 @@ pub unsafe trait RamBlock: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The size and alignment `discard` works in, or 0 if the block cannot
+    /// give memory back.
+    fn discard_granule(&self) -> usize {
+        0
+    }
+    /// Gives the host memory behind `len` bytes from `offset` back to the
+    /// host. The bytes stay mapped: a later access reads zeros or what was
+    /// there before (which one is up to the host), and takes memory again.
+    /// `offset` and `len` are multiples of `discard_granule` and lie inside
+    /// the block. Returns whether the host took the memory.
+    fn discard(&self, offset: usize, len: usize) -> bool {
+        let _ = (offset, len);
+        false
+    }
 }
 
 /// RAM from the Rust heap, zeroed. For tests and for hosts with nothing better;
@@ -82,6 +96,17 @@ unsafe impl RamBlock for HeapRam {
     fn len(&self) -> usize {
         self.layout.size()
     }
+    /// The heap cannot give pages back; zeroing them stands in for it, so
+    /// tests can see what was discarded.
+    fn discard_granule(&self) -> usize {
+        4096
+    }
+    fn discard(&self, offset: usize, len: usize) -> bool {
+        debug_assert!(offset.checked_add(len).is_some_and(|end| end <= self.len()));
+        // SAFETY: the caller keeps the span inside the allocation.
+        unsafe { std::ptr::write_bytes(self.ptr.add(offset), 0, len) };
+        true
+    }
 }
 
 pub struct MemoryRegion {
@@ -90,7 +115,7 @@ pub struct MemoryRegion {
     ptr: *mut u8,
     len: u64,
     /// Keeps the host memory alive as long as the region.
-    _block: Arc<dyn RamBlock>,
+    block: Arc<dyn RamBlock>,
 }
 
 // SAFETY: the pointer is the block's own, valid for the block's life (which
@@ -160,7 +185,7 @@ impl GuestMemory {
                 guest_base,
                 ptr: block.as_ptr(),
                 len: block.len() as u64,
-                _block: block,
+                block,
             })
             .collect();
         regions.sort_by_key(|r| r.guest_base);
@@ -222,6 +247,51 @@ impl GuestMemory {
             .ok_or(MemoryError { addr, len })?;
         // SAFETY: `contains` checked that the offset lies inside the block.
         Ok(unsafe { region.host_ptr().add((addr - region.guest_base) as usize) })
+    }
+
+    /// The unit `discard` releases in for the RAM region holding `addr`: its
+    /// host page size, or 0 outside RAM or if its block cannot release.
+    pub fn discard_granule(&self, addr: u64) -> u64 {
+        self.regions
+            .iter()
+            .find(|r| r.contains(addr, 1))
+            .map_or(0, |r| r.block.discard_granule() as u64)
+    }
+
+    /// Gives the host memory behind guest RAM `[addr, addr + len)` back to
+    /// the host, for pages the guest says it no longer uses (a balloon).
+    /// The range must lie in one RAM region; only the whole host pages
+    /// (`discard_granule`) inside it go, so a range smaller than a host page
+    /// releases nothing. The pages stay guest RAM: the next access reads
+    /// zeros or stale bytes and takes host memory again. Returns how many
+    /// bytes were released.
+    pub fn discard(&self, addr: u64, len: u64) -> MemoryResult<u64> {
+        let region = self
+            .regions
+            .iter()
+            .find(|r| r.contains(addr, len))
+            .ok_or(MemoryError { addr, len })?;
+        let granule = region.block.discard_granule() as u64;
+        if granule == 0 || len == 0 {
+            return Ok(0);
+        }
+        // The block is aligned to the granule, so offsets are too.
+        let offset = addr - region.guest_base;
+        let start = offset.next_multiple_of(granule);
+        let end = (offset + len) / granule * granule;
+        if start >= end {
+            return Ok(0);
+        }
+        Ok(
+            if region
+                .block
+                .discard(start as usize, (end - start) as usize)
+            {
+                end - start
+            } else {
+                0
+            },
+        )
     }
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> MemoryResult<()> {
@@ -349,6 +419,23 @@ mod tests {
         let overlap = HostWindow::new(0x6000, 0x4000).unwrap();
         let b: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x4000).unwrap());
         assert!(GuestMemory::with_windows(vec![(0x4000, b)], vec![overlap]).is_err());
+    }
+
+    #[test]
+    fn discards_whole_pages_inside_ram_only() {
+        let mem = memory();
+        mem.fill(0x4000, 0x4000, 0xaa).unwrap();
+        // 0x4800..0x7100 holds one whole 4 KiB page: 0x5000..0x7000.
+        assert_eq!(mem.discard(0x4800, 0x2900).unwrap(), 0x2000);
+        assert_eq!(mem.read_u32(0x47fc).unwrap(), 0xaaaa_aaaa);
+        assert_eq!(mem.read_u32(0x5000).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x6ffc).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x7000).unwrap(), 0xaaaa_aaaa);
+        assert_eq!(mem.discard(0x4800, 0x100).unwrap(), 0, "no whole page");
+        assert!(mem.discard(0x7000, 0x2000).is_err(), "runs off the region");
+        assert!(mem.discard(0x8000, 0x1000).is_err(), "in the gap");
+        assert!(mem.discard(u64::MAX - 0xfff, 0x1000).is_err(), "wraps");
+        assert!(mem.discard(0x4000, u64::MAX).is_err(), "wraps");
     }
 
     #[test]

@@ -49,6 +49,12 @@ usage: crate-run --kernel IMAGE [options]
   --vnc PATH               a VNC server for the display on a Unix socket
   --vnc-tcp ADDR:PORT      a VNC server on a TCP port (no authentication: keep
                            it on 127.0.0.1)
+  --balloon                a virtio balloon with free page reporting: RAM the
+                           guest frees goes back to the host
+  --balloon-target MIB@SECS[,MIB@SECS...]
+                           ask the guest for MIB of its RAM SECS seconds after
+                           start (implies --balloon; 0 gives it all back)
+  --balloon-stats SECS     print the balloon's counters every SECS seconds
   --dump-dtb PATH          write the device tree to PATH and exit (as text if
                            PATH ends in .dts)
   --log LEVEL              error, warn, info (default) or debug
@@ -73,6 +79,10 @@ struct Args {
     log: Level,
     raw: bool,
     backend: Backend,
+    balloon: bool,
+    /// (MiB, seconds after start)
+    balloon_targets: Vec<(u64, f64)>,
+    balloon_stats: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +165,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
         dump_dtb: None,
         log: Level::Info,
         raw: false,
+        balloon: false,
+        balloon_targets: Vec::new(),
+        balloon_stats: None,
         backend: if cfg!(target_os = "macos") {
             Backend::Hvf
         } else {
@@ -182,6 +195,28 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
                     .map_err(|_| "--memory needs a number of MiB")?
             }
             "--net" => args.net = true,
+            "--balloon" => args.balloon = true,
+            "--balloon-target" => {
+                for step in value()?.split(',') {
+                    let parsed = step.split_once('@').and_then(|(mib, secs)| {
+                        Some((mib.parse::<u64>().ok()?, secs.parse::<f64>().ok()?))
+                    });
+                    args.balloon_targets.push(
+                        parsed.ok_or_else(|| format!("--balloon-target: {step} is not MIB@SECS"))?,
+                    );
+                }
+                args.balloon = true;
+            }
+            "--balloon-stats" => {
+                args.balloon_stats = Some(
+                    value()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|&s| s > 0.0)
+                        .ok_or("--balloon-stats needs a number of seconds")?,
+                );
+                args.balloon = true;
+            }
             "--raw" => args.raw = true,
             "--backend" => {
                 args.backend = match value()?.as_str() {
@@ -414,6 +449,7 @@ fn run(args: Args) -> Result<StopReason> {
         consoles,
         displays,
         audio: None,
+        balloon: args.balloon,
         input: InputConfig {
             keyboard: args.display.is_some(),
             tablet: args.display.is_some(),
@@ -454,6 +490,12 @@ fn run(args: Args) -> Result<StopReason> {
         let machine = machine.clone();
         std::thread::spawn(move || stdin_thread(machine));
     }
+    if let Some(balloon) = machine.balloon().cloned() {
+        let mut targets = args.balloon_targets.clone();
+        targets.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let every = args.balloon_stats;
+        std::thread::spawn(move || balloon_thread(balloon, targets, every));
+    }
 
     use crate_core::board::CpuBackend;
     let backend: Box<dyn CpuBackend> = match args.backend {
@@ -473,6 +515,46 @@ fn run(args: Args) -> Result<StopReason> {
         backend.name()
     );
     machine.run(backend.as_ref())
+}
+
+/// Sets the balloon's targets on schedule and prints its counters.
+fn balloon_thread(
+    balloon: crate_virt::BalloonControl,
+    targets: Vec<(u64, f64)>,
+    every: Option<f64>,
+) {
+    let start = std::time::Instant::now();
+    let mut targets = targets.into_iter().peekable();
+    let mut next_stats = every.unwrap_or(f64::INFINITY);
+    loop {
+        let now = start.elapsed().as_secs_f64();
+        while let Some(&(mib, at)) = targets.peek() {
+            if at > now {
+                break;
+            }
+            balloon.set_target(mib << 20);
+            eprintln!("crate-run: balloon: t={now:.1} target {mib} MiB");
+            targets.next();
+        }
+        if now >= next_stats {
+            let s = balloon.stats();
+            eprintln!(
+                "crate-run: balloon: t={now:.1} active={} reporting={} target={} actual={} reported={} released={} MiB",
+                s.active,
+                s.reporting,
+                (s.target_pages as u64) >> 8,
+                (s.actual_pages as u64) >> 8,
+                s.reported_bytes >> 20,
+                s.released_bytes >> 20
+            );
+            next_stats += every.unwrap_or(f64::INFINITY);
+        }
+        let wake = targets.peek().map_or(next_stats, |t| t.1.min(next_stats));
+        if wake.is_infinite() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs_f64((wake - now).clamp(0.01, 1.0)));
+    }
 }
 
 fn main() {
