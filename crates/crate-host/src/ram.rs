@@ -141,4 +141,43 @@ mod tests {
             assert_eq!(*ram.as_ptr().add(3 * page), 0x5a);
         }
     }
+
+    /// What jetsam reads: the task's phys_footprint (task_info TASK_VM_INFO,
+    /// word 18 of task_vm_info; libc has neither).
+    #[cfg(target_vendor = "apple")]
+    fn footprint() -> u64 {
+        const TASK_VM_INFO: libc::c_int = 22;
+        let mut info = [0u64; 64];
+        let mut count = (std::mem::size_of_val(&info) / 4) as libc::mach_msg_type_number_t;
+        // SAFETY: task_info writes at most `count` 32-bit words.
+        let rc = unsafe {
+            #[allow(deprecated)]
+            let task = libc::mach_task_self();
+            libc::task_info(
+                task,
+                TASK_VM_INFO as _,
+                info.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(count >= 19 * 2, "no phys_footprint in task_vm_info");
+        info[18]
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn discarding_lowers_the_footprint() {
+        let len = 64 << 20;
+        let ram = AnonymousRam::new(len).unwrap();
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::write_bytes(ram.as_ptr(), 0x5a, len) };
+        let touched = footprint();
+        assert!(ram.discard(0, len));
+        let released = footprint();
+        assert!(
+            touched - released >= (len as u64) * 9 / 10,
+            "footprint {touched} -> {released}"
+        );
+    }
 }
