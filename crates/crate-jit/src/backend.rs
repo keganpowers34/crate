@@ -2322,7 +2322,13 @@ impl crate_core::board::CpuBackend for Jit {
             for (c, (mut cpu, mut cache)) in cpus.into_iter().zip(caches).enumerate() {
                 std::thread::Builder::new()
                     .name(format!("crate-jit{c}"))
-                    .spawn_scoped(scope, move || cpu.power_cycle(board, &mut cache))
+                    .spawn_scoped(scope, move || {
+                        cpu.power_cycle(board, &mut cache);
+                        // Other threads may still kick this CPU: its state
+                        // lives on with the machine.
+                        let cpu = *cpu;
+                        smp_ref.keep(c, cpu.state);
+                    })
                     .expect("spawning a vCPU thread");
             }
         });

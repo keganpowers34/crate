@@ -114,6 +114,9 @@ pub struct Smp {
     /// from a page with this hash. Never cleared (a false "maybe" only costs
     /// a message).
     code_pages: Vec<AtomicU64>,
+    /// The states of CPUs whose threads have ended, kept for as long as
+    /// anything may still reach them through `state` (see `keep`).
+    kept: Mutex<Vec<Box<CpuState>>>,
 }
 
 impl Smp {
@@ -133,6 +136,7 @@ impl Smp {
             alarm: Alarm::new(cpus),
             run,
             code_pages: (0..CODE_BITS / 64).map(|_| AtomicU64::new(0)).collect(),
+            kept: Mutex::new(Vec::new()),
         }
     }
 
@@ -168,15 +172,31 @@ impl Smp {
     }
 
     /// Registers CPU `cpu`'s state block, which must stay put while the
-    /// machine runs.
+    /// machine runs, and be handed to `keep` when its thread is done with it.
     pub fn attach(&self, cpu: usize, state: *mut CpuState) {
         self.slots[cpu].state.store(state, Ordering::Release);
     }
 
+    /// Takes CPU `cpu`'s state once its thread has ended, and keeps it as
+    /// long as the machine itself. Other threads still reach it after that
+    /// -- a CPU that has not stopped yet kicks it with a broadcast, the
+    /// alarm with a timer, a device thread through the interrupt
+    /// controller's waker (which holds the machine past the run) -- so it
+    /// must not be freed with its thread: a kick would write into memory
+    /// given back to the system.
+    pub fn keep(&self, cpu: usize, state: Box<CpuState>) {
+        debug_assert!(std::ptr::eq(
+            self.slots[cpu].state.load(Ordering::Acquire),
+            &*state
+        ));
+        self.kept.lock().unwrap().push(state);
+    }
+
     fn state(&self, cpu: usize) -> Option<&CpuState> {
         let p = self.slots.get(cpu)?.state.load(Ordering::Acquire);
-        // SAFETY: attached states outlive the machine's run, and the fields
-        // other threads touch are atomics.
+        // SAFETY: an attached state lives until its thread ends and then,
+        // through `keep`, as long as the machine; the fields other threads
+        // touch are atomics.
         unsafe { p.as_ref() }
     }
 
@@ -495,6 +515,42 @@ pub fn instant_of(deadline: u64) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_whose_thread_ended_can_still_be_kicked_and_woken() {
+        let smp = std::sync::Arc::new(Smp::new(2, std::sync::Arc::new(RunControl::new())));
+        let ptrs: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|cpu| {
+                    let smp = &smp;
+                    scope.spawn(move || {
+                        let mut state = CpuState::new();
+                        smp.attach(cpu, &mut *state);
+                        // The CPU's thread ends; its state goes to the machine.
+                        let p = &*state as *const CpuState as usize;
+                        smp.keep(cpu, state);
+                        p
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // A late kick (another CPU's broadcast, the alarm) and a late wake
+        // (a device's interrupt) land in the kept states.
+        smp.kick(0);
+        CpuWaker::wake(&*smp, 1);
+        // SAFETY: the states are kept alive by `smp`.
+        let (s0, s1) = unsafe {
+            (
+                &*(ptrs[0] as *const CpuState),
+                &*(ptrs[1] as *const CpuState),
+            )
+        };
+        assert_eq!(s0.exit_request().load(Ordering::Acquire), 1);
+        assert_eq!(s1.exit_request().load(Ordering::Acquire), 1);
+        assert_eq!(s1.irq_hint().load(Ordering::Acquire), 1);
+        assert_eq!(smp.kept.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn a_posted_flush_waits_for_the_cpus_in_guest_code_without_blocking() {
