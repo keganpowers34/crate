@@ -25,9 +25,11 @@
 //! drops every such chain into them. A chain to another page has a guard
 //! whose key the invalidation changes (see `translate`).
 //!
-//! The CPUs of one machine each have their own cache -- chains, guards and
-//! the stubs they branch to are each CPU's own, and only its thread writes
-//! or drops them -- but they share the work of translating (`Templates`):
+//! The CPUs of one machine run one copy of the kernel's (EL1) code
+//! (`SharedCode`, which says how that is safe). Besides, each has its own
+//! cache -- chains, guards and the stubs they branch to are each CPU's own,
+//! and only its thread writes or drops them -- but they share the work of
+//! translating what goes there (`Templates`):
 //! a block one CPU translated is kept, unassembled, for the others to place
 //! in their own regions instead of decoding and translating the same guest
 //! code again. A template is used only if the guest words it was translated
@@ -171,7 +173,7 @@ pub struct CodeCache {
 /// - a block that reads MPIDR_EL1 (inlined), a debug (single-step) block and
 ///   a fetch-fault block stay in each CPU's own cache, as does all EL0 code.
 ///
-/// Concurrency (see `docs`/the module comment for the ARM rules): blocks are
+/// Concurrency (docs/DESIGN.md, "Shared kernel code"): blocks are
 /// written once, under the lock, at fresh addresses, by the translating CPU,
 /// which then cleans and invalidates them to the point of unification (DC
 /// CVAU / IC IVAU, broadcast to the inner-shareable domain) and waits for
@@ -211,8 +213,11 @@ pub struct SharedCode {
     /// their words were read.
     pub stale: AtomicU64,
     /// Chains patched into shared code: direct ones, and guarded ones'
-    /// branches.
+    /// branches. (Statistics, as `made` to `stale_hits`.)
     pub chains: AtomicU64,
+    /// With `CRATE_JIT_SHARE_VERIFY=1`: blocks taken while the guest words
+    /// at their address differed from those they were made from.
+    pub stale_hits: AtomicU64,
 }
 
 /// Buckets of `SharedCode::gens`.
@@ -231,6 +236,9 @@ struct SharedInner {
     sites: FastMap<u64, u64>,
     next_slot: u32,
     seq: u64,
+    /// With `CRATE_JIT_SHARE_VERIFY=1`, the guest words each block was
+    /// translated from, to compare with what a CPU reads when it takes it.
+    guest: FastMap<BlockKey, Vec<u32>>,
 }
 
 /// The most guard slots: a CPU's table is at most 8 MiB.
@@ -275,6 +283,7 @@ impl SharedCode {
                 sites: FastMap::default(),
                 next_slot: 0,
                 seq: 0,
+                guest: FastMap::default(),
             }),
             base,
             end,
@@ -288,6 +297,7 @@ impl SharedCode {
             refused: AtomicU64::new(0),
             stale: AtomicU64::new(0),
             chains: AtomicU64::new(0),
+            stale_hits: AtomicU64::new(0),
         })
     }
 
@@ -318,6 +328,16 @@ impl SharedCode {
     fn get(&self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx, seen_gen: u64) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(e) = inner.cache.lookup(&key) {
+            if verify_templates() {
+                // A CPU takes a block made from other words only while the
+                // guest is rewriting them (before its IC IVAU).
+                if let Some(g) = inner.guest.get(&key) {
+                    if g.len() > words.len() || !same_words(g, &words[..g.len()]) {
+                        self.stale_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    VERIFIED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             return Some(e);
         }
         // The words were read before another CPU dropped the page's code
@@ -351,6 +371,10 @@ impl SharedCode {
         }
         let slots = block.guard_count;
         let page = key.pa >> 12;
+        if verify_templates() {
+            let n = block.guest_len().min(words.len());
+            inner.guest.insert(key, words[..n].to_vec());
+        }
         let before = inner.cache.cursor;
         let Ok(entry) = inner.cache.install(key, block, None) else {
             self.full.store(true, Ordering::Relaxed);

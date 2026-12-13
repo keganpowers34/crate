@@ -342,13 +342,45 @@ which emulates it as before (delegating the GIC's CPU interface to the
 controller), takes exceptions to VBAR with SP banking, and returns through
 ERET.
 
-**CPUs.** Each guest CPU runs on its own host thread with its own code cache,
-software TLBs and jump caches, which only that thread touches. PSCI CPU_ON
+**CPUs.** Each guest CPU runs on its own host thread with its own code cache
+(but see shared kernel code below), software TLBs and jump caches, which only
+that thread touches. PSCI CPU_ON
 hands a secondary its entry; CPU_OFF returns it to waiting. Another thread asks
 a CPU back to its dispatcher with its exit request (a kick), and wakes it if it
 sleeps in WFI on its condition variable: the interrupt controller's waker does
 this for interrupts and SGIs, a per-machine alarm thread for timer deadlines,
 and the stop hook for the machine stopping. WFE yields.
+
+**Shared kernel code.** With more than one CPU, kernel (EL1) blocks are
+translated once into one region that every CPU executes (`SharedCode`;
+`CRATE_JIT_SHARED_CACHE=0` turns it off), instead of each CPU translating or
+copying the same kernel code into its own cache. What made a block one CPU's
+is kept out of the shared code: its exits branch to the shared region's own
+stubs (which reach everything per CPU through the state register); a guarded
+chain's key, which holds the CPU's jump-cache generation, is read from the
+running CPU's own guard table (`CpuState::guard_table`, indexed by a slot the
+block's literal names, written only by that CPU's dispatcher), not from the
+code; and blocks that read MPIDR_EL1 (inlined), debug (single-instruction)
+blocks, fetch-fault blocks and all EL0 code stay in each CPU's cache. The
+concurrency rests on the architecture's rules for concurrent modification
+and execution of instructions: a shared block is written once, under a lock,
+at fresh addresses; the writer cleans and invalidates it to the point of
+unification (DC CVAU, IC IVAU, which reach the inner-shareable domain) and
+waits for that (DSB ISH) before publishing it. Another CPU reaches a new
+block through its own dispatcher, which runs an ISB before guest code
+whenever something was published since its last one, or through a chain in
+shared code, which is patched only once every CPU that was in guest code at
+publication has left it since (the generation words above), so its next
+entry ran that ISB. A patch is one aligned 32-bit store of a B over a B,
+which other CPUs may execute concurrently, each seeing one branch or the
+other, both correct; a guarded chain's branch is patched at most once, so a
+CPU's key for it always describes where it goes. Space is never reused while
+another CPU may run it: dropped blocks' space stays, and when the region is
+full new blocks go to each CPU's cache, as before (the templates still serve
+those and all EL0 code). The CPU that issues an IC IVAU drops the page's
+shared blocks (the others drop their own lookups of them as they apply it),
+and a block translated from words read before such a drop is not shared, so
+an old translation cannot become everyone's.
 
 **Maintenance across CPUs.** A CPU that invalidates something for the inner
 shareable domain applies it to itself and posts it to the others' queues,
@@ -380,7 +412,8 @@ register, a call, an exception, a wait).
 one writable and one executable, so translating and patching never switch a
 thread's W^X state. This is also the shape iOS needs. Nothing in crate-jit is
 macOS-only. A machine can run all its CPUs in one region, an equal slice each
-(`JitRegion::split`, `Jit::in_region`), which is how the C API runs them. A CPU
+(`JitRegion::split`, `Jit::in_region`), which is how the C API runs them; the
+shared kernel code takes one more slice of the same size. A CPU
 uses at most 128 MiB of its region, the reach of the B and BL that take its
 blocks to the stubs at the start, and empties its cache when that is full; a
 block's room is checked before its branches are resolved. Code that runs once

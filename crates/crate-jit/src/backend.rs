@@ -2558,20 +2558,18 @@ impl Cpu {
                 c.jc_misses = self.state.jc_misses;
                 c.jc_lookups = self.state.jc_lookups;
                 let (scode, sblocks) = cache.shared_code().map_or((0, 0), |c| c.usage());
-                let (smade, srefused) = cache.shared_code().map_or((0, 0), |c| {
-                    let stale = c.stale.load(Ordering::Relaxed);
-                    (c.made.load(Ordering::Relaxed), c.refused.load(Ordering::Relaxed) << 32 | stale)
+                let scounts = cache.shared_code().map_or([0; 5], |c| {
+                    [&c.made, &c.refused, &c.stale, &c.chains, &c.stale_hits]
+                        .map(|n| n.load(Ordering::Relaxed))
                 });
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} smade={} srefused={} sstale={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} scounts={:?} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
                     self.cpu,
                     cache.block_count(),
                     cache.shared_views,
                     scode >> 10,
                     sblocks,
-                    smade,
-                    srefused >> 32,
-                    srefused & 0xffff_ffff,
+                    scounts,
                     cache.shared_hits,
                     cache.template_bytes().1 >> 10,
                     cache.template_counts(),
