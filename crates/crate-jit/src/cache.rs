@@ -2066,7 +2066,14 @@ mod tests {
             i += 1;
         }
         assert_eq!(code.epoch(), 1);
-        assert_eq!(caches[1].lookup(&key(full_at + 1)), Some(e), "still shared");
+        let again = tr(
+            &mut caches[1],
+            key(full_at + 1),
+            (full_at + 1) << 12,
+            &CODE,
+            1,
+        );
+        assert_eq!(again, e, "still shared");
         let own = tr(&mut caches[1], key(i + 1), (i + 1) << 12, &CODE, 1);
         assert!(in_region(&caches[1], own));
         assert_eq!(code.reclaimed.load(Ordering::Relaxed), 1);
