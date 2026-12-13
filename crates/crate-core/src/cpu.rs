@@ -93,6 +93,10 @@ pub trait CpuInterrupts: Send + Sync {
     fn write_sysreg(&self, cpu: usize, reg: SysReg, value: u64) -> bool;
     /// Called once by the backend before the machine runs.
     fn set_waker(&self, waker: Arc<dyn CpuWaker>);
+    /// A one-line account of `cpu`'s interrupt state, for diagnostics.
+    fn describe(&self, _cpu: usize) -> String {
+        String::new()
+    }
 }
 
 #[cfg(test)]
