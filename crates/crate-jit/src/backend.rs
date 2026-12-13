@@ -439,12 +439,31 @@ struct FetchTlb {
     /// Per EL and entry: (page | 1 for valid, physical page, mapping size
     /// with `FETCH_GLOBAL` for a global mapping, generation).
     entries: Box<[[FetchEntry; 256]; 2]>,
-    generation: u32,
+    /// Per EL and half of the address space (by VA bit 55): the generation
+    /// its valid entries carry, so a context switch drops only the lower
+    /// half's and keeps the kernel's.
+    gens: [[u32; 2]; 2],
+    /// Per EL and half: some entry since the last generation came from a
+    /// mapping larger than 4 KiB, which entries of other pages share (a TLBI
+    /// of one address then drops the whole half).
+    large: [[bool; 2]; 2],
 }
 
 type FetchEntry = (u64, u64, u32, u32);
 
 const FETCH_GLOBAL: u32 = 1 << 8;
+
+/// The EL0 jump-cache key of context number `ctx`: the number in the top 16
+/// bits, which alone make every (PC, context) pair's tag unique (see
+/// `CONTEXTS`), and a spread of it in bits 18..33, which the lookup's index
+/// folds onto bits 2..17. So two processes running the same code at the same
+/// addresses (a parent and its forked child) use different entries rather
+/// than each evicting the other's at every switch. Bits 0..1 stay clear: a
+/// key is never `translate::NEVER_KEY`.
+fn el0_jc_key(ctx: u16) -> u64 {
+    let spread = (ctx as u64).wrapping_mul(0x9e37) & 0xffff;
+    (ctx as u64) << 48 | spread << 18
+}
 
 /// How many context numbers there are. The number goes in an EL0 jump-cache
 /// tag's top 16 bits, which a PC's own are all zeros or all ones; two numbers
@@ -453,11 +472,21 @@ const FETCH_GLOBAL: u32 = 1 << 8;
 const CONTEXTS: u16 = 0x8000;
 
 impl FetchTlb {
+    fn new() -> Self {
+        FetchTlb {
+            entries: Box::new([[(0, 0, 0, 0); 256]; 2]),
+            gens: [[1; 2]; 2],
+            large: [[false; 2]; 2],
+        }
+    }
+
     /// The physical address `va` fetches from, the log2 size of its mapping,
     /// and whether the mapping is global.
     fn lookup(&self, el: u32, va: u64) -> Option<(u64, u32, bool)> {
-        let e = &self.entries[el.min(1) as usize][((va >> 12) & 255) as usize];
-        (e.0 == (va >> 12 << 1 | 1) && e.3 == self.generation).then_some((
+        let el = el.min(1) as usize;
+        let e = &self.entries[el][((va >> 12) & 255) as usize];
+        let generation = self.gens[el][(va >> 55 & 1) as usize];
+        (e.0 == (va >> 12 << 1 | 1) && e.3 == generation).then_some((
             e.1 | (va & 0xfff),
             e.2 & !FETCH_GLOBAL,
             e.2 & FETCH_GLOBAL != 0,
@@ -465,17 +494,54 @@ impl FetchTlb {
     }
 
     fn insert(&mut self, el: u32, va: u64, t: &mmu::Translation) {
+        let el = el.min(1) as usize;
+        let half = (va >> 55 & 1) as usize;
         let size = t.size_shift | if t.global { FETCH_GLOBAL } else { 0 };
-        self.entries[el.min(1) as usize][((va >> 12) & 255) as usize] =
-            (va >> 12 << 1 | 1, t.pa & !0xfff, size, self.generation);
+        if t.size_shift > 12 {
+            self.large[el][half] = true;
+        }
+        self.entries[el][((va >> 12) & 255) as usize] =
+            (va >> 12 << 1 | 1, t.pa & !0xfff, size, self.gens[el][half]);
+    }
+
+    /// Drops the entries of one EL's half of the address space.
+    fn drop_half(&mut self, el: usize, half: usize) {
+        self.large[el][half] = false;
+        self.gens[el][half] = self.gens[el][half].wrapping_add(1);
+        if self.gens[el][half] == 0 {
+            // Wrapped: forget every entry of the EL for real.
+            self.entries[el].fill((0, 0, 0, 0));
+            self.gens[el][half] = 1;
+        }
     }
 
     fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            // Wrapped: forget every entry for real.
-            self.entries.iter_mut().for_each(|t| t.fill((0, 0, 0, 0)));
-            self.generation = 1;
+        for el in 0..2 {
+            for half in 0..2 {
+                self.drop_half(el, half);
+            }
+        }
+    }
+
+    /// Drops the lower half's entries (a change of address space).
+    fn clear_low(&mut self) {
+        self.drop_half(0, 0);
+        self.drop_half(1, 0);
+    }
+
+    /// Drops what may translate `va` (a TLBI of it): its page's entry, or
+    /// the whole half where a larger mapping may cover it.
+    fn forget(&mut self, va: u64) {
+        let half = (va >> 55 & 1) as usize;
+        for el in 0..2 {
+            if self.large[el][half] {
+                self.drop_half(el, half);
+            } else {
+                let e = &mut self.entries[el][((va >> 12) & 255) as usize];
+                if e.0 == (va >> 12 << 1 | 1) {
+                    e.0 = 0;
+                }
+            }
         }
     }
 }
@@ -561,6 +627,14 @@ pub(crate) struct Counters {
     /// interrupt to take).
     pub sysreg_calls: u64,
     pub sysreg_call_exits: u64,
+    /// Data aborts taken in the memory slow path, without an exit.
+    pub fast_abort: u64,
+    /// TLBIs done through a call from translated code.
+    pub tlbi_calls: u64,
+    /// IC IVAUs found to need nothing by a call from translated code.
+    pub ic_calls: u64,
+    /// Jump-cache misses resolved by a call from the lookup, without an exit.
+    pub jc_calls: u64,
     /// Exits by system register (system words by their op0..op2 fields).
     pub sysregs: std::collections::BTreeMap<u16, u64>,
 }
@@ -589,6 +663,9 @@ pub struct Cpu {
     board: *const Board,
     /// The machine's CPUs, for kicks and broadcasts. Null when standalone.
     smp: *const Smp,
+    /// The code cache the dispatcher runs this CPU's blocks from, while
+    /// translated code runs (for `jc_lookup`); null outside `dispatch`.
+    cache_ptr: *mut CodeCache,
     /// Which CPU this is (its index into the board), for the GIC and PSCI.
     cpu: usize,
     /// Its MPIDR_EL1.
@@ -633,16 +710,14 @@ impl Cpu {
             mem,
             board: std::ptr::null(),
             smp: std::ptr::null(),
+            cache_ptr: std::ptr::null_mut(),
             cpu: 0,
             mpidr: 0x8000_0000,
             asid: None,
             tlbs: TlbBook::new(),
             walk: mmu::WalkCache::default(),
             counters: Counters::default(),
-            fetch: FetchTlb {
-                entries: Box::new([[(0, 0, 0, 0); 256]; 2]),
-                generation: 1,
-            },
+            fetch: FetchTlb::new(),
             jc: JcBook {
                 filled: [Filled::new(), Filled::new()],
                 pages: [HashSet::default(), HashSet::default()],
@@ -713,6 +788,9 @@ impl Cpu {
     /// the bare runner the EL0 tests use, with no board.
     pub fn run(&mut self, cache: &mut CodeCache) -> Stop {
         self.bind_cache(cache);
+        // With no board, exceptions and TLB maintenance come back here, as
+        // `Stop`s and exits: nothing is taken in translated code.
+        self.state.exc_slow = self.board.is_null() as u32;
         let mut chain: Option<(u64, u64)> = None;
         loop {
             let (target, cacheable) = self.next_block(cache, chain.take());
@@ -904,6 +982,16 @@ impl Cpu {
             _ => {}
         }
         if cached {
+            self.jc_remember(el_i, pc, entry, size_shift, global);
+        }
+        (entry, true)
+    }
+
+    /// Puts the block at host `entry` for guest `pc` (fetched through a
+    /// mapping of `size_shift`, global or not) in the jump cache of `el_i`,
+    /// with what a TLBI that reaches it must know.
+    fn jc_remember(&mut self, el_i: usize, pc: u64, entry: u64, size_shift: u32, global: bool) {
+        {
             let tag = if el_i == 0 {
                 pc ^ self.state.jc_key[0]
             } else {
@@ -939,7 +1027,87 @@ impl Cpu {
                 self.jc.el0_shared = true;
             }
         }
-        (entry, true)
+    }
+
+    /// A jump-cache miss in translated code (the lookup stub calls this with
+    /// the target in `next_pc`): the block the dispatcher would run next, if
+    /// it is already translated and nothing else needs the dispatcher, put
+    /// in the jump cache as the dispatcher would, so the stub jumps to it
+    /// instead of leaving. Returns its entry, or 0 to leave as before (a
+    /// block to translate, a fetch fault, debug, a misaligned PC, outside
+    /// `dispatch`). A guarded chain's lookup (hit or miss) comes here too,
+    /// and the chain is patched at once, as the dispatcher would after the
+    /// run: in a long run of translated code a later lookup would overwrite
+    /// the record and the chain would stay unpatched.
+    pub(crate) fn jc_lookup(&mut self, chain_hit: bool) -> u64 {
+        let pc = self.state.next_pc;
+        if self.cache_ptr.is_null()
+            || self.state.exc_slow != 0
+            || pc & 3 != 0
+            || self.trace.pc
+            || self.trace.trap_pc.is_some()
+            || !crate::translate::fast_exceptions()
+        {
+            return 0;
+        }
+        // SAFETY: set by `dispatch` around the run of translated code that
+        // called this; the dispatcher does not use the cache meanwhile.
+        let cache = unsafe { &mut *self.cache_ptr };
+        if !cache.fast {
+            return 0;
+        }
+        let epoch = cache.epoch();
+        if chain_hit {
+            // A guarded chain's lookup hit (in this CPU's own code): patch
+            // the chain now, as the dispatcher would after the run (a later
+            // lookup would overwrite the record), and go where it found.
+            if self.state.pending_site == 0 || self.state.pending_host == 0 {
+                return 0;
+            }
+            let entry = self.state.pending_host;
+            self.take_pending_chain(cache, epoch);
+            cache.sync();
+            self.counters.jc_calls += 1;
+            return entry;
+        }
+        let el = self.el();
+        let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
+            Some(hit) => hit,
+            None => match mmu::translate_cached(
+                &self.mem,
+                &self.state.mmu,
+                el,
+                pc,
+                Access::Execute,
+                &mut self.walk,
+            ) {
+                Ok(t) => {
+                    self.fetch.insert(el, pc, &t);
+                    (t.pa, t.size_shift, t.global)
+                }
+                Err(_) => return 0,
+            },
+        };
+        let Some(entry) = cache.lookup(&BlockKey { pa, mode: el }) else {
+            return 0;
+        };
+        let el_i = el.min(1) as usize;
+        self.jc_remember(el_i, pc, entry, size_shift, global);
+        // A record with an entry is an earlier chain's hit (in shared code,
+        // or another region's block), left for the dispatcher; one without
+        // is this lookup's own, a chain's miss.
+        let site = self.state.pending_site;
+        if site != 0 && self.state.pending_host == 0 {
+            self.state.pending_site = 0;
+            // A guarded chain's lookup missed: patch it to what was found,
+            // with its guard's key (as `find_block` does).
+            let key = pc ^ self.state.jc_key[el_i];
+            self.counters.guarded_chains += 1;
+            cache.chain_guarded(site, epoch, entry, key);
+            cache.sync();
+        }
+        self.counters.jc_calls += 1;
+        entry
     }
 
     /// Forgets every guarded chain's key if the numbers in them are about to
@@ -1090,8 +1258,8 @@ impl Cpu {
             self.tlbs.large[t][0].clear();
             self.tlbs.blocks[t][0].clear();
         }
-        self.fetch.clear();
-        self.walk.clear();
+        self.fetch.clear_low();
+        // The walk cache's lower-half entries are tagged with their table.
         if self.jc.el1_low {
             self.jc_flush(1);
         }
@@ -1136,7 +1304,7 @@ impl Cpu {
                 c
             }
         };
-        self.state.jc_key[0] = (ctx as u64) << 48;
+        self.state.jc_key[0] = el0_jc_key(ctx);
     }
 
     /// Retires the context numbers of address space `asid` (every one with
@@ -1178,7 +1346,16 @@ impl Cpu {
 
     /// Drops the translations of `va` (TLBI VAE1 and friends), including every
     /// piece of a block mapping that covers it.
+    #[cfg(test)]
     fn flush_va(&mut self, va: u64, asid: Option<u16>) {
+        self.flush_va_level(va, asid, false);
+    }
+
+    /// `flush_va`; with `leaf` (TLBI VALE1, VAALE1) the table descriptors the
+    /// walk cache holds stay, as the architecture lets them (those forms need
+    /// not reach any level but the last, so the guest uses them only when it
+    /// changed a last-level entry). Otherwise the walk cache is emptied.
+    fn flush_va_level(&mut self, va: u64, asid: Option<u16>, leaf: bool) {
         let page = va >> 12;
         let half = ((va >> 55) & 1) as usize;
         // The EL0 TLBs hold the running address space's lower-half
@@ -1224,8 +1401,10 @@ impl Cpu {
                 self.tlb_drop(t, TlbList::Large(half), covers);
             }
         }
-        self.fetch.clear();
-        self.walk.clear();
+        self.fetch.forget(va);
+        if !leaf {
+            self.walk.clear();
+        }
         for el in 0..2 {
             let in_large = match &self.jc.large[el] {
                 Some(list) => list.iter().any(|&(shift, base)| va >> shift == base),
@@ -1250,7 +1429,7 @@ impl Cpu {
     fn apply(&mut self, op: Remote, cache: &mut CodeCache, issuer: bool) {
         match op {
             Remote::FlushAll => self.flush_all(),
-            Remote::FlushVa(va, asid) => self.flush_va(va, asid),
+            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
             Remote::FlushUser(asid) => self.flush_user(asid),
             Remote::CodePage(pa) => {
                 if issuer {
@@ -1444,6 +1623,7 @@ impl Cpu {
                 continue;
             }
             let stepping_now = step_on && self.state.pstate & PSTATE_SS != 0;
+            self.state.exc_slow = debug as u32;
             let (target, cacheable) = self.next_block(cache, chain.take());
             self.state.dispatch_target = target;
             self.state.page_va = pc & !0xfff;
@@ -1468,8 +1648,12 @@ impl Cpu {
                     continue;
                 }
             }
+            // Translated code may look blocks up in it (`jc_lookup`); the
+            // dispatcher does not touch it meanwhile.
+            self.cache_ptr = &mut *cache;
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
+            self.cache_ptr = std::ptr::null_mut();
             smp.leave(self.cpu);
             let missed = self.take_pending_chain(cache, epoch);
             // One instruction ran: leave active-pending unless it faulted.
@@ -1891,6 +2075,24 @@ impl Cpu {
         // builds the full ESR; here record the fault class and FAR.
         self.state.exception_syndrome = fault.fsc as u64 | ((fault.write as u64) << 6);
         self.state.exception_kind = DATA_ABORT_KIND;
+    }
+
+    /// A data abort the memory slow path just recorded, taken at once when
+    /// nothing needs the dispatcher to look first (as for an SVC in
+    /// translated code: no self-hosted debug, no invalidation waiting for
+    /// this context synchronization). Returns whether it was taken: the
+    /// state is then at the vector, and the memory stub goes there through
+    /// the jump cache.
+    pub(crate) fn take_abort_now(&mut self) -> bool {
+        if !crate::translate::fast_exceptions()
+            || self.state.exc_slow != 0
+            || self.state.sync_request().load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        self.counters.fast_abort += 1;
+        self.handle_exception_exit();
+        true
     }
 
     /// Checks a watchpoint before an access; on a match it records a watchpoint
@@ -2676,6 +2878,11 @@ impl Cpu {
             return self.sysreg_exit(reg, rt, read, pc);
         }
         self.counters.sysreg_calls += 1;
+        if self.jc.forget_chains {
+            // A translation register's write retired every context number:
+            // the dispatcher forgets the chains' keys before more code runs.
+            self.state.exit_request().store(1, Ordering::Release);
+        }
         // What the dispatcher would look at before the next block: an
         // interrupt this access unmasked, raised or uncovered is taken there.
         if self.interrupt_may_be_taken() && self.poll_interrupts(board).is_some() {
@@ -2772,24 +2979,7 @@ impl Cpu {
             // CLREX: clear the exclusive monitor.
             self.state.monitor = MONITOR_CLEAR;
         } else if crn == 0b1000 && op1 == 0 {
-            // TLBI at EL1: CRm 0011 inner shareable (and 0001 outer), 0111 local.
-            let broadcast = crm != 0b0111;
-            // VA[55:12] is in bits 43:0, sign-extended from VA bit 55; the ASID
-            // in bits 63:48.
-            let va = (((xt << 20) as i64) >> 8) as u64 & !0xfff;
-            let width = if self.state.mmu.tcr_el1 & (1 << 36) != 0 {
-                0xffff
-            } else {
-                0xff
-            };
-            let asid = (xt >> 48) as u16 & width;
-            let op = match (crm, op2) {
-                (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
-                (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid)), // VA(L)E1
-                (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None), // VAA(L)E1
-                (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
-                _ => Remote::FlushAll, // range forms and the rest: everything
-            };
+            let (op, broadcast) = self.tlbi_op(word, xt);
             self.maintain(op, broadcast, cache);
         } else if crn == 0b0111 {
             match (op1, crm, op2) {
@@ -2809,6 +2999,122 @@ impl Cpu {
                 _ => {}
             }
         }
+    }
+
+    /// The operation a TLBI at EL1 (`word`, with Rt's value `xt`) asks for,
+    /// and whether it is for the inner shareable domain (every CPU).
+    fn tlbi_op(&self, word: u32, xt: u64) -> (Remote, bool) {
+        let crm = (word >> 8) & 0xf;
+        let op2 = (word >> 5) & 7;
+        // CRm 0011 inner shareable (and 0001 outer), 0111 local.
+        let broadcast = crm != 0b0111;
+        // VA[55:12] is in bits 43:0, sign-extended from VA bit 55; the ASID
+        // in bits 63:48.
+        let va = (((xt << 20) as i64) >> 8) as u64 & !0xfff;
+        let width = if self.state.mmu.tcr_el1 & (1 << 36) != 0 {
+            0xffff
+        } else {
+            0xff
+        };
+        let asid = (xt >> 48) as u16 & width;
+        let op = match (crm, op2) {
+            (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
+            (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid), op2 == 5), // VA(L)E1
+            (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None, op2 == 7), // VAA(L)E1
+            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
+            _ => Remote::FlushAll, // range forms and the rest: everything
+        };
+        (op, broadcast)
+    }
+
+    /// A TLB operation (never a code one) on this CPU.
+    fn apply_tlb(&mut self, op: Remote) {
+        match op {
+            Remote::FlushAll => self.flush_all(),
+            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
+            Remote::FlushUser(asid) => self.flush_user(asid),
+            Remote::CodePage(_) | Remote::CodeAll => unreachable!("not a TLB operation"),
+        }
+    }
+
+    /// A TLBI at EL1 a block makes through the memory stub (see
+    /// `translate::is_tlbi_word`), done as `handle_system_word` does it,
+    /// without leaving translated code. For the inner shareable domain with
+    /// other CPUs, this one is marked parked while it posts and waits (it
+    /// runs no guest code meanwhile, so other CPUs' broadcasts need not wait
+    /// for it, and two CPUs invalidating at once do not wait for each other),
+    /// then applies the TLB operations posted to it meanwhile; code ones stay
+    /// queued for its next context synchronization. Returns 0; the exit
+    /// request is set when the dispatcher must run before any more translated
+    /// code (chain keys to forget). Under the bare runner (`exc_slow`) it
+    /// sets up the exit instead and returns 1.
+    pub(crate) fn tlbi_call(&mut self, word: u32, pc: u64) -> u64 {
+        if self.state.exc_slow != 0 {
+            return self.system_word_exit(word, pc);
+        }
+        let rt = (word & 31) as usize;
+        let xt = if rt == 31 { 0 } else { self.state.x[rt] };
+        let (op, broadcast) = self.tlbi_op(word, xt);
+        self.counters.tlbi_calls += 1;
+        self.apply_tlb(op);
+        if broadcast {
+            let smp = self.smp;
+            if !smp.is_null() {
+                // SAFETY: set for the whole run.
+                let smp = unsafe { &*smp };
+                if smp.cpus() > 1 {
+                    smp.park(self.cpu, true);
+                    smp.broadcast(self.cpu, op);
+                    for op in smp.unpark(self.cpu) {
+                        self.counters.remote += 1;
+                        self.apply_tlb(op);
+                    }
+                }
+            }
+        }
+        if self.jc.forget_chains {
+            self.state.exit_request().store(1, Ordering::Release);
+        }
+        0
+    }
+
+    /// Sets up the exit the translator would have made for the maintenance
+    /// instruction `word` at `pc` (`system_exit`) and returns 1.
+    fn system_word_exit(&mut self, word: u32, pc: u64) -> u64 {
+        self.state.sysreg = SYSTEM_WORD_MARKER as u32;
+        self.state.sysreg_rt = word & 31;
+        self.state.sysreg_read = 0;
+        self.state.exception_syndrome = word as u64;
+        self.state.next_pc = pc.wrapping_add(4);
+        self.state.exit = Exit::Sysreg as u32;
+        1
+    }
+
+    /// An IC IVAU at EL1 a block makes through the memory stub: nothing to
+    /// do when the address does not translate (as in `handle_system_word`)
+    /// or no CPU ever translated code from its page (the shared bitmap
+    /// `Smp::maybe_code`, noted before any CPU reads a page's code: the
+    /// usual case of the kernel writing code it has not run yet, such as a
+    /// program's pages). Otherwise (code may have to be dropped, here and on
+    /// other CPUs) it sets up the exit for the dispatcher and returns 1.
+    pub(crate) fn ic_ivau_call(&mut self, word: u32, pc: u64) -> u64 {
+        if self.state.exc_slow == 0 && !self.smp.is_null() {
+            let rt = (word & 31) as usize;
+            let xt = if rt == 31 { 0 } else { self.state.x[rt] };
+            let regs = self.state.mmu;
+            let el = self.el();
+            match mmu::translate_cached(&self.mem, &regs, el, xt, Access::Read, &mut self.walk) {
+                Err(_) => return 0,
+                Ok(t) => {
+                    // SAFETY: set for the whole run.
+                    if !unsafe { &*self.smp }.maybe_code(t.pa & !0xfff) {
+                        self.counters.ic_calls += 1;
+                        return 0;
+                    }
+                }
+            }
+        }
+        self.system_word_exit(word, pc)
     }
 
     /// AT S1E{0,1}{R,W}: do a stage-1 translation of the VA in Rt and record
@@ -3243,6 +3549,57 @@ mod tests {
     }
 
     #[test]
+    fn the_fetch_tlb_keeps_the_kernel_across_a_switch_and_drops_one_page_for_a_tlbi() {
+        let page = |pa, size_shift| mmu::Translation {
+            pa,
+            writable: false,
+            page_shift: 12,
+            size_shift,
+            global: false,
+        };
+        let user = 0x0000_aaaa_0000_1000u64;
+        let kernel = 0xffff_8000_1000_0000u64;
+        let mut f = FetchTlb::new();
+        f.insert(0, user, &page(0x4000_1000, 12));
+        f.insert(0, user + 0x1000, &page(0x4000_5000, 12));
+        f.insert(1, kernel, &page(0x4100_0000, 21));
+        // A TLBI of one user page drops it alone.
+        f.forget(user);
+        assert_eq!(f.lookup(0, user), None);
+        assert_eq!(f.lookup(0, user + 0x1000).map(|t| t.0), Some(0x4000_5000));
+        assert!(f.lookup(1, kernel).is_some());
+        // A context switch drops the lower half and keeps the kernel's.
+        f.clear_low();
+        assert_eq!(f.lookup(0, user + 0x1000), None);
+        assert_eq!(f.lookup(1, kernel + 0x10).map(|t| t.0), Some(0x4100_0010));
+        // A TLBI inside a block drops every entry of its half.
+        f.insert(1, kernel + 0x1000, &page(0x4100_1000, 21));
+        f.forget(kernel + 0x5000);
+        assert_eq!(f.lookup(1, kernel), None);
+        assert_eq!(f.lookup(1, kernel + 0x1000), None);
+    }
+
+    #[test]
+    fn el0_jump_cache_keys_keep_tags_unique_and_spread_the_index() {
+        // Tags of (PC, context) pairs never collide: the top 16 bits hold
+        // the context, where PCs' own bits are all zeros or all ones.
+        let pcs = [0x0000_aaaa_bbbb_c000u64, 0xffff_8000_0001_0000, 0x40_0000];
+        let mut tags = std::collections::HashSet::new();
+        for ctx in [1u16, 2, 3, 0x7fff] {
+            assert_eq!(el0_jc_key(ctx) & 3, 0, "never NEVER_KEY");
+            for pc in pcs {
+                assert!(tags.insert(pc ^ el0_jc_key(ctx)));
+            }
+        }
+        // The same PC in two address spaces lands on different entries.
+        let pc = pcs[0];
+        assert_ne!(
+            JcEntry::index(pc ^ el0_jc_key(1)),
+            JcEntry::index(pc ^ el0_jc_key(2))
+        );
+    }
+
+    #[test]
     fn epilogue_symbol_resolves() {
         assert_ne!(CodeCache::epilogue_addr(), 0);
     }
@@ -3350,6 +3707,57 @@ mod tests {
             assert_eq!(cpu.state.x[23], 0x80);
             assert_eq!(cpu.state.x[20], far, "the operand survives the call");
             assert_eq!(cpu.counters.sysreg_call_exits, 0);
+        }
+
+        /// An ERET to EL0, an SVC there and a TLBI are all done without
+        /// leaving translated code: the exception entry is the one the
+        /// dispatcher makes (ESR, ELR, SPSR with the flags, SP banked, EL1h
+        /// with DAIF masked). The bare runner would stop at the ERET or the
+        /// SVC if either left the block.
+        #[test]
+        fn eret_svc_and_tlbi_stay_in_translated_code() {
+            const VBAR: u16 = SysReg::new(3, 0, 12, 0, 0).0;
+            const ELR: u16 = SysReg::new(3, 0, 4, 0, 1).0;
+            const SPSR: u16 = SysReg::new(3, 0, 4, 0, 0).0;
+            const ESR: u16 = SysReg::new(3, 0, 5, 2, 0).0;
+            let mut words = vec![0u32; 0x340];
+            words[..6].copy_from_slice(&[
+                msr(VBAR, 10),
+                msr(ELR, 11),
+                msr(SPSR, 12),
+                0xd5088320, // tlbi vae1is, x0
+                0xd69f03e0, // eret
+                brk(1),
+            ]);
+            // EL0, at RAM + 0x400: set Z, then SVC #5.
+            words[0x100..0x104].copy_from_slice(&[
+                movz(true, 4, 7, 0),
+                0xeb04009f, // cmp x4, x4
+                0xd40000a1, // svc #5
+                brk(2),
+            ]);
+            // The vector for a synchronous exception from EL0: VBAR + 0x400.
+            words[0x300..0x305].copy_from_slice(&[
+                mrs(1, ESR),
+                mrs(2, ELR),
+                mrs(3, SPSR),
+                0x910003e5, // mov x5, sp
+                brk(9),
+            ]);
+            let (mut cpu, mut cache, _board, _gic) = machine(&words, true);
+            cpu.state.x[10] = RAM + 0x800;
+            cpu.state.x[11] = RAM + 0x400;
+            cpu.state.x[12] = 0; // EL0t, DAIF clear
+            cpu.state.banked.sp_el0 = 0x7000;
+            cpu.state.sp = 0x9000;
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(9));
+            assert_eq!(cpu.state.x[1], 0x15 << 26 | 1 << 25 | 5, "ESR: SVC64, IL, imm");
+            assert_eq!(cpu.state.x[2], RAM + 0x40c, "ELR: after the SVC");
+            assert_eq!(cpu.state.x[3], 0x6000_0000, "SPSR: Z and C (equal), EL0t, DAIF clear");
+            assert_eq!(cpu.state.x[5], 0x9000, "SP_EL1 again");
+            assert_eq!(cpu.state.banked.sp_el0, 0x7000);
+            assert_eq!(cpu.state.pstate & 0x3cf, 0x3c5, "EL1h, DAIF masked");
+            assert_eq!(cpu.counters.tlbi_calls, 1);
         }
 
         /// A timer that fires on the write that enables it raises its PPI; an

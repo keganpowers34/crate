@@ -122,7 +122,12 @@ fn load_vectors(asm: &mut Asm) {
 /// site's `BL`. The site then reloads whichever of X15..X17 and X19..X29 the
 /// instruction names. On a fault the helper has recorded the exception, so
 /// the stub saves the rest of the registers and leaves through the epilogue.
-pub fn mem_stub(asm: &mut Asm, helper: u64) {
+///
+/// The helper may also have taken the exception itself (it returns 2, see
+/// `mem::jit_mem`): the stub then reloads the registers as on success and
+/// goes to the jump-cache lookup of EL1 code (`jc_el1`) for the vector,
+/// which is the PC in the state.
+pub fn mem_stub(asm: &mut Asm, helper: u64, jc_el1: u64) {
     asm.emit(str_imm(3, 17, SP, offsets::SLOW_SITE));
     asm.emit(str_imm(3, 30, SP, offsets::SLOW_RET));
     for n in (0..14).step_by(2) {
@@ -147,6 +152,21 @@ pub fn mem_stub(asm: &mut Asm, helper: u64) {
     asm.emit(ret_reg(16));
 
     asm.bind(fault);
+    let leave = asm.label();
+    asm.emit(sub_imm(true, 1, 0, 2, false));
+    asm.cbnz(true, 1, leave);
+    // Taken: every register as the guest has it, then the vector's block.
+    load_vectors(asm);
+    asm.emit(ldr_imm(3, 0, SP, offsets::NZCV));
+    asm.emit(msr(NZCV, 0));
+    for n in (0..14).step_by(2) {
+        asm.emit(ldp(n, n + 1, SP, offsets::x(n) as i32));
+    }
+    asm.emit(ldr_imm(3, 14, SP, offsets::x(14)));
+    asm.emit(ldr_imm(3, 30, SP, offsets::x(30)));
+    asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::PC));
+    asm.b_abs(jc_el1);
+    asm.bind(leave);
     // X0..X14, X30, the flags and the vectors are in the state already, and
     // X15..X17 always were; X19..X29 still hold the guest's values (the call
     // preserved them).
@@ -192,10 +212,29 @@ fn call_rust(asm: &mut Asm, helper: u64, with_site: bool) {
 /// literal (in X15) in `pending_site`, so the dispatcher chains the branch to
 /// what the lookup finds -- recorded in `pending_host` and `pending_key` on a
 /// hit, or the block it translates after a miss.
-pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -> JcStubs {
+///
+/// With `helper` (the memory helper, `mem::jit_mem`), a miss first asks it,
+/// with a null site, for the block the dispatcher would find
+/// (`Cpu::jc_lookup`): every register saved as the memory stub saves them,
+/// and on an answer restored, the target's page set and the block entered;
+/// otherwise the Branch exit, with the registers already in the state.
+pub fn jc_stubs(
+    asm: &mut Asm,
+    el: u32,
+    save: u64,
+    stats: bool,
+    copies: usize,
+    helper: Option<u64>,
+    own: Option<u32>,
+) -> JcStubs {
     let miss = asm.label();
     let kicked = asm.label();
     let leave = asm.label();
+    // Where these stubs start, near the start of their region: the chain
+    // hits' test of a region's own blocks is relative to it, so the stubs
+    // are the same words in every region.
+    let origin = asm.label();
+    asm.bind(origin);
     // A miss, from a lookup or from an empty entry: the key is in X17 (for
     // EL0 code the PC and the address space's context number in the top
     // bits) and, for EL1 code, the PC still in X16.
@@ -209,7 +248,51 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
     asm.emit(ldr_imm(3, 15, SP, offsets::JC_MISSES));
     asm.emit(add_imm(true, 15, 15, 1, false));
     asm.emit(str_imm(3, 15, SP, offsets::JC_MISSES));
-    asm.b(leave);
+    // A guarded chain's lookup that hit comes here too, with the target in
+    // NEXT_PC: the helper patches the chain at once (see `Cpu::jc_lookup`).
+    let call = asm.label();
+    if let Some(helper) = helper {
+        let none = asm.label();
+        // The site the helper is called with: 0 for a miss, 1 for a chain's
+        // hit (see `mem::jit_mem`).
+        asm.emit(str_imm(3, XZR, SP, offsets::SLOW_SITE));
+        asm.bind(call);
+        asm.emit(str_imm(3, 0, SP, offsets::x(0)));
+        asm.emit(str_imm(3, 30, SP, offsets::x(30)));
+        for n in (1..13).step_by(2) {
+            asm.emit(stp(n, n + 1, SP, offsets::x(n) as i32));
+        }
+        asm.emit(str_imm(3, 13, SP, offsets::x(13)));
+        asm.emit(str_imm(3, 14, SP, offsets::x(14)));
+        asm.emit(mrs(0, NZCV));
+        asm.emit(str_imm(3, 0, SP, offsets::NZCV));
+        save_vectors(asm);
+        call_rust(asm, helper, true);
+        asm.cbz(true, 0, none);
+        asm.emit(mov(15, 0));
+        load_vectors(asm);
+        asm.emit(ldr_imm(3, 0, SP, offsets::NZCV));
+        asm.emit(msr(NZCV, 0));
+        for n in (0..14).step_by(2) {
+            asm.emit(ldp(n, n + 1, SP, offsets::x(n) as i32));
+        }
+        asm.emit(ldr_imm(3, 14, SP, offsets::x(14)));
+        asm.emit(ldr_imm(3, 30, SP, offsets::x(30)));
+        asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        asm.emit(and_imm(true, 17, JUMP_REG, !0xfff));
+        asm.emit(str_imm(3, 17, SP, offsets::PAGE_VA));
+        asm.emit(br(15));
+        // Not found: the Branch exit. X0..X14, X30, the flags and the
+        // vectors are in the state; X19..X29 still hold the guest's.
+        asm.bind(none);
+        asm.emit(movz(true, 0, Exit::Branch as u32, 0));
+        asm.emit(str_imm(2, 0, SP, offsets::EXIT));
+        save_x19_to_x29(asm);
+        asm.emit(ldr_imm(3, 0, SP, offsets::EPILOGUE));
+        asm.emit(br(0));
+    } else {
+        asm.b(leave);
+    }
     asm.bind(kicked);
     asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
     asm.bind(leave);
@@ -232,6 +315,35 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
     asm.b(miss);
     // A chain's lookup first records its site for the dispatcher, and on a
     // hit the entry and key it found.
+    // A chain's lookup that hit, when a helper patches chains: the PC back in
+    // X16 (for EL0 the tag replaced it; the key, in X17, has it), then the
+    // call.
+    // Only for an entry in the 2^shift bytes from the stubs (`own`, about
+    // the region's own; the helper checks the rest): X15 the entry, the key
+    // stored in PENDING_KEY, X17 free (EL0's key is in PENDING_KEY; EL1's
+    // tag compared equal), the flags the guest's.
+    let chain_hit = asm.label();
+    if let (Some(_), Some(shift)) = (helper, own) {
+        let not_own = asm.label();
+        asm.bind(chain_hit);
+        asm.adr(17, origin);
+        asm.emit(sub_reg(true, 17, 15, 17));
+        asm.emit(lsr_imm(17, 17, shift));
+        asm.cbnz(true, 17, not_own);
+        if el == 0 {
+            asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::jc_key(0)));
+            asm.emit(ldr_imm(3, 17, SP, offsets::PENDING_HOST + 8));
+            asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
+        }
+        asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        asm.emit(movz(true, 17, 1, 0));
+        asm.emit(str_imm(3, 17, SP, offsets::SLOW_SITE));
+        asm.b(call);
+        // Another region's block: go there, the record left for the
+        // dispatcher as before.
+        asm.bind(not_own);
+        asm.emit(br(15));
+    }
     let lookup = |asm: &mut Asm, ret: bool, chain: bool| {
         let (src, kicked, miss) = if ret {
             (30, kicked30, miss30)
@@ -274,6 +386,10 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
         asm.cbnz(true, tag, miss);
         if chain {
             asm.emit(stp(15, key, SP, offsets::PENDING_HOST as i32));
+            if helper.is_some() && own.is_some() {
+                asm.b(chain_hit);
+                return;
+            }
         }
         asm.emit(if ret { ret_reg(15) } else { br(15) });
     };

@@ -113,6 +113,9 @@ pub struct CodeCache {
     helper: u64,
     /// Fast paths on in the code this cache makes.
     pub fast: bool,
+    /// Whether the jump-cache helper patches this region's guarded chains
+    /// on a lookup's hit (not for the shared code's region).
+    own_chains: bool,
     /// Bumped whenever the cache is emptied, so a chain site recorded before
     /// it is known to be gone.
     epoch: u64,
@@ -300,7 +303,7 @@ impl SharedCode {
         fast: bool,
         smp: Option<Arc<crate::smp::Smp>>,
     ) -> Arc<Self> {
-        let cache = CodeCache::with_region(region, helper, fast);
+        let cache = CodeCache::with_region_for(region, helper, fast, false);
         let stubs_end = cache.cursor;
         let base = cache.exec(0);
         let end = cache.exec(cache.capacity);
@@ -842,6 +845,13 @@ pub enum TranslateError {
 impl CodeCache {
     /// A cache in `region`, whose slow path calls `helper`.
     pub fn with_region(region: JitRegion, helper: u64, fast: bool) -> Self {
+        Self::with_region_for(region, helper, fast, true)
+    }
+
+    /// `with_region`; `own_chains` false for the shared code's region, whose
+    /// guarded chains the jump-cache helper does not patch from a hit (they
+    /// often cannot be patched yet, and would call it at every pass).
+    fn with_region_for(region: JitRegion, helper: u64, fast: bool, own_chains: bool) -> Self {
         let capacity = region.len().min(MAX_REGION);
         let mut cache = CodeCache {
             capacity,
@@ -874,6 +884,7 @@ impl CodeCache {
             read_gen: None,
             sepoch: 0,
             shared_views: 0,
+            own_chains,
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -991,14 +1002,26 @@ impl CodeCache {
         let mut asm = Asm::new();
         emit::save_stub(&mut asm);
         self.stubs.save = self.place(asm);
-        let mut asm = Asm::new();
-        emit::mem_stub(&mut asm, self.helper);
-        self.stubs.mem = self.place(asm);
         let stats = std::env::var_os("CRATE_JIT_STATS").is_some();
         for el in 0..2 {
             let mut asm = Asm::new();
             let base = self.exec(self.cursor);
-            let at = emit::jc_stubs(&mut asm, el, self.stubs.save, stats, emit::JC_COPIES);
+            let lookups = crate::translate::fast_exceptions() && self.fast;
+            // A chain's lookup that hits calls the helper to patch the chain
+            // only when its target is within 2^n bytes of these stubs, at
+            // the region's start (a block's own region; a chain into shared
+            // code is never patched).
+            let own = (lookups && self.own_chains)
+                .then(|| usize::BITS - 1 - self.capacity.leading_zeros());
+            let at = emit::jc_stubs(
+                &mut asm,
+                el,
+                self.stubs.save,
+                stats,
+                emit::JC_COPIES,
+                lookups.then_some(self.helper),
+                own,
+            );
             self.place(asm);
             let el = el as usize;
             self.stubs.jc[el] = base + at.first as u64;
@@ -1007,6 +1030,10 @@ impl CodeCache {
             self.stubs.jc_miss[el] = base + at.miss as u64;
             self.stubs.jc_chain[el] = base + at.chain as u64;
         }
+        // After the lookups: a fault the helper takes goes to EL1's.
+        let mut asm = Asm::new();
+        emit::mem_stub(&mut asm, self.helper, self.stubs.jc[1]);
+        self.stubs.mem = self.place(asm);
     }
 
     /// Writes finished code at the cursor and returns its executable address.
