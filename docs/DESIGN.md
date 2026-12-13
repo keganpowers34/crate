@@ -383,7 +383,10 @@ it. A CPU checks the epoch after it counts itself in guest code and, if it
 moved, forgets its lookups and guard keys, empties its jump caches and finds
 its block again, so none runs old code after the space is reused; chains
 recorded while the old code ran are not patched, and no CPU's own code chains
-into shared code. The CPU that issues an IC IVAU drops the page's
+into shared code. A region that fills again within 20 seconds of its reuse
+is not emptied again (the kernel's code does not fit, and emptying would make
+every CPU translate everything over and over): its blocks stay shared and new
+ones go to each CPU's own cache. The CPU that issues an IC IVAU drops the page's
 shared blocks (the others drop their own lookups of them as they apply it),
 and a block translated from words read before such a drop is not shared, so
 an old translation cannot become everyone's.
