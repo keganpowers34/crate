@@ -341,6 +341,10 @@ pub struct CpuState {
     /// entries; for EL1, a generation. Either changes whenever the jump
     /// cache would drop an entry for the target.
     pub jc_key: [u64; 2],
+    /// The CPU's own guard keys for the guarded chains of the code all CPUs
+    /// share (`cache::SharedCode`): a table of u64 indexed by the chain's
+    /// slot, which only this CPU's dispatcher writes.
+    pub guard_table: u64,
     /// The real host stack top, restored into SP before calling back to Rust.
     pub host_sp: u64,
     /// This block's own address, so a helper can be handed it.
@@ -479,6 +483,7 @@ pub mod offsets {
     pub const fn jc_key(el: u32) -> u32 {
         at(offset_of!(CpuState, jc_key)) + 8 * if el == 0 { 0 } else { 1 }
     }
+    pub const GUARD_TABLE: u32 = at(offset_of!(CpuState, guard_table));
     pub const SELF_PTR: u32 = at(offset_of!(CpuState, self_ptr));
     pub const CPU_PTR: u32 = at(offset_of!(CpuState, cpu_ptr));
     pub const DISPATCH_TARGET: u32 = at(offset_of!(CpuState, dispatch_target));

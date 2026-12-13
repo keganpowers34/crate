@@ -69,6 +69,11 @@ pub struct Ctx {
     pub stubs: Stubs,
     /// The CPU's MPIDR_EL1, which its code reads as a constant.
     pub mpidr: u64,
+    /// For code every CPU runs (`cache::SharedCode`): the first slot of the
+    /// CPUs' guard tables the block's guarded chains take, one each. A
+    /// shared block keeps no CPU's key in its code: each CPU's guard key is
+    /// in its own table (`CpuState::guard_table`).
+    pub guard_slots: Option<u32>,
 }
 
 impl Ctx {
@@ -533,6 +538,8 @@ pub struct Block {
     /// The code holds a value of this CPU alone (its MPIDR_EL1), so it may
     /// not serve another CPU.
     pub per_cpu: bool,
+    /// Guard-table slots the block's guarded chains took (`Ctx::guard_slots`).
+    pub guard_count: u32,
     slow: Vec<SlowSite>,
     /// The slow-path literals (the instruction word, and its offset in the
     /// page), placed after the code of the section that uses them.
@@ -666,6 +673,7 @@ impl Block {
             terminated: false,
             fetch_faulted: false,
             per_cpu: false,
+            guard_count: 0,
             slow: spare.slow,
             literals: spare.literals,
             cache: RegCache::default(),
@@ -1999,12 +2007,32 @@ impl Block {
         let el = self.ctx.el.min(1);
         let fail = self.asm.label();
         let site = self.asm.label();
+        // Shared code: the literal holds the slot of the CPU's own key
+        // instead of the key.
+        let slot = self.ctx.guard_slots.map(|first| {
+            let slot = first + self.guard_count;
+            self.guard_count += 1;
+            slot
+        });
         self.asm.set_cold(true);
-        let literal = self.asm.value_and_address_literal(NEVER_KEY, site);
+        let literal = self
+            .asm
+            .value_and_address_literal(slot.map_or(NEVER_KEY, |s| s as u64), site);
         self.asm.set_cold(false);
         self.asm.emit(ldr_imm(3, 17, SP, offsets::jc_key(el)));
         self.asm.emit(eor_reg(true, 17, 17, JUMP_REG, LSL, 0));
-        self.asm.ldr_literal(15, literal);
+        match slot {
+            None => self.asm.ldr_literal(15, literal),
+            Some(slot) => {
+                let at = slot * 8;
+                assert!(at < 1 << 24, "guard slot {slot} out of reach");
+                self.asm.emit(ldr_imm(3, 15, SP, offsets::GUARD_TABLE));
+                if at >> 12 != 0 {
+                    self.asm.emit(add_imm(true, 15, 15, at >> 12, true));
+                }
+                self.asm.emit(ldr_imm(3, 15, 15, at & 0xfff));
+            }
+        }
         self.asm.emit(emit::sub_reg(true, 17, 17, 15));
         self.asm.cbnz(true, 17, fail);
         self.asm.emit(and_imm(true, 15, JUMP_REG, !0xfff));
@@ -2622,6 +2650,7 @@ mod tests {
             debug: false,
             stubs: Stubs::default(),
             mpidr: 0,
+            guard_slots: None,
         };
         Block::new(ctx, 0x4000_0000, Spare::default())
     }

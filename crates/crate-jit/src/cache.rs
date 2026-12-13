@@ -135,6 +135,292 @@ pub struct CodeCache {
     /// Memory for copying a template's code and cold code (kept).
     scratch: Vec<u32>,
     scratch_cold: Vec<u32>,
+    /// The code all the machine's CPUs run (`SharedCode`), if any.
+    scode: Option<Arc<SharedCode>>,
+    /// The shared blocks this CPU looked up, by key, to their entries, and
+    /// their keys by physical page, so dropping a page forgets them.
+    views: FastMap<BlockKey, u64>,
+    view_pages: FastMap<u64, Vec<BlockKey>>,
+    /// This CPU's guard keys for the guarded chains of shared code, by slot
+    /// (`CpuState::guard_table` points here), the slots given a key, and
+    /// those slots by the physical page their chain goes to.
+    guard_table: Vec<u64>,
+    guard_set: Vec<u32>,
+    guard_into: FastMap<u64, Vec<u32>>,
+    /// `SharedCode::published` when this CPU last synchronized its
+    /// instruction fetch with it.
+    seen: u64,
+    /// Shared blocks this CPU looked up (statistics).
+    pub shared_views: u64,
+}
+
+/// The code all of a machine's CPUs run: kernel (EL1) blocks, translated
+/// once into one region and executed by every CPU, instead of each CPU
+/// translating (or copying a template of) the same block into its own cache.
+///
+/// What would tie a block to one CPU is kept out of it or out of here:
+/// - its branches to the stubs go to the shared region's own stubs, which
+///   reach everything per-CPU through the state register;
+/// - a guarded chain's key, which holds the CPU's jump-cache generation, is
+///   not in the code: the guard reads it from the running CPU's own table
+///   (`CpuState::guard_table`) at the slot the block's literal names. Only
+///   that CPU's dispatcher writes its table;
+/// - a block that reads MPIDR_EL1 (inlined), a debug (single-step) block and
+///   a fetch-fault block stay in each CPU's own cache, as does all EL0 code.
+///
+/// Concurrency (see `docs`/the module comment for the ARM rules): blocks are
+/// written once, under the lock, at fresh addresses, by the translating CPU,
+/// which then cleans and invalidates them to the point of unification (DC
+/// CVAU / IC IVAU, broadcast to the inner-shareable domain) and waits for
+/// that with DSB ISH before publishing them. Another CPU reaches a new block
+/// only (1) through its own dispatcher, which runs an ISB before guest code
+/// whenever anything was published since its last one, or (2) through a
+/// chain patched into shared code, which is patched only once every CPU that
+/// was running guest code at publication has left it since (so its next
+/// entry runs that ISB). Patches are single aligned 32-bit stores replacing
+/// one B with another B, which the architecture lets other CPUs execute
+/// concurrently, seeing either branch. A guarded chain's branch is patched at
+/// most once, so a CPU's key for it always describes where it goes. Nothing
+/// is ever written over code another CPU may run: dropped blocks' space is
+/// not reused, and when the region fills, new blocks go to each CPU's own
+/// cache as before.
+pub struct SharedCode {
+    inner: Mutex<SharedInner>,
+    /// The region's executable range.
+    base: u64,
+    end: u64,
+    /// Bumped once new code is visible to every CPU's instruction cache.
+    published: AtomicU64,
+    /// Guard slots handed out (stored before `published` moves).
+    slots: std::sync::atomic::AtomicU32,
+    /// No more blocks fit.
+    full: std::sync::atomic::AtomicBool,
+    smp: Option<Arc<crate::smp::Smp>>,
+    /// Blocks translated here, and translations kept by one CPU instead.
+    pub made: AtomicU64,
+    pub refused: AtomicU64,
+}
+
+struct SharedInner {
+    cache: CodeCache,
+    /// Publications not yet known to be seen by every CPU: the sequence
+    /// number, and the CPUs then running guest code with their generations.
+    unsettled: std::collections::VecDeque<(u64, Vec<(usize, u64)>)>,
+    /// Every publication up to this one is seen by every CPU.
+    settled: u64,
+    /// The publication each entry came with, by offset, while unsettled.
+    entry_seq: FastMap<usize, u64>,
+    /// Guarded chains' branches patched, to the entry each now goes to.
+    sites: FastMap<u64, u64>,
+    next_slot: u32,
+    seq: u64,
+}
+
+/// The most guard slots: a CPU's table is at most 8 MiB.
+const MAX_GUARD_SLOTS: u32 = 1 << 20;
+
+impl SharedInner {
+    /// Whether every CPU has synchronized its instruction fetch since the
+    /// block entered at `off` was published.
+    fn settled(&mut self, off: usize, smp: Option<&crate::smp::Smp>) -> bool {
+        let Some(&seq) = self.entry_seq.get(&off) else {
+            return true;
+        };
+        while let Some((s, running)) = self.unsettled.front() {
+            if !smp.is_none_or(|smp| smp.passed(running)) {
+                break;
+            }
+            self.settled = *s;
+            self.unsettled.pop_front();
+        }
+        if seq <= self.settled {
+            self.entry_seq.remove(&off);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SharedCode {
+    /// Shared code in `region`, whose slow path calls `helper`, for the CPUs
+    /// of `smp` (None: one thread only, as in tests).
+    pub fn new(region: JitRegion, helper: u64, fast: bool, smp: Option<Arc<crate::smp::Smp>>) -> Arc<Self> {
+        let cache = CodeCache::with_region(region, helper, fast);
+        let base = cache.exec(0);
+        let end = cache.exec(cache.capacity);
+        Arc::new(SharedCode {
+            inner: Mutex::new(SharedInner {
+                cache,
+                unsettled: Default::default(),
+                settled: 0,
+                entry_seq: FastMap::default(),
+                sites: FastMap::default(),
+                next_slot: 0,
+                seq: 0,
+            }),
+            base,
+            end,
+            published: AtomicU64::new(0),
+            slots: Default::default(),
+            full: Default::default(),
+            smp,
+            made: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        })
+    }
+
+    fn contains(&self, a: u64) -> bool {
+        a >= self.base && a < self.end
+    }
+
+    /// Bytes of the region used, and the live blocks (entries) in it.
+    pub fn usage(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.cache.used(), inner.cache.block_count())
+    }
+
+    /// The shared block for `key`, translating it here if there is none.
+    /// None if the block may not be shared (it is the CPU's own) or the
+    /// region is full: the CPU translates it into its own cache.
+    fn get(&self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(e) = inner.cache.lookup(&key) {
+            return Some(e);
+        }
+        if self.full.load(Ordering::Relaxed) {
+            return None;
+        }
+        if inner.next_slot + MAX_BLOCK as u32 > MAX_GUARD_SLOTS {
+            self.full.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let inner = &mut *inner;
+        let ctx = Ctx {
+            stubs: inner.cache.stubs,
+            guard_slots: Some(inner.next_slot),
+            mpidr: 0,
+            ..ctx
+        };
+        let spare = std::mem::take(&mut inner.cache.spare);
+        let block = translate::translate(ctx, pc, words, MAX_BLOCK, spare);
+        if block.per_cpu || block.fetch_faulted {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            inner.cache.spare = block.into_spare();
+            return None;
+        }
+        let slots = block.guard_count;
+        let page = key.pa >> 12;
+        let before = inner.cache.cursor;
+        let Ok(entry) = inner.cache.install(key, block, None) else {
+            self.full.store(true, Ordering::Relaxed);
+            return None;
+        };
+        self.made.fetch_add(1, Ordering::Relaxed);
+        inner.next_slot += slots;
+        self.slots.store(inner.next_slot, Ordering::SeqCst);
+        // Visible to every CPU's instruction fetch (DC CVAU, IC IVAU to the
+        // inner-shareable domain, DSB ISH), then published.
+        inner.cache.sync();
+        inner.seq += 1;
+        let seq = inner.seq;
+        self.published.store(seq, Ordering::SeqCst);
+        let running = self.smp.as_ref().map(|s| s.running()).unwrap_or_default();
+        if running.is_empty() {
+            if inner.unsettled.is_empty() {
+                inner.settled = seq;
+            } else {
+                inner.unsettled.push_back((seq, running));
+            }
+        } else {
+            inner.unsettled.push_back((seq, running));
+        }
+        if inner.settled != seq {
+            // The block's entries (its start and its calls' return points),
+            // all at or after where its code went.
+            let start = (entry - self.base) as usize;
+            debug_assert!(start >= before);
+            let offs: Vec<usize> = inner.cache.pages.get(&page).into_iter().flatten()
+                .filter_map(|k| inner.cache.blocks.get(k).copied())
+                .filter(|&o| o >= start && o < inner.cache.cursor)
+                .collect();
+            for o in offs {
+                inner.entry_seq.insert(o, seq);
+            }
+        }
+        Some(entry)
+    }
+
+    /// Patches the direct chain at `site` (a branch in shared code) to the
+    /// shared block entered at `entry`, if every CPU may already run it.
+    fn chain(&self, site: u64, entry: u64) {
+        if !self.contains(entry) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let off = (entry - self.base) as usize;
+        if !inner.cache.entry_pages.contains_key(&off) || !inner.settled(off, self.smp.as_deref()) {
+            return;
+        }
+        let epoch = inner.cache.epoch;
+        inner.cache.chain(site, epoch, entry);
+        inner.cache.sync();
+    }
+
+    /// Points the guarded chain whose literal is at `literal` at the shared
+    /// block entered at `entry`, unless it already goes elsewhere or not
+    /// every CPU may run the block yet. Returns the chain's slot and the
+    /// physical page of the block when the branch goes there.
+    fn chain_guarded(&self, literal: u64, entry: u64) -> Option<(u32, u64)> {
+        if !self.contains(entry) || !self.contains(literal) || literal + 16 > self.end || literal & 7 != 0 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let base = self.base;
+        let cursor = inner.cache.cursor as u64;
+        // SAFETY: inside the region, a literal written before it was
+        // published and never changed: the slot, then the branch's address.
+        let [slot, site] = unsafe { (literal as *const [u64; 2]).read() };
+        let off = (entry - base) as usize;
+        let page = *inner.cache.entry_pages.get(&off)?;
+        let delta = entry.wrapping_sub(site) as i64;
+        if site < base || site >= base + cursor || !(-(1 << 27)..(1 << 27)).contains(&delta) || slot >= MAX_GUARD_SLOTS as u64 {
+            return None;
+        }
+        match inner.sites.get(&site) {
+            Some(&to) if to == entry => {}
+            Some(_) => return None,
+            None => {
+                if !inner.settled(off, self.smp.as_deref()) {
+                    return None;
+                }
+                let at = (site - base) as usize;
+                let mut w = inner.cache.region.writer();
+                w.patch_word(at, b(delta));
+                drop(w);
+                inner.cache.dirty.push((at, 4));
+                inner.cache.sync();
+                inner.sites.insert(site, entry);
+            }
+        }
+        Some((slot as u32, page))
+    }
+
+    /// Drops the shared blocks translated from the 4 KiB physical page at
+    /// `pa`: CPUs translate it afresh. (Their space is not reused.)
+    pub fn invalidate_page(&self, pa: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.cache.invalidate_page(pa);
+    }
+
+    /// Drops every shared block.
+    pub fn invalidate_all(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let c = &mut inner.cache;
+        c.blocks.clear();
+        c.pages.clear();
+        c.entry_pages.clear();
+    }
 }
 
 /// Blocks translated by one CPU, kept for the others of the machine (see the
@@ -337,6 +623,17 @@ impl Templates {
     }
 }
 
+/// A context synchronization event: this thread's instruction fetch sees
+/// the code made visible (to the point of unification, by any CPU) before.
+#[inline]
+fn isb() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a barrier.
+    unsafe {
+        std::arch::asm!("isb", options(nostack, preserves_flags))
+    };
+}
+
 /// Whether every template placed is checked against a translation of its
 /// own (`CRATE_JIT_SHARE_VERIFY=1`; slow, for testing).
 fn verify_templates() -> bool {
@@ -378,6 +675,14 @@ impl CodeCache {
             shared_hits: 0,
             scratch: Vec::new(),
             scratch_cold: Vec::new(),
+            scode: None,
+            views: FastMap::default(),
+            view_pages: FastMap::default(),
+            guard_table: Vec::new(),
+            guard_set: Vec::new(),
+            guard_into: FastMap::default(),
+            seen: 0,
+            shared_views: 0,
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -387,6 +692,37 @@ impl CodeCache {
     /// Shares translations with the other caches given the same templates.
     pub fn share(&mut self, templates: Arc<Templates>) {
         self.shared = Some(templates);
+    }
+
+    /// Runs the kernel (EL1) code from `code`, which the other CPUs given it
+    /// run too, wherever it can be shared.
+    pub fn share_code(&mut self, code: Arc<SharedCode>) {
+        self.scode = Some(code);
+    }
+
+    /// The shared code, if this cache runs any.
+    pub fn shared_code(&self) -> Option<&Arc<SharedCode>> {
+        self.scode.as_ref()
+    }
+
+    /// Before translated code runs, once this CPU counts as running guest
+    /// code (`Smp::enter`): if shared code was published since the last
+    /// time, synchronizes this CPU's instruction fetch with it (ISB) and
+    /// makes the guard table cover its slots. Returns the table's address.
+    #[inline]
+    pub fn entering(&mut self) -> Option<u64> {
+        let code = self.scode.as_ref()?;
+        let published = code.published.load(Ordering::SeqCst);
+        if published != self.seen {
+            self.seen = published;
+            isb();
+            let slots = code.slots.load(Ordering::SeqCst) as usize;
+            if slots > self.guard_table.len() {
+                let n = slots.next_power_of_two().max(4096);
+                self.guard_table.resize(n, translate::NEVER_KEY);
+            }
+        }
+        Some(self.guard_table.as_ptr() as u64)
     }
 
     /// Where the stubs are from the start of the region: caches with the
@@ -480,7 +816,11 @@ impl CodeCache {
 
     /// The entry of a cached block.
     pub fn lookup(&self, key: &BlockKey) -> Option<u64> {
-        self.blocks.get(key).map(|&off| self.exec(off))
+        match self.blocks.get(key) {
+            Some(&off) => Some(self.exec(off)),
+            None if self.scode.is_some() => self.views.get(key).copied(),
+            None => None,
+        }
     }
 
     /// Translates the block for `key`, at guest `pc`, from `words` (the guest
@@ -489,6 +829,18 @@ impl CodeCache {
     /// epoch).
     pub fn translate(&mut self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> u64 {
         let limit = if ctx.debug { 1 } else { MAX_BLOCK };
+        // Kernel code: the block every CPU runs, if it may be shared.
+        if let Some(code) = &self.scode {
+            if key.mode == 1 && !ctx.debug && ctx.fast {
+                if let Some(entry) = code.get(key, pc, words, ctx) {
+                    self.shared_views += 1;
+                    if self.views.insert(key, entry).is_none() {
+                        self.view_pages.entry(key.pa >> 12).or_default().push(key);
+                    }
+                    return entry;
+                }
+            }
+        }
         let shared = if ctx.debug { None } else { self.shared.clone() };
         let tkey = Templates::key(key, pc, ctx.fast);
         if let Some(templates) = &shared {
@@ -752,6 +1104,12 @@ impl CodeCache {
     /// Patches the branch at `site` (a host address in this region, recorded
     /// by a block's exit in `epoch`) to jump to the block entered at `entry`.
     pub fn chain(&mut self, site: u64, epoch: u64, entry: u64) {
+        if let Some(code) = &self.scode {
+            if code.contains(site) {
+                code.chain(site, entry);
+                return;
+            }
+        }
         if epoch != self.epoch {
             return;
         }
@@ -776,6 +1134,22 @@ impl CodeCache {
     /// block entered at `entry`, and its guard to let the branch through for
     /// `key`.
     pub fn chain_guarded(&mut self, literal: u64, epoch: u64, entry: u64, key: u64) {
+        if let Some(code) = &self.scode {
+            if code.contains(literal) {
+                // Shared code: the branch is everyone's, the key this CPU's.
+                if let Some((slot, page)) = code.chain_guarded(literal, entry) {
+                    let Some(k) = self.guard_table.get_mut(slot as usize) else {
+                        return;
+                    };
+                    if *k == translate::NEVER_KEY {
+                        self.guard_set.push(slot);
+                        self.guard_into.entry(page).or_default().push(slot);
+                    }
+                    *k = key;
+                }
+                return;
+            }
+        }
         if epoch != self.epoch {
             return;
         }
@@ -823,6 +1197,15 @@ impl CodeCache {
     pub fn forget_chains(&mut self) {
         let guarded = std::mem::take(&mut self.guarded);
         self.forget(&guarded);
+        self.forget_shared_guards();
+    }
+
+    /// Makes every guard of shared code this CPU gave a key fail for it.
+    fn forget_shared_guards(&mut self) {
+        for slot in self.guard_set.drain(..) {
+            self.guard_table[slot as usize] = translate::NEVER_KEY;
+        }
+        self.guard_into.clear();
     }
 
     /// Makes the guards of the chains with these literals fail.
@@ -849,7 +1232,22 @@ impl CodeCache {
         if let Some(literals) = self.into.remove(&(pa >> 12)) {
             self.forget(&literals);
         }
-        match self.pages.remove(&(pa >> 12)) {
+        let mut viewed = false;
+        if self.scode.is_some() {
+            if let Some(slots) = self.guard_into.remove(&(pa >> 12)) {
+                for slot in slots {
+                    // Stays in guard_set: forgetting it again is harmless.
+                    self.guard_table[slot as usize] = translate::NEVER_KEY;
+                }
+            }
+            if let Some(keys) = self.view_pages.remove(&(pa >> 12)) {
+                for k in keys {
+                    self.views.remove(&k);
+                }
+                viewed = true;
+            }
+        }
+        viewed | match self.pages.remove(&(pa >> 12)) {
             Some(keys) => {
                 for k in keys {
                     if let Some(off) = self.blocks.remove(&k) {
@@ -864,7 +1262,7 @@ impl CodeCache {
 
     /// Whether any block was translated from the 4 KiB physical page at `pa`.
     pub fn has_code(&self, pa: u64) -> bool {
-        self.pages.contains_key(&(pa >> 12))
+        self.pages.contains_key(&(pa >> 12)) || self.view_pages.contains_key(&(pa >> 12))
     }
 
     /// Empties the cache. Safe only between block runs.
@@ -876,6 +1274,11 @@ impl CodeCache {
         self.guarded.clear();
         self.entry_pages.clear();
         self.into.clear();
+        self.views.clear();
+        self.view_pages.clear();
+        if !self.guard_set.is_empty() {
+            self.forget_shared_guards();
+        }
         // What was written before is gone; the stubs written next are dirty.
         self.dirty.clear();
         self.epoch += 1;
@@ -913,6 +1316,7 @@ mod tests {
             debug: false,
             stubs: *cache.stubs(),
             mpidr: 0,
+            guard_slots: None,
         };
         // add x0, x0, #1 (500 times); br x1: a long block, whose exit branch
         // to the stubs lies well past the cursor.
@@ -938,6 +1342,7 @@ mod tests {
             debug: false,
             stubs: *cache.stubs(),
             mpidr: 0,
+            guard_slots: None,
         };
         // add x0, x0, #1 ; bl +8 ; add x0, x0, #2 ; ret ; add x0, x0, #3
         let words = [
@@ -973,6 +1378,7 @@ mod tests {
             debug: false,
             stubs: *cache.stubs(),
             mpidr,
+            guard_slots: None,
         }
     }
 
@@ -1228,5 +1634,188 @@ mod tests {
         tr(&mut take, key(39), 39 << 12, &CODE, 1);
         tr(&mut take, key(38), 38 << 12, &CODE, 1);
         assert_eq!(take.shared_hits, 2);
+    }
+
+    fn shared_pair(bytes: usize) -> (Arc<SharedCode>, Vec<CodeCache>) {
+        let code = SharedCode::new(JitRegion::new_dual(bytes).unwrap(), 0x1000, true, None);
+        let caches = (0..2)
+            .map(|_| {
+                let mut c =
+                    CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+                c.share_code(code.clone());
+                c
+            })
+            .collect();
+        (code, caches)
+    }
+
+    fn in_region(c: &CodeCache, e: u64) -> bool {
+        let base = c.region.exec_base() as u64;
+        (base..base + c.capacity as u64).contains(&e)
+    }
+
+    #[test]
+    fn kernel_code_is_translated_once_for_every_cpu() {
+        let (code, mut caches) = shared_pair(1 << 20);
+        let key = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1,
+        };
+        let pc = 0xffff_8000_0000_1000;
+        let a = tr(&mut caches[0], key, pc, &CODE, 0);
+        let b = tr(&mut caches[1], key, pc, &CODE, 1);
+        assert_eq!(a, b, "the same block");
+        assert!(code.contains(a) && !in_region(&caches[0], a));
+        assert_eq!(code.made.load(Ordering::Relaxed), 1);
+        assert_eq!(caches[1].lookup(&key), Some(a));
+        // The call's return point is a shared entry too.
+        let after = BlockKey {
+            pa: 0x4000_100c,
+            mode: 1,
+        };
+        assert_eq!(code.usage().1, 2);
+        let r = tr(&mut caches[1], after, pc + 12, &CODE[3..], 1);
+        assert!(r > a && code.contains(r));
+        assert_eq!(code.made.load(Ordering::Relaxed), 1, "found, not translated");
+        // EL0 code and debug blocks are each CPU's own.
+        let user = BlockKey {
+            pa: 0x4000_1000,
+            mode: 0,
+        };
+        let ctx0 = Ctx {
+            el: 0,
+            ..el1_ctx(&caches[0], 0)
+        };
+        let u = caches[0].translate(user, 0x1000, &CODE, ctx0);
+        assert!(in_region(&caches[0], u));
+        let debug = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1 | 4,
+        };
+        let ctxd = Ctx {
+            debug: true,
+            ..el1_ctx(&caches[0], 0)
+        };
+        let d = caches[0].translate(debug, pc, &CODE, ctxd);
+        assert!(in_region(&caches[0], d));
+    }
+
+    #[test]
+    fn code_reading_mpidr_stays_with_its_cpu() {
+        let (code, mut caches) = shared_pair(1 << 20);
+        // mrs x0, mpidr_el1 ; ret
+        let words = [0xd538_00a0, 0xd65f_03c0];
+        let key = BlockKey {
+            pa: 0x4000_3000,
+            mode: 1,
+        };
+        let a = tr(&mut caches[0], key, 0x1000, &words, 0);
+        let b = tr(&mut caches[1], key, 0x1000, &words, 1);
+        assert!(in_region(&caches[0], a) && in_region(&caches[1], b));
+        assert_eq!(code.made.load(Ordering::Relaxed), 0);
+        assert_eq!(code.refused.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_dropped_page_is_translated_afresh_into_new_space() {
+        let (code, mut caches) = shared_pair(1 << 20);
+        let key = BlockKey {
+            pa: 0x4000_2000,
+            mode: 1,
+        };
+        let a = tr(&mut caches[0], key, 0x2000, &CODE, 0);
+        assert_eq!(tr(&mut caches[1], key, 0x2000, &CODE, 1), a);
+        assert!(caches[1].has_code(key.pa));
+        // CPU 0 issues the invalidation: the shared block goes, and so do
+        // both CPUs' views of it as each applies it.
+        code.invalidate_page(key.pa);
+        assert!(caches[0].invalidate_page(key.pa));
+        let mut new = CODE;
+        new[0] = 0x9100_0c00;
+        let b = tr(&mut caches[0], key, 0x2000, &new, 0);
+        assert!(b > a, "never over the old block, which CPU 1 may still run");
+        assert_eq!(caches[1].lookup(&key), Some(a), "until CPU 1 applies it");
+        assert!(caches[1].invalidate_page(key.pa));
+        assert_eq!(caches[1].lookup(&key), None);
+        assert_eq!(tr(&mut caches[1], key, 0x2000, &new, 1), b);
+    }
+
+    #[test]
+    fn a_full_shared_region_leaves_new_blocks_to_each_cpu() {
+        let (code, mut caches) = shared_pair(64 << 10);
+        let mut private = 0;
+        for i in 0..400u64 {
+            let key = BlockKey {
+                pa: 0x4000_0000 + (i << 12),
+                mode: 1,
+            };
+            let e = tr(&mut caches[0], key, i << 12, &CODE, 0);
+            if in_region(&caches[0], e) {
+                private += 1;
+            } else {
+                assert!(code.contains(e));
+            }
+        }
+        assert!(private > 0 && code.made.load(Ordering::Relaxed) > 0);
+        assert!(code.full.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_guarded_chain_in_shared_code_keeps_each_cpus_key_apart() {
+        let (code, mut caches) = shared_pair(1 << 20);
+        // b +0x1000 (to the next page) ; and there, add x0, x0, #1 ; br x1
+        let from = BlockKey {
+            pa: 0x4000_4000,
+            mode: 1,
+        };
+        let to = BlockKey {
+            pa: 0x4000_5000,
+            mode: 1,
+        };
+        let a = tr(&mut caches[0], from, 0x4000, &[0x1400_0400], 0);
+        let t = tr(&mut caches[0], to, 0x5000, &[0x9100_0400, 0xd61f_0020], 0);
+        // The block's literal: its slot (the first, 0), then its branch.
+        // In the cold code, at the end of the segment.
+        let cold = {
+            let inner = code.inner.lock().unwrap();
+            inner.cache.exec(inner.cache.cold)
+        };
+        let n = ((code.base + SEGMENT as u64 - cold) / 8) as usize;
+        // SAFETY: inside the region, written.
+        let words = unsafe { std::slice::from_raw_parts(cold as *const u64, n) };
+        let i = (0..n - 1)
+            .find(|&i| words[i] == 0 && (a..a + 512).contains(&words[i + 1]))
+            .expect("the guard's literal");
+        let literal = cold + 8 * i as u64;
+        let site = words[i + 1];
+        for c in caches.iter_mut() {
+            c.entering();
+            assert!(c.guard_table.len() >= 1);
+        }
+        let k0 = 0x5000 ^ (3 << 48);
+        caches[0].chain_guarded(literal, 0, t, k0);
+        assert_eq!(caches[0].guard_table[0], k0);
+        assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY, "CPU 1's key is its own");
+        let word = unsafe { (site as *const u32).read() };
+        assert_eq!(word, b(t as i64 - site as i64), "the branch goes to the target");
+        // Another target is refused: the branch is patched once.
+        let other = tr(&mut caches[1], BlockKey { pa: 0x4000_6000, mode: 1 }, 0x6000, &CODE, 1);
+        caches[1].chain_guarded(literal, 0, other, 0x6000);
+        assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY);
+        assert_eq!(unsafe { (site as *const u32).read() }, word);
+        // CPU 1 takes the same target with its own key.
+        caches[1].chain_guarded(literal, 0, t, 0x5000);
+        assert_eq!(caches[1].guard_table[0], 0x5000);
+        // Dropping the target's page fails each CPU's guard as it applies it.
+        code.invalidate_page(to.pa);
+        caches[0].invalidate_page(to.pa);
+        assert_eq!(caches[0].guard_table[0], translate::NEVER_KEY);
+        assert_eq!(caches[1].guard_table[0], 0x5000);
+        caches[1].invalidate_page(to.pa);
+        assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY);
+        // And the jump-cache generation wrapping forgets every key.
+        caches[1].chain_guarded(literal, 0, t, 0x5000);
+        caches[1].forget_chains();
+        assert_eq!(caches[1].guard_table[0], translate::NEVER_KEY);
     }
 }

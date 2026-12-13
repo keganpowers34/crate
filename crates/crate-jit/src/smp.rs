@@ -410,6 +410,21 @@ impl Smp {
         running
     }
 
+    /// The CPUs running guest code now, each with its generation, for
+    /// `passed`: once it holds, every CPU has entered guest code again (or
+    /// not at all) since this was called. Asks nothing of them.
+    pub fn running(&self) -> Vec<(usize, u64)> {
+        fence(Ordering::SeqCst);
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(cpu, slot)| {
+                let g = slot.generation.load(Ordering::SeqCst);
+                (g & 1 == 1).then_some((cpu, g))
+            })
+            .collect()
+    }
+
     /// Every CPU `post_flush` named has left guest code since, so none can
     /// use a translation from before it. Not merely because the run has
     /// stopped: a CPU still finishes the block it is in, and may store

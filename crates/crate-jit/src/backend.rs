@@ -18,7 +18,7 @@ use crate_core::board::Board;
 use crate_core::memory::GuestMemory;
 use crate_host::jit::JitRegion;
 
-pub use crate::cache::CodeCache;
+pub use crate::cache::{CodeCache, SharedCode};
 use crate::cache::{BlockKey, FastHasher};
 use crate::mmu::{self, Access};
 use crate::smp::{Remote, Smp};
@@ -186,6 +186,21 @@ impl CodeCache {
 
     pub fn epilogue_addr() -> u64 {
         epilogue_addr()
+    }
+}
+
+impl SharedCode {
+    /// Shared code in a region of `bytes` of its own, for CPUs driven by
+    /// threads with no machine (tests): blocks may be chained to at once.
+    pub fn standalone(bytes: usize, fast: bool) -> crate_core::Result<Arc<Self>> {
+        let helper: unsafe extern "C" fn(*mut Cpu, *const u8, *mut CpuState) -> u64 =
+            crate::mem::jit_mem;
+        Ok(SharedCode::new(
+            JitRegion::new_dual(bytes)?,
+            helper as usize as u64,
+            fast,
+            None,
+        ))
     }
 }
 
@@ -696,6 +711,9 @@ impl Cpu {
             self.state.page_va = self.state.pc & !0xfff;
             self.state.chain_site = 0;
             let epoch = cache.epoch();
+            if let Some(table) = cache.entering() {
+                self.state.guard_table = table;
+            }
             // SAFETY: the state is a stable heap box; the enter trampoline runs
             // the block at `target` and returns the exit code.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
@@ -799,6 +817,7 @@ impl Cpu {
             debug,
             stubs: *cache.stubs(),
             mpidr: self.mpidr,
+            guard_slots: None,
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -1209,19 +1228,31 @@ impl Cpu {
         }
     }
 
-    /// Applies an operation another CPU (or this one) asked for.
-    fn apply(&mut self, op: Remote, cache: &mut CodeCache) {
+    /// Applies an operation another CPU (or, `issuer`, this one) asked for.
+    /// The CPU that issues a code invalidation also drops the shared code it
+    /// reaches, so every CPU translates the page afresh from then on.
+    fn apply(&mut self, op: Remote, cache: &mut CodeCache, issuer: bool) {
         match op {
             Remote::FlushAll => self.flush_all(),
             Remote::FlushVa(va, asid) => self.flush_va(va, asid),
             Remote::FlushUser(asid) => self.flush_user(asid),
             Remote::CodePage(pa) => {
+                if issuer {
+                    if let Some(code) = cache.shared_code() {
+                        code.invalidate_page(pa);
+                    }
+                }
                 if cache.invalidate_page(pa) {
                     self.counters.jc_flush_reason[4] += 1;
                     self.code_dropped();
                 }
             }
             Remote::CodeAll => {
+                if issuer {
+                    if let Some(code) = cache.shared_code() {
+                        code.invalidate_all();
+                    }
+                }
                 cache.reset();
                 self.forget_emptied_cache(cache);
             }
@@ -1230,7 +1261,7 @@ impl Cpu {
 
     /// Does `op` here and, for the inner-shareable forms, on every other CPU.
     fn maintain(&mut self, op: Remote, broadcast: bool, cache: &mut CodeCache) {
-        self.apply(op, cache);
+        self.apply(op, cache, true);
         if broadcast {
             if let Some(smp) = self.smp() {
                 if smp.cpus() > 1 {
@@ -1247,7 +1278,7 @@ impl Cpu {
         };
         for op in ops {
             self.counters.remote += 1;
-            self.apply(op, cache);
+            self.apply(op, cache, false);
         }
     }
 }
@@ -1409,6 +1440,9 @@ impl Cpu {
             if !smp.enter(self.cpu) {
                 self.apply_remote(cache);
                 continue;
+            }
+            if let Some(table) = cache.entering() {
+                self.state.guard_table = table;
             }
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
@@ -2247,13 +2281,30 @@ impl Jit {
         }
     }
 
-    fn caches(&self, count: usize) -> crate_core::Result<Vec<CodeCache>> {
+    /// Each CPU's cache and, with `shared`, the region of the code they all
+    /// run (`cache::SharedCode`): in a region of its own, or in a slice of the
+    /// one region as large as a CPU's.
+    fn caches(
+        &self,
+        count: usize,
+        shared: bool,
+    ) -> crate_core::Result<(Vec<CodeCache>, Option<JitRegion>)> {
         match &self.memory {
-            CodeMemory::PerCpu(bytes) => (0..count)
-                .map(|_| CodeCache::with_mode(*bytes, self.fast))
-                .collect(),
+            CodeMemory::PerCpu(bytes) => {
+                let caches = (0..count)
+                    .map(|_| CodeCache::with_mode(*bytes, self.fast))
+                    .collect::<crate_core::Result<Vec<_>>>()?;
+                let region = if shared {
+                    Some(JitRegion::new_dual((*bytes).min(crate::cache::MAX_REGION))?)
+                } else {
+                    None
+                };
+                Ok((caches, region))
+            }
             CodeMemory::Shared(region) => {
-                let slices = region.clone().split(count, crate::cache::MAX_REGION)?;
+                let parts = count + shared as usize;
+                let mut slices = region.clone().split(parts, crate::cache::MAX_REGION)?;
+                let scode = if shared { Some(slices.remove(0)) } else { None };
                 if slices[0].len() < MIN_CPU_REGION {
                     return Err(crate_core::Error::Jit(format!(
                         "{} KiB of code for each of {count} CPUs; each needs {} KiB",
@@ -2266,10 +2317,13 @@ impl Jit {
                     region.len() >> 20,
                     slices[0].len() >> 10
                 );
-                Ok(slices
-                    .into_iter()
-                    .map(|slice| CodeCache::in_region(slice, self.fast))
-                    .collect())
+                Ok((
+                    slices
+                        .into_iter()
+                        .map(|slice| CodeCache::in_region(slice, self.fast))
+                        .collect(),
+                    scode,
+                ))
             }
         }
     }
@@ -2341,7 +2395,21 @@ impl crate_core::board::CpuBackend for Jit {
         let count = board.cpu_count();
         let smp = Arc::new(Smp::new(count, board.run.clone()));
         let mut cpus: Vec<Box<Cpu>> = (0..count).map(|c| Cpu::for_board(board, &smp, c)).collect();
-        let mut caches = self.caches(count)?;
+        // The CPUs run one copy of the kernel's code (see
+        // `cache::SharedCode`), unless `CRATE_JIT_SHARED_CACHE=0`.
+        let shared_code = count > 1
+            && self.fast
+            && std::env::var_os("CRATE_JIT_SHARED_CACHE").is_none_or(|v| v != "0");
+        let (mut caches, scode_region) = self.caches(count, shared_code)?;
+        if let Some(region) = scode_region {
+            let helper: unsafe extern "C" fn(*mut Cpu, *const u8, *mut CpuState) -> u64 =
+                crate::mem::jit_mem;
+            let helper = helper as usize as u64;
+            let code = crate::cache::SharedCode::new(region, helper, self.fast, Some(smp.clone()));
+            for cache in &mut caches {
+                cache.share_code(code.clone());
+            }
+        }
         // The CPUs share the work of translating the same guest code (see
         // `cache::Templates`), unless `CRATE_JIT_NO_SHARE=1`.
         if count > 1 && std::env::var_os("CRATE_JIT_NO_SHARE").is_none_or(|v| v == "0") {
@@ -2487,10 +2555,19 @@ impl Cpu {
                 c.sysregs.clear();
                 c.jc_misses = self.state.jc_misses;
                 c.jc_lookups = self.state.jc_lookups;
+                let (scode, sblocks) = cache.shared_code().map_or((0, 0), |c| c.usage());
+                let (smade, srefused) = cache.shared_code().map_or((0, 0), |c| {
+                    (c.made.load(Ordering::Relaxed), c.refused.load(Ordering::Relaxed))
+                });
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} smade={} srefused={} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
                     self.cpu,
                     cache.block_count(),
+                    cache.shared_views,
+                    scode >> 10,
+                    sblocks,
+                    smade,
+                    srefused,
                     cache.shared_hits,
                     cache.template_bytes().1 >> 10,
                     cache.template_counts(),
@@ -3651,7 +3728,7 @@ mod tests {
         assert_eq!(run(&mut cpu, &mut cache), (30, Stop::Brk(2)), "remapped");
         // Rewritten, with IC IVAU.
         words(pa_b2, &b_code(100, 3));
-        cpu.apply(Remote::CodePage(pa_b2), &mut cache);
+        cpu.apply(Remote::CodePage(pa_b2), &mut cache, false);
         assert_eq!(run(&mut cpu, &mut cache), (300, Stop::Brk(3)), "rewritten");
         // A global mapping, remapped with a TLBI VAE1 for another address
         // space, which reaches it all the same.
