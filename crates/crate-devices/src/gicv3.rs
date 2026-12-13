@@ -676,7 +676,9 @@ fn write_banked(
 /// 12 with CRm 8..12, or ICC_PMR_EL1), so other registers -- the timer's,
 /// which a guest touches on every tick -- are turned away without the lock.
 fn is_cpu_interface_register(reg: SysReg) -> bool {
-    reg == ICC_PMR_EL1 || (reg.0 >> 7 == SysReg::new(3, 0, 12, 0, 0).0 >> 7 && (8..=12).contains(&((reg.0 >> 3) & 0xf)))
+    reg == ICC_PMR_EL1
+        || (reg.0 >> 7 == SysReg::new(3, 0, 12, 0, 0).0 >> 7
+            && (8..=12).contains(&((reg.0 >> 3) & 0xf)))
 }
 
 fn is_ap_register(reg: SysReg) -> bool {
@@ -1221,7 +1223,11 @@ mod tests {
             for intid in 0..total {
                 let irq = state.irq(cpu, intid).unwrap();
                 let routed = intid < PRIVATE || state.routed_to(intid - PRIVATE, cpu);
-                if irq.enabled && irq.pending() && !irq.active && irq.group1 == wanted && routed
+                if irq.enabled
+                    && irq.pending()
+                    && !irq.active
+                    && irq.group1 == wanted
+                    && routed
                     && best.is_none_or(|(_, p)| irq.priority < p)
                 {
                     best = Some((intid, irq.priority));
@@ -1247,18 +1253,28 @@ mod tests {
                 cpu.igrpen0 = rand(4) != 0;
                 cpu.igrpen1 = rand(4) != 0;
                 cpu.pmr = (rand(32) as u8) << 3;
-                cpu.ap = [rand(2) as u32 * (1 << rand(32)), rand(2) as u32 * (1 << rand(32))];
+                cpu.ap = [
+                    rand(2) as u32 * (1 << rand(32)),
+                    rand(2) as u32 * (1 << rand(32)),
+                ];
             }
             // Sparse: a few interesting interrupts, the rest idle.
             let total = PRIVATE + state.spis.len();
             for c in 0..ncpus {
                 for intid in 0..PRIVATE {
-                    state.cpus[c].private[intid] = Irq { edge: intid < 16, ..Irq::default() };
+                    state.cpus[c].private[intid] = Irq {
+                        edge: intid < 16,
+                        ..Irq::default()
+                    };
                 }
             }
             for spi in 0..state.spis.len() {
                 *state.spis.get_mut(spi).unwrap() = Irq::default();
-                state.routes[spi] = if rand(4) == 0 { IROUTER_IRM } else { rand(ncpus as u64) };
+                state.routes[spi] = if rand(4) == 0 {
+                    IROUTER_IRM
+                } else {
+                    rand(ncpus as u64)
+                };
             }
             for _ in 0..rand(12) {
                 let c = rand(ncpus as u64) as usize;
@@ -1275,13 +1291,19 @@ mod tests {
                 state.spis.maybe_pending.set(true);
             }
             for c in 0..ncpus {
-                let want = [reference(&state, c, Group::G0), reference(&state, c, Group::G1)];
+                let want = [
+                    reference(&state, c, Group::G0),
+                    reference(&state, c, Group::G1),
+                ];
                 found += want.iter().filter(|w| w.is_some()).count();
                 assert_eq!(state.highest_pending_both(c), want, "round {round} cpu {c}");
                 assert_eq!(state.highest_pending(c, Group::G0), want[0]);
                 assert_eq!(state.highest_pending(c, Group::G1), want[1]);
                 let signalled = |g: Group| state.beats_mask(c, want[g as usize]);
-                assert_eq!(state.signals(c), (signalled(Group::G1), signalled(Group::G0)));
+                assert_eq!(
+                    state.signals(c),
+                    (signalled(Group::G1), signalled(Group::G0))
+                );
             }
         }
         assert!(found > 200, "the states exercise the search: {found}");
@@ -1290,18 +1312,36 @@ mod tests {
     #[test]
     fn every_cpu_interface_register_is_in_its_space() {
         for reg in [
-            ICC_PMR_EL1, ICC_IAR0_EL1, ICC_EOIR0_EL1, ICC_HPPIR0_EL1, ICC_BPR0_EL1, ICC_AP0R0_EL1,
-            ICC_AP0R3_EL1, ICC_AP1R0_EL1, ICC_AP1R3_EL1, ICC_DIR_EL1, ICC_RPR_EL1, ICC_SGI1R_EL1,
-            ICC_ASGI1R_EL1, ICC_SGI0R_EL1, ICC_IAR1_EL1, ICC_EOIR1_EL1, ICC_HPPIR1_EL1,
-            ICC_BPR1_EL1, ICC_CTLR_EL1, ICC_SRE_EL1, ICC_IGRPEN0_EL1, ICC_IGRPEN1_EL1,
+            ICC_PMR_EL1,
+            ICC_IAR0_EL1,
+            ICC_EOIR0_EL1,
+            ICC_HPPIR0_EL1,
+            ICC_BPR0_EL1,
+            ICC_AP0R0_EL1,
+            ICC_AP0R3_EL1,
+            ICC_AP1R0_EL1,
+            ICC_AP1R3_EL1,
+            ICC_DIR_EL1,
+            ICC_RPR_EL1,
+            ICC_SGI1R_EL1,
+            ICC_ASGI1R_EL1,
+            ICC_SGI0R_EL1,
+            ICC_IAR1_EL1,
+            ICC_EOIR1_EL1,
+            ICC_HPPIR1_EL1,
+            ICC_BPR1_EL1,
+            ICC_CTLR_EL1,
+            ICC_SRE_EL1,
+            ICC_IGRPEN0_EL1,
+            ICC_IGRPEN1_EL1,
         ] {
             assert!(is_cpu_interface_register(reg), "{reg:?}");
         }
         for reg in [
-            SysReg::new(3, 3, 14, 3, 1), // CNTV_CTL_EL0
-            SysReg::new(3, 3, 14, 3, 2), // CNTV_CVAL_EL0
-            SysReg::new(3, 0, 12, 0, 0), // VBAR_EL1
-            SysReg::new(3, 0, 12, 1, 0), // ISR_EL1
+            SysReg::new(3, 3, 14, 3, 1),  // CNTV_CTL_EL0
+            SysReg::new(3, 3, 14, 3, 2),  // CNTV_CVAL_EL0
+            SysReg::new(3, 0, 12, 0, 0),  // VBAR_EL1
+            SysReg::new(3, 0, 12, 1, 0),  // ISR_EL1
             SysReg::new(3, 4, 12, 12, 0), // EL2's ICH space
             SysReg::new(3, 0, 4, 6, 1),
         ] {

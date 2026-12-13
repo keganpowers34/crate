@@ -2353,7 +2353,11 @@ impl Cpu {
                 None => false,
             }
         } else {
-            let value = if rt == 31 { 0 } else { self.state.x[rt as usize] };
+            let value = if rt == 31 {
+                0
+            } else {
+                self.state.x[rt as usize]
+            };
             self.write_sysreg(board, reg, value)
         };
         if !done {
@@ -2926,7 +2930,10 @@ mod tests {
         /// GICv3 whose distributor and redistributor are set up the way
         /// Linux does it, with the virtual timer's PPI (INTID 27) enabled in
         /// group 1. The CPU interface (PMR, IGRPEN1) is left to the guest.
-        fn machine(words: &[u32], irq_masked: bool) -> (Box<Cpu>, CodeCache, Box<Board>, Arc<GicV3>) {
+        fn machine(
+            words: &[u32],
+            irq_masked: bool,
+        ) -> (Box<Cpu>, CodeCache, Box<Board>, Arc<GicV3>) {
             let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10000).unwrap());
             let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
             for (i, w) in words.iter().enumerate() {
@@ -3093,13 +3100,16 @@ mod tests {
             cpu.smp = &smp as *const Smp;
             let now = crate_host::jit::counter::now();
             let freq = crate_host::jit::counter::frequency();
-            let soon = now + freq / 10; // 100 ms
-            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, soon);
+            let far = now + 10 * freq; // 10 s: not reached while the test runs
+            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, far);
             assert_eq!(smp.alarm().get(0), None, "not enabled yet");
             cpu.write_sysreg(&board, sr::CNTV_CTL_EL0, 1);
-            assert_eq!(smp.alarm().get(0), Some(soon));
+            assert_eq!(smp.alarm().get(0), Some(far));
             cpu.read_sysreg(&board, sr::CNTV_CTL_EL0);
-            assert_eq!(smp.alarm().get(0), Some(soon));
+            assert_eq!(smp.alarm().get(0), Some(far));
+            // A deadline that passes (whether or not the alarm got it first).
+            let soon = crate_host::jit::counter::now() + freq / 1000;
+            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, soon);
             while crate_host::jit::counter::now() < soon {
                 std::thread::yield_now();
             }
@@ -3108,7 +3118,7 @@ mod tests {
             cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, soon);
             assert_eq!(smp.alarm().get(0), None, "fired: nothing to wait for");
             assert!(cpu.vtimer_line);
-            let later = soon + freq;
+            let later = soon + 10 * freq;
             cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, later);
             assert_eq!(smp.alarm().get(0), Some(later));
             cpu.write_sysreg(&board, sr::CNTV_CTL_EL0, 3); // masked
@@ -3120,7 +3130,15 @@ mod tests {
         #[test]
         fn only_timer_and_gic_registers_are_called() {
             use crate::translate::{is_sysreg_word, sysreg_by_call};
-            for r in [CNTV_CTL, CNTV_CVAL, CNTV_TVAL, ICC_PMR, ICC_IAR1, ICC_EOIR1, ICC_IGRPEN1] {
+            for r in [
+                CNTV_CTL,
+                CNTV_CVAL,
+                CNTV_TVAL,
+                ICC_PMR,
+                ICC_IAR1,
+                ICC_EOIR1,
+                ICC_IGRPEN1,
+            ] {
                 assert!(sysreg_by_call(r), "{:?}", SysReg(r));
             }
             for r in [
