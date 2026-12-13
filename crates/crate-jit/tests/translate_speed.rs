@@ -14,7 +14,7 @@
 use std::time::Instant;
 
 use crate_host::jit::JitRegion;
-use crate_jit::cache::{BlockKey, CodeCache, MAX_REGION};
+use crate_jit::cache::{BlockKey, CodeCache, MAX_REGION, Templates};
 use crate_jit::translate::Ctx;
 
 #[test]
@@ -34,6 +34,20 @@ fn translation_speed() {
     let region = JitRegion::new_dual(MAX_REGION).unwrap();
     // The helper is never called: nothing here runs.
     let mut cache = CodeCache::with_region(region, 0x1000, true);
+    // SHARE=make: translate, keeping templates for another CPU; SHARE=place:
+    // another cache translates first, then this one places its templates.
+    let share = std::env::var("SHARE").unwrap_or_default();
+    let mut other = None;
+    if share == "make" || share == "place" {
+        let templates = Templates::new(2);
+        cache.share(templates.clone());
+        if share == "place" {
+            let mut o =
+                CodeCache::with_region(JitRegion::new_dual(MAX_REGION).unwrap(), 0x1000, true);
+            o.share(templates);
+            other = Some(o);
+        }
+    }
     let (mut blocks, mut instructions) = (0u64, 0u64);
     let started = Instant::now();
     let rounds: usize = std::env::var("ROUNDS")
@@ -56,6 +70,13 @@ fn translation_speed() {
                     stubs: *cache.stubs(),
                     mpidr: 0,
                 };
+                if let Some(o) = &mut other {
+                    let ctx = Ctx {
+                        stubs: *o.stubs(),
+                        ..ctx
+                    };
+                    o.translate(key, pc, &page_words[start..], ctx);
+                }
                 cache.translate(key, pc, &page_words[start..], ctx);
                 blocks += 1;
                 instructions += (page_words.len() - start).min(16) as u64;
@@ -63,6 +84,7 @@ fn translation_speed() {
         }
     }
     let took = started.elapsed();
+    eprintln!("placed from templates: {}", cache.shared_hits);
     eprintln!(
         "{blocks} blocks in {:.3} s: {:.2} us a block ({instructions} instructions at least)",
         took.as_secs_f64(),

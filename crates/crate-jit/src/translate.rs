@@ -530,6 +530,9 @@ pub struct Block {
     /// retries, the dispatcher has to re-translate the now-mapped instruction
     /// rather than re-run this abort forever.
     pub fetch_faulted: bool,
+    /// The code holds a value of this CPU alone (its MPIDR_EL1), so it may
+    /// not serve another CPU.
+    pub per_cpu: bool,
     slow: Vec<SlowSite>,
     /// The slow-path literals (the instruction word, and its offset in the
     /// page), placed after the code of the section that uses them.
@@ -662,6 +665,7 @@ impl Block {
             page: pc >> 12,
             terminated: false,
             fetch_faulted: false,
+            per_cpu: false,
             slow: spare.slow,
             literals: spare.literals,
             cache: RegCache::default(),
@@ -678,6 +682,12 @@ impl Block {
             member: spare.member,
             ops: spare.ops,
         }
+    }
+
+    /// How many guest words, from the start, the block was translated from:
+    /// the same words at the same PC (in the same context) translate the same.
+    pub fn guest_len(&self) -> usize {
+        self.ops.len()
     }
 
     /// The block's memory, emptied, for the next translation.
@@ -2189,7 +2199,10 @@ impl Block {
             r if r == sr::DCZID_EL0 => Some(crate::backend::DCZID_EL0),
             r if r == sr::CTR_EL0 => Some(crate::backend::CTR_EL0),
             r if r == sr::MIDR_EL1 && el1 => Some(crate::backend::MIDR_EL1),
-            r if r == sr::MPIDR_EL1 && el1 => Some(self.ctx.mpidr),
+            r if r == sr::MPIDR_EL1 && el1 => {
+                self.per_cpu = true;
+                Some(self.ctx.mpidr)
+            }
             _ => None,
         };
         if let Some(v) = constant {

@@ -497,8 +497,8 @@ pub fn isb() -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Label(u32);
 
-#[derive(Clone, Copy)]
-enum Fixup {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixup {
     /// imm26 of B/BL.
     Branch26,
     /// imm19 at bits 23:5 of B.cond, CBZ, CBNZ and LDR (literal).
@@ -527,6 +527,59 @@ pub struct Asm {
     literals: Vec<(bool, Label, Literal)>,
     /// Where `finish_split` puts address literals (kept for its memory).
     addresses: Vec<(bool, u32, Label)>,
+    relocs: Vec<Reloc>,
+    /// Whether `finish_split` records `relocs` (only a code cache that keeps
+    /// templates wants them).
+    pub keep_relocs: bool,
+}
+
+/// Where a finished block's word depends on where its sections were put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reloc {
+    /// The word is in the cold section.
+    pub cold: bool,
+    /// Its byte offset in its section.
+    pub at: u32,
+    /// A 64-bit address (two words), or else the branch field of this kind.
+    pub address: bool,
+    pub kind: Fixup,
+    /// What it points into.
+    pub to: RelocTo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocTo {
+    Code,
+    Cold,
+    /// Outside the block: the code region's stubs.
+    Region,
+}
+
+impl Fixup {
+    fn mask(self) -> u32 {
+        match self {
+            Fixup::Branch26 => 0x03ff_ffff,
+            Fixup::Branch19 => 0x7ffff << 5,
+            Fixup::Branch14 => 0x3fff << 5,
+            Fixup::Adr => 3 << 29 | 0x7ffff << 5,
+        }
+    }
+
+    /// The offset in bytes the field of this kind in `word` holds.
+    pub fn delta(self, word: u32) -> i64 {
+        let sext = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
+        match self {
+            Fixup::Branch26 => sext(word & 0x03ff_ffff, 26) * 4,
+            Fixup::Branch19 => sext(word >> 5 & 0x7ffff, 19) * 4,
+            Fixup::Branch14 => sext(word >> 5 & 0x3fff, 14) * 4,
+            Fixup::Adr => sext((word >> 5 & 0x7ffff) << 2 | (word >> 29 & 3), 21),
+        }
+    }
+
+    /// `word` with its field of this kind holding `delta` bytes instead.
+    pub fn redo(self, word: u32, delta: i64) -> u32 {
+        Asm::patch(word & !self.mask(), self, delta)
+    }
 }
 
 enum Literal {
@@ -558,6 +611,8 @@ impl Asm {
             external: Vec::with_capacity(64),
             literals: Vec::new(),
             addresses: Vec::new(),
+            relocs: Vec::new(),
+            keep_relocs: false,
         }
     }
 
@@ -765,6 +820,18 @@ impl Asm {
         self.fixups.clear();
         self.external.clear();
         self.literals.clear();
+        self.relocs.clear();
+    }
+
+    /// Whether every absolute branch target lies in `[lo, hi)`.
+    pub fn externals_within(&self, lo: u64, hi: u64) -> bool {
+        self.external.iter().all(|e| (lo..hi).contains(&e.3))
+    }
+
+    /// What `finish_split` made depend on where the sections were put: the
+    /// words a copy of the code put elsewhere must change.
+    pub fn relocs(&self) -> &[Reloc] {
+        &self.relocs
     }
 
     /// The cold section, once `finish_split` has laid it out.
@@ -778,6 +845,46 @@ impl Asm {
         assert!(self.cold.is_empty(), "cold code with nowhere to go");
         self.finish_split(base, 0);
         self.words
+    }
+
+    /// Notes the words `finish_split` made depend on where the sections
+    /// went: address literals, branches from one section to the other and
+    /// branches to absolute targets.
+    fn record_relocs(&mut self, addresses: &[(bool, u32, Label)]) {
+        let section = |cold: bool| if cold { RelocTo::Cold } else { RelocTo::Code };
+        let label = |l: Label| self.labels[l.0 as usize].expect("label never bound").0;
+        let mut relocs = std::mem::take(&mut self.relocs);
+        relocs.clear();
+        for &(cold, at, of) in addresses {
+            relocs.push(Reloc {
+                cold,
+                at,
+                address: true,
+                kind: Fixup::Branch26,
+                to: section(label(of)),
+            });
+        }
+        for &(cold, at, kind, l) in &self.fixups {
+            if label(l) != cold {
+                relocs.push(Reloc {
+                    cold,
+                    at,
+                    address: false,
+                    kind,
+                    to: section(label(l)),
+                });
+            }
+        }
+        for &(cold, at, kind, _) in &self.external {
+            relocs.push(Reloc {
+                cold,
+                at,
+                address: false,
+                kind,
+                to: RelocTo::Region,
+            });
+        }
+        self.relocs = relocs;
     }
 
     /// Lays out the literals and resolves every branch for a code section
@@ -847,6 +954,9 @@ impl Asm {
             };
             let i = at as usize / 4;
             words[i] = Self::patch(words[i], kind, delta);
+        }
+        if self.keep_relocs {
+            self.record_relocs(&addresses);
         }
         // Their memory, for the next block (`clear` empties them).
         addresses.clear();

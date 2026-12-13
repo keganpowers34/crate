@@ -24,9 +24,21 @@
 //! block to another) never leaves its page, and dropping a page's blocks
 //! drops every such chain into them. A chain to another page has a guard
 //! whose key the invalidation changes (see `translate`).
+//!
+//! The CPUs of one machine each have their own cache -- chains, guards and
+//! the stubs they branch to are each CPU's own, and only its thread writes
+//! or drops them -- but they share the work of translating (`Templates`):
+//! a block one CPU translated is kept, unassembled, for the others to place
+//! in their own regions instead of decoding and translating the same guest
+//! code again. A template is used only if the guest words it was translated
+//! from are still the words at its physical address, so it needs no
+//! invalidation of its own: a CPU that would translate rewritten code
+//! finds the template stale and translates afresh.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate_host::jit::JitRegion;
 
@@ -116,7 +128,224 @@ pub struct CodeCache {
     /// The ranges of code written since the instruction cache was last made
     /// to see them (`sync`), as (offset, length).
     dirty: Vec<(usize, usize)>,
+    /// The templates this cache shares with the other CPUs' caches.
+    shared: Option<Arc<Templates>>,
+    /// Blocks placed from another CPU's template.
+    pub shared_hits: u64,
+    /// Memory for copying a template's code and cold code (kept).
+    scratch: Vec<u32>,
+    scratch_cold: Vec<u32>,
 }
+
+/// Blocks translated by one CPU, kept for the others of the machine (see the
+/// module's comment).
+pub struct Templates {
+    store: Mutex<Store>,
+    /// How many CPUs may take a template; it goes once the others all have.
+    cpus: usize,
+    /// The most memory the templates take (`MAX_TEMPLATE_BYTES`).
+    budget: usize,
+    /// Templates used, and translations made, while sharing.
+    pub hits: AtomicU64,
+    pub made: AtomicU64,
+    /// Templates found stale, replaced by a second translation, and times
+    /// the store was emptied for its size.
+    pub stale: AtomicU64,
+    pub replaced: AtomicU64,
+    pub cleared: AtomicU64,
+}
+
+/// The templates in two generations: new ones go into the young map, and
+/// when it fills half the budget the old map is dropped and the young one
+/// becomes old. So the templates made most recently, which the other CPUs
+/// are likeliest still to want, survive the cap.
+#[derive(Default)]
+struct Store {
+    maps: [FastMap<TemplateKey, (Arc<Template>, usize)>; 2],
+    /// The memory each generation's templates take, about, and the most
+    /// both took.
+    bytes: [usize; 2],
+    peak: usize,
+}
+
+impl Store {
+    fn remove(&mut self, k: &TemplateKey) -> bool {
+        for g in 0..2 {
+            if let Some((t, _)) = self.maps[g].remove(k) {
+                self.bytes[g] -= t.bytes();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn get_mut(&mut self, k: &TemplateKey) -> Option<&mut (Arc<Template>, usize)> {
+        let [young, old] = &mut self.maps;
+        young.get_mut(k).or_else(|| old.get_mut(k))
+    }
+
+    fn len(&self) -> usize {
+        self.maps[0].len() + self.maps[1].len()
+    }
+}
+
+/// The most memory templates take. Code that one CPU alone runs leaves its
+/// templates here until their generation goes.
+const MAX_TEMPLATE_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TemplateKey {
+    pa: u64,
+    pc: u64,
+    /// The block's mode, and bit 8 for the fast paths.
+    mode: u32,
+}
+
+/// A translated block as one CPU placed it, for another to copy: its code
+/// and cold sections as they were laid out at `code_at` and `cold_at` in
+/// the region at `base`, the words that depend on that (`relocs`), its
+/// further entries (guest PC, offset in the code) and the guest words it
+/// was translated from.
+struct Template {
+    /// The code, the cold code and the guest words, one after the other
+    /// (one allocation): `code_len` and `cold_len` words of the first two.
+    words: Vec<u32>,
+    code_len: usize,
+    cold_len: usize,
+    relocs: Vec<Reloc>,
+    entries: Vec<(u64, usize)>,
+    code_at: u64,
+    cold_at: u64,
+    base: u64,
+    /// The room the block took: its code's size bound and cold code's size,
+    /// so a copy is laid out exactly as a translation of its own would be.
+    room: (usize, usize),
+    layout: [u64; 12],
+}
+
+/// What a translation is to leave for the other CPUs: where, and from what.
+struct Keep<'a> {
+    templates: &'a Templates,
+    key: TemplateKey,
+    guest: &'a [u32],
+    layout: [u64; 12],
+}
+
+impl Template {
+    fn code(&self) -> &[u32] {
+        &self.words[..self.code_len]
+    }
+
+    fn cold(&self) -> &[u32] {
+        &self.words[self.code_len..self.code_len + self.cold_len]
+    }
+
+    fn guest(&self) -> &[u32] {
+        &self.words[self.code_len + self.cold_len..]
+    }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.words.len() * 4
+            + self.relocs.len() * std::mem::size_of::<Reloc>()
+            + self.entries.len() * 16
+            + 64
+    }
+}
+
+/// Whether `a` and `b` hold the same words: a loop the compiler vectorises
+/// (the C library's `memcmp` may go a byte at a time).
+fn same_words(a: &[u32], b: &[u32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+impl Templates {
+    pub fn new(cpus: usize) -> Arc<Self> {
+        Self::with_budget(cpus, MAX_TEMPLATE_BYTES)
+    }
+
+    pub fn with_budget(cpus: usize, budget: usize) -> Arc<Self> {
+        Arc::new(Templates {
+            store: Mutex::new(Store::default()),
+            cpus,
+            budget,
+            hits: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
+            cleared: AtomicU64::new(0),
+        })
+    }
+
+    fn key(key: BlockKey, pc: u64, fast: bool) -> TemplateKey {
+        TemplateKey {
+            pa: key.pa,
+            pc,
+            mode: key.mode | (fast as u32) << 8,
+        }
+    }
+
+    /// The template for `key` at `pc` if it was translated from `words` (a
+    /// prefix of them) for the same stub layout, counting the use.
+    fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 12]) -> Option<Arc<Template>> {
+        let mut store = self.store.lock().unwrap();
+        let (t, uses) = store.get_mut(&k)?;
+        let guest = t.guest();
+        let fits = guest.len() <= words.len()
+            && same_words(guest, &words[..guest.len()])
+            && t.layout == *layout;
+        if !fits {
+            // Stale (the guest rewrote the code): the next translation
+            // replaces it.
+            self.stale.fetch_add(1, Ordering::Relaxed);
+            store.remove(&k);
+            return None;
+        }
+        let t = t.clone();
+        *uses += 1;
+        if *uses + 1 >= self.cpus {
+            store.remove(&k);
+        }
+        Some(t)
+    }
+
+    fn put(&self, k: TemplateKey, t: Template) {
+        let bytes = t.bytes();
+        let mut store = self.store.lock().unwrap();
+        if store.remove(&k) {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        if store.bytes[0] + bytes > self.budget / 2 {
+            self.cleared.fetch_add(1, Ordering::Relaxed);
+            store.maps[1] = std::mem::take(&mut store.maps[0]);
+            store.bytes[1] = std::mem::take(&mut store.bytes[0]);
+        }
+        store.bytes[0] += bytes;
+        store.peak = store.peak.max(store.bytes[0] + store.bytes[1]);
+        store.maps[0].insert(k, (Arc::new(t), 0));
+    }
+
+    /// How many templates are kept.
+    pub fn len(&self) -> usize {
+        self.store.lock().unwrap().len()
+    }
+
+    /// The memory the templates take now, and the most they took.
+    pub fn bytes(&self) -> (usize, usize) {
+        let store = self.store.lock().unwrap();
+        (store.bytes[0] + store.bytes[1], store.peak)
+    }
+}
+
+/// Whether every template placed is checked against a translation of its
+/// own (`CRATE_JIT_SHARE_VERIFY=1`; slow, for testing).
+fn verify_templates() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CRATE_JIT_SHARE_VERIFY").is_some_and(|v| v != "0"))
+}
+
+/// Templates checked by `verify_templates`.
+pub static VERIFIED: AtomicU64 = AtomicU64::new(0);
 
 /// A fault while translating: the region filled up.
 #[derive(Debug)]
@@ -145,10 +374,53 @@ impl CodeCache {
             entry_pages: FastMap::default(),
             into: FastMap::default(),
             dirty: Vec::new(),
+            shared: None,
+            shared_hits: 0,
+            scratch: Vec::new(),
+            scratch_cold: Vec::new(),
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
         cache
+    }
+
+    /// Shares translations with the other caches given the same templates.
+    pub fn share(&mut self, templates: Arc<Templates>) {
+        self.shared = Some(templates);
+    }
+
+    /// Where the stubs are from the start of the region: caches with the
+    /// same layout can take each other's templates.
+    fn layout(&self) -> [u64; 12] {
+        let base = self.exec(0);
+        let s = &self.stubs;
+        let at = |v: u64| v.wrapping_sub(base);
+        [
+            at(s.save),
+            at(s.mem),
+            at(s.jc[0]),
+            at(s.jc[1]),
+            s.jc_stride[0],
+            s.jc_stride[1],
+            at(s.jc_ret[0]),
+            at(s.jc_ret[1]),
+            at(s.jc_miss[0]),
+            at(s.jc_miss[1]),
+            at(s.jc_chain[0]),
+            at(s.jc_chain[1]),
+        ]
+    }
+
+    /// The sharing counters: made, used, stale, replaced, store emptied.
+    pub fn template_counts(&self) -> [u64; 5] {
+        self.shared.as_ref().map_or([0; 5], |t| {
+            [&t.made, &t.hits, &t.stale, &t.replaced, &t.cleared].map(|c| c.load(Ordering::Relaxed))
+        })
+    }
+
+    /// What the templates this cache shares take: now, at most (bytes).
+    pub fn template_bytes(&self) -> (usize, usize) {
+        self.shared.as_ref().map_or((0, 0), |t| t.bytes())
     }
 
     pub fn stubs(&self) -> &Stubs {
@@ -217,9 +489,35 @@ impl CodeCache {
     /// epoch).
     pub fn translate(&mut self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> u64 {
         let limit = if ctx.debug { 1 } else { MAX_BLOCK };
+        let shared = if ctx.debug { None } else { self.shared.clone() };
+        let tkey = Templates::key(key, pc, ctx.fast);
+        if let Some(templates) = &shared {
+            if let Some(t) = templates.take(tkey, words, &self.layout()) {
+                templates.hits.fetch_add(1, Ordering::Relaxed);
+                self.shared_hits += 1;
+                let entry = self.install_template(key, &t).unwrap_or_else(|_| {
+                    self.reset();
+                    self.install_template(key, &t)
+                        .expect("a block in an empty cache")
+                });
+                if verify_templates() {
+                    self.verify(entry, &t, ctx, pc, words, limit);
+                }
+                return entry;
+            }
+        }
+        let keep = |s: &Self| {
+            shared.as_deref().map(|templates| Keep {
+                templates,
+                key: tkey,
+                guest: words,
+                layout: s.layout(),
+            })
+        };
         let spare = std::mem::take(&mut self.spare);
         let block = translate::translate(ctx, pc, words, limit, spare);
-        self.install(key, block, ctx.debug).unwrap_or_else(|_| {
+        let k = keep(self);
+        self.install(key, block, k).unwrap_or_else(|_| {
             self.reset();
             let block = translate::translate(
                 Ctx {
@@ -231,7 +529,8 @@ impl CodeCache {
                 limit,
                 translate::Spare::default(),
             );
-            self.install(key, block, ctx.debug)
+            let k = keep(self);
+            self.install(key, block, k)
                 .expect("a block in an empty cache")
         })
     }
@@ -243,7 +542,7 @@ impl CodeCache {
             pa: u64::MAX,
             mode: 0,
         };
-        self.install(key, block, false).unwrap_or_else(|_| {
+        self.install(key, block, None).unwrap_or_else(|_| {
             self.reset();
             let block = translate::fetch_fault(
                 Ctx {
@@ -254,21 +553,186 @@ impl CodeCache {
                 fsc,
                 translate::Spare::default(),
             );
-            self.install(key, block, false)
+            self.install(key, block, None)
                 .expect("a block in an empty cache")
         })
+    }
+
+    /// Checks that the copy of `t` placed at `entry` is word for word what
+    /// translating the block here would have made (`CRATE_JIT_SHARE_VERIFY`).
+    fn verify(&mut self, entry: u64, t: &Template, ctx: Ctx, pc: u64, words: &[u32], limit: usize) {
+        let mut block = translate::translate(
+            Ctx {
+                stubs: self.stubs,
+                ..ctx
+            },
+            pc,
+            words,
+            limit,
+            translate::Spare::default(),
+        );
+        let off = (entry - self.exec(0)) as usize;
+        let cold = self.cold;
+        let room = (block.asm.size_bound() + 16, block.asm.cold_size());
+        block.asm.finish_split(entry, self.exec(cold));
+        let read = |at: usize, n: usize| -> Vec<u32> {
+            // SAFETY: inside the region, just written.
+            unsafe {
+                std::slice::from_raw_parts(self.region.exec_base().add(at).cast::<u32>(), n)
+                    .to_vec()
+            }
+        };
+        let cold_words = block.asm.cold_words();
+        let ok = room == t.room
+            && read(off, block.asm.words.len()) == block.asm.words
+            && (cold_words.is_empty() || read(cold, cold_words.len()) == cold_words);
+        if !ok {
+            panic!(
+                "a template placed at {entry:#x} for guest pc {pc:#x} differs from its translation"
+            );
+        }
+        VERIFIED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Places another CPU's translation here: its words, with those that
+    /// depend on where the code is moved along with it.
+    fn install_template(&mut self, key: BlockKey, t: &Template) -> Result<u64, TranslateError> {
+        let (off, cold) = self.reserve(t.room.0, t.room.1)?;
+        let (code_at, cold_at, base) = (self.exec(off), self.exec(cold), self.exec(0));
+        let moved = |to: RelocTo| match to {
+            RelocTo::Code => code_at.wrapping_sub(t.code_at),
+            RelocTo::Cold => cold_at.wrapping_sub(t.cold_at),
+            RelocTo::Region => base.wrapping_sub(t.base),
+        };
+        let mut code = std::mem::take(&mut self.scratch);
+        code.clear();
+        code.extend_from_slice(t.code());
+        let mut cold_words = std::mem::take(&mut self.scratch_cold);
+        cold_words.clear();
+        cold_words.extend_from_slice(t.cold());
+        for r in &t.relocs {
+            let (words, site_moved) = if r.cold {
+                (&mut cold_words, cold_at.wrapping_sub(t.cold_at))
+            } else {
+                (&mut code, code_at.wrapping_sub(t.code_at))
+            };
+            let i = r.at as usize / 4;
+            if r.address {
+                let v = (words[i] as u64 | (words[i + 1] as u64) << 32).wrapping_add(moved(r.to));
+                words[i] = v as u32;
+                words[i + 1] = (v >> 32) as u32;
+            } else {
+                // The target moved by its section's distance, the branch by
+                // its own.
+                let delta = r.kind.delta(words[i]) + moved(r.to).wrapping_sub(site_moved) as i64;
+                words[i] = r.kind.redo(words[i], delta);
+            }
+        }
+        if !cold_words.is_empty() {
+            let mut w = self.region.writer();
+            w.write_words(cold, &cold_words);
+            drop(w);
+            self.dirty.push((cold, cold_words.len() * 4));
+            self.cold = cold;
+        }
+        self.put(&code);
+        self.scratch = code;
+        self.scratch_cold = cold_words;
+        self.add_entries(key, off, t.entries.iter().copied());
+        Ok(self.exec(off))
     }
 
     fn install(
         &mut self,
         key: BlockKey,
         mut block: translate::Block,
-        _debug: bool,
+        keep: Option<Keep>,
     ) -> Result<u64, TranslateError> {
         // Before resolving the block's branches: one to the stubs from past
         // the end of the capacity would not reach them.
-        let hot = block.asm.size_bound() + 16;
-        let mut cold = self.cold.saturating_sub(block.asm.cold_size()) & !15;
+        let guest_len = block.guest_len();
+        let asm = &mut block.asm;
+        // A template needs to know which words depend on where the code is.
+        asm.keep_relocs = keep.is_some();
+        let room = (asm.size_bound() + 16, asm.cold_size());
+        let (off, cold) = self.reserve(room.0, room.1)?;
+        let (code_at, cold_at) = (self.exec(off), self.exec(cold));
+        asm.finish_split(code_at, cold_at);
+        let cold_words = asm.cold_words();
+        if !cold_words.is_empty() {
+            let mut w = self.region.writer();
+            w.write_words(cold, cold_words);
+            drop(w);
+            self.dirty.push((cold, cold_words.len() * 4));
+            self.cold = cold;
+        }
+        self.put(&asm.words);
+        if !block.fetch_faulted {
+            // The block's further entries (where its calls return to) are
+            // each the block for their own guest PC from now on.
+            let start = block.start;
+            let entries = block
+                .entries
+                .iter()
+                .map(|&(pc, label)| (pc.wrapping_sub(start), asm.offset_of(label) as usize));
+            let (base, end) = (self.exec(0), self.exec(self.capacity));
+            if let Some(k) = keep.filter(|_| !block.per_cpu && asm.externals_within(base, end)) {
+                let n = guest_len.min(k.guest.len());
+                k.templates.made.fetch_add(1, Ordering::Relaxed);
+                k.templates.put(
+                    k.key,
+                    Template {
+                        words: [&asm.words[..], cold_words, &k.guest[..n]].concat(),
+                        code_len: asm.words.len(),
+                        cold_len: cold_words.len(),
+                        relocs: asm.relocs().to_vec(),
+                        entries: entries.clone().collect(),
+                        code_at,
+                        cold_at,
+                        base,
+                        room,
+                        layout: k.layout,
+                    },
+                );
+            }
+            self.add_entries(key, off, entries);
+        }
+        self.spare = block.into_spare();
+        Ok(self.exec(off))
+    }
+
+    /// Makes the block whose code starts at `off` the block for `key`, and
+    /// its further entries (each its distance in guest bytes from the start,
+    /// and its offset in the code) the blocks for their own PCs.
+    #[inline]
+    fn add_entries(
+        &mut self,
+        key: BlockKey,
+        off: usize,
+        entries: impl Iterator<Item = (u64, usize)>,
+    ) {
+        let entries = entries.map(|(dist, at)| {
+            let k = BlockKey {
+                pa: key.pa.wrapping_add(dist),
+                mode: key.mode,
+            };
+            (k, at)
+        });
+        let keys = self.pages.entry(key.pa >> 12).or_default();
+        for (k, at) in std::iter::once((key, 0)).chain(entries) {
+            if self.blocks.insert(k, off + at).is_none() {
+                keys.push(k);
+            }
+            self.entry_pages.insert(off + at, key.pa >> 12);
+        }
+    }
+
+    /// Finds room for a block of at most `hot` bytes of code that runs and
+    /// `cold` bytes of cold code: returns their offsets, moving to the next
+    /// segment if this one is full.
+    #[inline]
+    fn reserve(&mut self, hot: usize, cold_size: usize) -> Result<(usize, usize), TranslateError> {
+        let mut cold = self.cold.saturating_sub(cold_size) & !15;
         if self.cursor + hot > cold {
             // The next segment, if there is one.
             let next = (self.cursor / self.segment + 1) * self.segment;
@@ -277,44 +741,12 @@ impl CodeCache {
             }
             self.cursor = next;
             self.cold = next + self.segment;
-            cold = self.cold.saturating_sub(block.asm.cold_size()) & !15;
+            cold = self.cold.saturating_sub(cold_size) & !15;
             if self.cursor + hot > cold {
                 return Err(TranslateError::OutOfSpace);
             }
         }
-        let base = self.exec(self.cursor);
-        let fetch_faulted = block.fetch_faulted;
-        block.asm.finish_split(base, self.exec(cold));
-        let cold_words = block.asm.cold_words();
-        if !cold_words.is_empty() {
-            let mut w = self.region.writer();
-            w.write_words(cold, cold_words);
-            drop(w);
-            self.dirty.push((cold, cold_words.len() * 4));
-            self.cold = cold;
-        }
-        let off = self.cursor;
-        self.put(&block.asm.words);
-        if !fetch_faulted {
-            // The block's further entries (where its calls return to) are
-            // each the block for their own guest PC from now on.
-            let entries = block.entries.iter().map(|&(pc, label)| {
-                let k = BlockKey {
-                    pa: key.pa.wrapping_add(pc.wrapping_sub(block.start)),
-                    mode: key.mode,
-                };
-                (k, block.asm.offset_of(label) as usize)
-            });
-            let keys = self.pages.entry(key.pa >> 12).or_default();
-            for (k, at) in std::iter::once((key, 0)).chain(entries) {
-                if self.blocks.insert(k, off + at).is_none() {
-                    keys.push(k);
-                }
-                self.entry_pages.insert(off + at, key.pa >> 12);
-            }
-        }
-        self.spare = block.into_spare();
-        Ok(self.exec(off))
+        Ok((self.cursor, cold))
     }
 
     /// Patches the branch at `site` (a host address in this region, recorded
@@ -532,5 +964,269 @@ mod tests {
         assert!(cache.invalidate_page(0x4000_0000));
         assert_eq!(cache.lookup(&after), None);
         assert_eq!(cache.block_count(), 0);
+    }
+
+    fn el1_ctx(cache: &CodeCache, mpidr: u64) -> Ctx {
+        Ctx {
+            el: 1,
+            fast: true,
+            debug: false,
+            stubs: *cache.stubs(),
+            mpidr,
+        }
+    }
+
+    fn tr(c: &mut CodeCache, key: BlockKey, pc: u64, words: &[u32], mpidr: u64) -> u64 {
+        let ctx = el1_ctx(c, mpidr);
+        c.translate(key, pc, words, ctx)
+    }
+
+    /// The code section of the block at `entry`, `n` words of it.
+    /// Addresses in the region (64-bit literals, 8-byte aligned) are made
+    /// offsets from its start, so code in two regions compares.
+    fn code(cache: &CodeCache, entry: u64, n: usize) -> Vec<u32> {
+        // SAFETY: inside the region, below the cursor.
+        let mut words = unsafe { std::slice::from_raw_parts(entry as *const u32, n).to_vec() };
+        let base = cache.region.exec_base() as u64;
+        let first = ((entry & 7) / 4) as usize;
+        for i in (first..n.saturating_sub(1)).step_by(2) {
+            let v = words[i] as u64 | (words[i + 1] as u64) << 32;
+            if (base..base + cache.capacity as u64).contains(&v) {
+                let off = v - base;
+                words[i] = off as u32;
+                words[i + 1] = (off >> 32) as u32 | 0xadd0_0000;
+            }
+        }
+        words
+    }
+
+    fn sharing(n: usize) -> (Arc<Templates>, Vec<CodeCache>) {
+        let templates = Templates::new(n);
+        let caches = (0..n)
+            .map(|_| {
+                let mut c =
+                    CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+                c.share(templates.clone());
+                c
+            })
+            .collect();
+        (templates, caches)
+    }
+
+    // add x0, x0, #1 ; ldr x1, [x2] ; bl +8 ; add x0, x0, #2 ; ret ; b.eq -16
+    const CODE: [u32; 6] = [
+        0x9100_0400,
+        0xf940_0041,
+        0x9400_0002,
+        0x9100_0800,
+        0xd65f_03c0,
+        0x54ff_ff00,
+    ];
+
+    #[test]
+    fn another_cpu_places_the_same_code_without_translating() {
+        let (templates, mut caches) = sharing(3);
+        // A cache of its own, translating everything itself.
+        let mut alone = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        let key = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1,
+        };
+        let pc = 0xffff_8000_0000_1000;
+        let first = tr(&mut caches[0], key, pc, &CODE, 0);
+        assert_eq!(caches[0].shared_hits, 0);
+        assert_eq!(templates.len(), 1);
+        let second = tr(&mut caches[1], key, pc, &CODE, 1);
+        assert_eq!(caches[1].shared_hits, 1, "placed from the template");
+        let own = alone.translate(key, pc, &CODE, el1_ctx(&alone, 1));
+        // Each in a fresh region, so at the same offset: the code is the
+        // same, word for word, branches to the stubs included.
+        let base = |c: &CodeCache| c.region.exec_base() as u64;
+        assert_eq!(second - base(&caches[1]), own - base(&alone));
+        assert_eq!(first - base(&caches[0]), own - base(&alone));
+        let n = (alone.cursor - (own - base(&alone)) as usize) / 4;
+        assert_eq!(code(&caches[1], second, n), code(&alone, own, n));
+        assert_eq!(code(&caches[0], first, n), code(&alone, own, n));
+        // The call's return point is an entry in the placed copy too.
+        let after = BlockKey {
+            pa: 0x4000_100c,
+            mode: 1,
+        };
+        assert_eq!(
+            caches[1].lookup(&after).map(|e| e - base(&caches[1])),
+            alone.lookup(&after).map(|e| e - base(&alone))
+        );
+        // Once every other CPU has taken it, it is gone.
+        assert_eq!(templates.len(), 1);
+        tr(&mut caches[2], key, pc, &CODE, 2);
+        assert_eq!(caches[2].shared_hits, 1);
+        assert_eq!(templates.len(), 0);
+    }
+
+    #[test]
+    fn a_copy_placed_elsewhere_is_the_code_translated_there() {
+        let (_templates, mut caches) = sharing(2);
+        let mut alone = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        // CPU 1 (and the lone cache) first translate other code, with slow
+        // paths of its own, so the block lands at other offsets in both its
+        // code and its cold code than on CPU 0.
+        // ldr x3, [x4] ; str x3, [x5, #8] ; ldp x6, x7, [x8] ; add x0, x0, #9 ; br x1
+        let filler = [
+            0xf940_0083,
+            0xf900_04a3,
+            0xa940_1d06,
+            0x9100_2400,
+            0xd61f_0020,
+        ];
+        let other = BlockKey {
+            pa: 0x4000_8000,
+            mode: 1,
+        };
+        tr(&mut caches[1], other, 0x8000, &filler, 1);
+        tr(&mut alone, other, 0x8000, &filler, 1);
+        let key = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1,
+        };
+        let pc = 0xffff_8000_0000_1000;
+        let first = tr(&mut caches[0], key, pc, &CODE, 0);
+        let second = tr(&mut caches[1], key, pc, &CODE, 1);
+        assert_eq!(caches[1].shared_hits, 1);
+        let own = tr(&mut alone, key, pc, &CODE, 1);
+        let base = |c: &CodeCache| c.region.exec_base() as u64;
+        assert_ne!(first - base(&caches[0]), second - base(&caches[1]));
+        assert_ne!(caches[0].cold, caches[1].cold);
+        assert_eq!(second - base(&caches[1]), own - base(&alone));
+        assert_eq!(caches[1].cold, alone.cold);
+        // The code, and the cold code, word for word.
+        let n = (alone.cursor - (own - base(&alone)) as usize) / 4;
+        assert_eq!(code(&caches[1], second, n), code(&alone, own, n));
+        let cold_n = (alone.segment - alone.cold) / 4;
+        assert_eq!(
+            code(&caches[1], base(&caches[1]) + caches[1].cold as u64, cold_n),
+            code(&alone, base(&alone) + alone.cold as u64, cold_n)
+        );
+    }
+
+    #[test]
+    fn rewritten_guest_code_is_translated_afresh() {
+        let (templates, mut caches) = sharing(2);
+        let key = BlockKey {
+            pa: 0x4000_2000,
+            mode: 1,
+        };
+        let pc = 0xffff_8000_0000_2000;
+        tr(&mut caches[0], key, pc, &CODE, 0);
+        // The guest rewrote the first instruction (and invalidated): the
+        // other CPU must not place what was translated from the old words.
+        let mut new = CODE;
+        new[0] = 0x9100_0c00; // add x0, x0, #3
+        let mut alone = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        let e = tr(&mut caches[1], key, pc, &new, 1);
+        assert_eq!(caches[1].shared_hits, 0, "the template was stale");
+        let own = alone.translate(key, pc, &new, el1_ctx(&alone, 1));
+        let n = (alone.cursor - (own - alone.region.exec_base() as u64) as usize) / 4;
+        assert_eq!(code(&caches[1], e, n), code(&alone, own, n));
+        // The stale one was replaced by the new translation, which CPU 0
+        // takes after dropping its own copy of the page.
+        assert_eq!(templates.len(), 1);
+        assert!(caches[0].invalidate_page(key.pa));
+        tr(&mut caches[0], key, pc, &new, 0);
+        assert_eq!(caches[0].shared_hits, 1);
+        // A change past the block's end does not matter.
+        let mut longer = new.to_vec();
+        longer.extend([0xd503_201f; 4]);
+        caches[1].invalidate_page(key.pa);
+        caches[0].invalidate_page(key.pa);
+        tr(&mut caches[0], key, pc, &longer, 0);
+        longer[8] = 0;
+        tr(&mut caches[1], key, pc, &longer, 1);
+        assert_eq!(caches[1].shared_hits, 1);
+    }
+
+    #[test]
+    fn code_reading_the_cpus_own_mpidr_is_not_shared() {
+        let (templates, mut caches) = sharing(2);
+        // mrs x0, mpidr_el1 ; ret
+        let words = [0xd538_00a0, 0xd65f_03c0];
+        let key = BlockKey {
+            pa: 0x4000_3000,
+            mode: 1,
+        };
+        tr(&mut caches[0], key, 0x1000, &words, 0);
+        assert_eq!(templates.len(), 0);
+        tr(&mut caches[1], key, 0x1000, &words, 1);
+        assert_eq!(caches[1].shared_hits, 0);
+        // Nor debug (single-instruction) blocks, nor another PC or mode.
+        let debug = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1 | 4,
+        };
+        let ctx = Ctx {
+            debug: true,
+            ..el1_ctx(&caches[0], 0)
+        };
+        caches[0].translate(debug, 0x1000, &CODE, ctx);
+        assert_eq!(templates.len(), 0);
+        let k1 = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1,
+        };
+        tr(&mut caches[0], k1, 0x1000, &CODE, 0);
+        tr(&mut caches[1], k1, 0x5000, &CODE, 1);
+        assert_eq!(caches[1].shared_hits, 0, "another virtual address");
+        let ctx0 = Ctx {
+            el: 0,
+            ..el1_ctx(&caches[1], 1)
+        };
+        let k0 = BlockKey {
+            pa: 0x4000_1000,
+            mode: 0,
+        };
+        caches[1].translate(k0, 0x1000, &CODE, ctx0);
+        assert_eq!(caches[1].shared_hits, 0, "another exception level");
+    }
+
+    #[test]
+    fn a_template_fills_a_full_cache_after_emptying_it() {
+        let (_templates, mut caches) = sharing(2);
+        let key = BlockKey {
+            pa: 0x4000_1000,
+            mode: 1,
+        };
+        tr(&mut caches[0], key, 0x1000, &CODE, 0);
+        // CPU 1's region is full.
+        caches[1].cursor = caches[1].capacity - 16;
+        caches[1].cold = caches[1].capacity;
+        let e = tr(&mut caches[1], key, 0x1000, &CODE, 1);
+        assert_eq!(caches[1].shared_hits, 1);
+        assert_eq!(caches[1].epoch(), 1, "the cache was emptied");
+        assert_eq!(caches[1].lookup(&key), Some(e));
+    }
+
+    #[test]
+    fn the_newest_templates_outlive_the_budget() {
+        // Room for about four of these templates in each generation.
+        let templates = Templates::with_budget(2, 8 * 1024);
+        let mut make = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        make.share(templates.clone());
+        let key = |i: u64| BlockKey {
+            pa: 0x4000_0000 + (i << 12),
+            mode: 1,
+        };
+        for i in 0..40 {
+            tr(&mut make, key(i), i << 12, &CODE, 0);
+        }
+        let (now, peak) = templates.bytes();
+        assert!(now <= 8 * 1024 && peak <= 8 * 1024, "{now} {peak}");
+        assert!(templates.cleared.load(Ordering::Relaxed) > 0);
+        let mut take = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        take.share(templates.clone());
+        // The oldest went, the newest are there.
+        tr(&mut take, key(0), 0, &CODE, 1);
+        assert_eq!(take.shared_hits, 0);
+        tr(&mut take, key(39), 39 << 12, &CODE, 1);
+        tr(&mut take, key(38), 38 << 12, &CODE, 1);
+        assert_eq!(take.shared_hits, 2);
     }
 }
