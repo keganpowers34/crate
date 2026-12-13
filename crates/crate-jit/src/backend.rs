@@ -2175,7 +2175,15 @@ impl crate_core::board::CpuBackend for Jit {
         let count = board.cpu_count();
         let smp = Arc::new(Smp::new(count, board.run.clone()));
         let mut cpus: Vec<Box<Cpu>> = (0..count).map(|c| Cpu::for_board(board, &smp, c)).collect();
-        let caches = self.caches(count)?;
+        let mut caches = self.caches(count)?;
+        // The CPUs share the work of translating the same guest code (see
+        // `cache::Templates`), unless `CRATE_JIT_NO_SHARE=1`.
+        if count > 1 && std::env::var_os("CRATE_JIT_NO_SHARE").is_none_or(|v| v == "0") {
+            let templates = crate::cache::Templates::new(count);
+            for cache in &mut caches {
+                cache.share(templates.clone());
+            }
+        }
         for (c, cpu) in cpus.iter_mut().enumerate() {
             smp.attach(c, &mut *cpu.state);
         }
@@ -2259,9 +2267,10 @@ impl Cpu {
                 c.jc_misses = self.state.jc_misses;
                 c.jc_lookups = self.state.jc_lookups;
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} shared={} code={}K sysregs: {}",
                     self.cpu,
                     cache.block_count(),
+                    cache.shared_hits,
                     cache.used() >> 10,
                     top.join(" ")
                 );

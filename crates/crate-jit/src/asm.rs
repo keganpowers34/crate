@@ -515,7 +515,7 @@ enum Fixup {
 /// the start of their section; targets outside the block are absolute
 /// addresses where the code will run, resolved once that address is known.
 /// Only B and BL may cross from one section to the other.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Asm {
     pub words: Vec<u32>,
     cold: Vec<u32>,
@@ -529,6 +529,7 @@ pub struct Asm {
     addresses: Vec<(bool, u32, Label)>,
 }
 
+#[derive(Clone)]
 enum Literal {
     Values(Vec<u64>),
     /// The absolute address of a label.
@@ -765,6 +766,20 @@ impl Asm {
         self.fixups.clear();
         self.external.clear();
         self.literals.clear();
+    }
+
+    /// Whether every absolute branch target lies in `[lo, hi)`.
+    pub fn externals_within(&self, lo: u64, hi: u64) -> bool {
+        self.external.iter().all(|e| (lo..hi).contains(&e.3))
+    }
+
+    /// Moves every absolute branch target by `to - from`: for code made for
+    /// one region (whose stubs are at `from`) to run in another laid out the
+    /// same way (at `to`). Only before `finish_split`.
+    pub fn rebase_externals(&mut self, from: u64, to: u64) {
+        for e in &mut self.external {
+            e.3 = e.3.wrapping_sub(from).wrapping_add(to);
+        }
     }
 
     /// The cold section, once `finish_split` has laid it out.
