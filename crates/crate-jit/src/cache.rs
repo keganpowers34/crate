@@ -254,7 +254,16 @@ struct SharedInner {
     /// generations. Once each has left it, none runs the old code again
     /// before it has forgotten it, and the space is reused.
     reclaim: Option<Vec<(usize, u64)>>,
+    /// When the space was last reused; once it fills again that soon, the
+    /// kernel's code does not fit, and emptying it would only make every
+    /// CPU translate everything again and again: the blocks then stay, and
+    /// new ones go to each CPU's own cache for good.
+    reused_at: Option<std::time::Instant>,
+    given_up: bool,
 }
+
+/// How soon after its reuse a region that fills again is given up on.
+const REFILL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The most guard slots: a CPU's table is at most 8 MiB.
 const MAX_GUARD_SLOTS: u32 = 1 << 20;
@@ -307,6 +316,8 @@ impl SharedCode {
                 guest: FastMap::default(),
                 stubs_end,
                 reclaim: None,
+                reused_at: None,
+                given_up: false,
             }),
             base,
             end,
@@ -450,7 +461,11 @@ impl SharedCode {
     /// reused once none can run the old code (`reuse`).
     fn retire(&self, inner: &mut SharedInner) {
         self.full.store(true, Ordering::Relaxed);
-        if inner.reclaim.is_some() {
+        if inner.reclaim.is_some() || inner.given_up {
+            return;
+        }
+        if inner.reused_at.is_some_and(|t| t.elapsed() < REFILL) {
+            inner.given_up = true;
             return;
         }
         let c = &mut inner.cache;
@@ -478,6 +493,7 @@ impl SharedCode {
             return false;
         }
         inner.reclaim = None;
+        inner.reused_at = Some(std::time::Instant::now());
         let c = &mut inner.cache;
         // The stubs stay where they are, unchanged.
         c.cursor = inner.stubs_end;
@@ -2043,6 +2059,17 @@ mod tests {
             ),
             e
         );
+        // Filled again at once: the kernel's code does not fit, so the
+        // blocks stay (no new epoch) and new ones are each CPU's own.
+        let mut i = full_at + 2;
+        while code.contains(tr(&mut caches[0], key(i), i << 12, &CODE, 0)) {
+            i += 1;
+        }
+        assert_eq!(code.epoch(), 1);
+        assert_eq!(caches[1].lookup(&key(full_at + 1)), Some(e), "still shared");
+        let own = tr(&mut caches[1], key(i + 1), (i + 1) << 12, &CODE, 1);
+        assert!(in_region(&caches[1], own));
+        assert_eq!(code.reclaimed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
