@@ -1515,6 +1515,17 @@ impl CodeCache {
         self.blocks.len()
     }
 
+    /// Profiling aid (`CRATE_JIT_DUMP=path`): writes the used part of the
+    /// region to `path.cpuN`, after a header line with its executable address.
+    pub fn dump_to(&self, path: &str) {
+        let len = self.capacity;
+        // SAFETY: the region is mapped readable for its whole length.
+        let bytes = unsafe { std::slice::from_raw_parts(self.region.exec_base(), len) };
+        let mut out = format!("{:#x} {}\n", self.region.exec_base() as u64, len).into_bytes();
+        out.extend_from_slice(bytes);
+        let _ = std::fs::write(path, out);
+    }
+
     /// Bytes of the region taken: all of it below the cursor, and the
     /// current segment's cold code.
     pub fn used(&self) -> usize {

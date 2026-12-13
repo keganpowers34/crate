@@ -328,6 +328,20 @@ fn rd_write_only(word: u32) -> bool {
     }
 }
 
+/// How many conditional branches an EL0 block may go on past, translating
+/// the code after each (the way it falls through) instead of ending there:
+/// the way it is taken leaves from a tail after the block's code, so falling
+/// through costs nothing. `CRATE_JIT_SUPERBLOCK=N` (0: off); 8 by default.
+pub fn superblock_branches() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_SUPERBLOCK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
+
 /// Whether an instruction always ends the block it is in, so looking further
 /// ahead is pointless. With `calls` a call does not: the block goes on with
 /// the code it returns to (see `Block::emit_call`).
@@ -559,6 +573,10 @@ pub struct Block {
     /// call's BL goes to, the link value, the call's PC, and the target
     /// (None: in X16).
     calls: Vec<(Label, u64, u64, Option<u64>)>,
+    /// The taken ways of the conditional branches the block goes on past
+    /// (see `superblock_branches`): the label the branch goes to, the
+    /// target and the branch's PC.
+    cond_tails: Vec<(Label, u64, u64)>,
     /// The link value of a call just translated: the next instruction, if it
     /// is translated right after the call, is an entry.
     returns_to: Option<u64>,
@@ -590,6 +608,7 @@ pub struct Spare {
     ahead: Vec<(u32, u32)>,
     entries: Vec<(u64, Label)>,
     calls: Vec<(Label, u64, u64, Option<u64>)>,
+    cond_tails: Vec<(Label, u64, u64)>,
     groups: Vec<Group>,
     member: Vec<Option<usize>>,
 }
@@ -603,10 +622,17 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
     // choice of scratch registers can look ahead.
     let mut ops = std::mem::take(&mut t.ops);
     let mut cur = pc;
+    let mut past = if ctx.fast_paths() && ctx.el == 0 {
+        superblock_branches()
+    } else {
+        0
+    };
     for &word in words.iter().take(limit.max(1)) {
         let op = decode::decode(word, cur);
         ops.push((op, word, cur));
-        if ends_block(&op, ctx.fast_paths()) {
+        if past > 0 && matches!(op, Op::CondBranch { .. }) {
+            past -= 1;
+        } else if ends_block(&op, ctx.fast_paths()) {
             break;
         }
         cur = cur.wrapping_add(4);
@@ -642,6 +668,7 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
     if !t.terminated {
         t.goto_const(next, None, next.wrapping_sub(4));
     }
+    t.emit_cond_tails();
     t.emit_call_tails();
     t.emit_slow_sites();
     t
@@ -682,6 +709,7 @@ impl Block {
             start: pc,
             entries: spare.entries,
             calls: spare.calls,
+            cond_tails: spare.cond_tails,
             returns_to: None,
             pinned: 0,
             group_fail: None,
@@ -708,6 +736,7 @@ impl Block {
             ahead: self.ahead,
             entries: self.entries,
             calls: self.calls,
+            cond_tails: self.cond_tails,
             groups: self.groups,
             member: self.member,
         };
@@ -718,6 +747,7 @@ impl Block {
         spare.ahead.clear();
         spare.entries.clear();
         spare.calls.clear();
+        spare.cond_tails.clear();
         spare.groups.clear();
         spare.member.clear();
         spare
@@ -806,6 +836,11 @@ impl Block {
             Op::Branch { link, target } => {
                 self.goto_const(target, link.then_some(pc.wrapping_add(4)), pc);
                 true
+            }
+            // One the block goes on past: the decode went on after it.
+            Op::CondBranch { word, kind, taken } if self.at + 1 < self.ops.len() => {
+                self.emit_cond_branch_past(word, kind, taken, pc);
+                false
             }
             Op::CondBranch { word, kind, taken } => {
                 self.emit_cond_branch(word, kind, taken, pc);
@@ -2131,6 +2166,53 @@ impl Block {
                     self.asm.b_abs(self.ctx.stubs.jc_for(el, pc));
                 }
             }
+        }
+    }
+
+    /// A conditional branch the block goes on past: every register back in
+    /// place (as for any exit), then the branch to a tail after the block's
+    /// code, which goes to the target; the code after the branch follows.
+    fn emit_cond_branch_past(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) {
+        let tail = self.asm.label();
+        self.cond_branch_to(word, kind, tail);
+        self.cond_tails.push((tail, taken, pc));
+    }
+
+    /// The taken ways of the branches the block went on past: each from the
+    /// registers in place, like a block's start.
+    fn emit_cond_tails(&mut self) {
+        for (tail, taken, pc) in std::mem::take(&mut self.cond_tails) {
+            self.asm.bind(tail);
+            self.cache = RegCache::default();
+            self.goto_const(taken, None, pc);
+        }
+        self.terminated = true;
+    }
+
+    /// Syncs the registers and emits the branch of `kind` to `label`.
+    fn cond_branch_to(&mut self, word: u32, kind: CondKind, label: Label) {
+        let rt = match kind {
+            CondKind::Cbz { rt, .. }
+            | CondKind::Cbnz { rt, .. }
+            | CondKind::Tbz { rt, .. }
+            | CondKind::Tbnz { rt, .. } => rt,
+            CondKind::Cond => 31,
+        };
+        self.need(rt, true, false);
+        self.sync();
+        let r = if rt == 18 {
+            self.asm.emit(ldr_imm(3, 16, SP, offsets::x(18)));
+            self.cache.loaded &= !(1 << 16);
+            16
+        } else {
+            rt
+        };
+        match kind {
+            CondKind::Cond => self.asm.b_cond(word & 0xf, label),
+            CondKind::Cbz { sf, .. } => self.asm.cbz(sf, r, label),
+            CondKind::Cbnz { sf, .. } => self.asm.cbnz(sf, r, label),
+            CondKind::Tbz { bit, .. } => self.asm.tbz(r, bit, label),
+            CondKind::Tbnz { bit, .. } => self.asm.tbnz(r, bit, label),
         }
     }
 

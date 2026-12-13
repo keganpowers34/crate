@@ -2615,6 +2615,9 @@ impl Cpu {
                     cache.used() >> 10,
                     top.join(" ")
                 );
+                if let Some(p) = std::env::var_os("CRATE_JIT_DUMP") {
+                    cache.dump_to(&format!("{}.cpu{}", p.to_string_lossy(), self.cpu));
+                }
             }
             match flow {
                 Flow::Stop => return,

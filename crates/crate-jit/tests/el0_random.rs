@@ -130,10 +130,47 @@ struct Mcontext64 {
     ns: NeonState64,
 }
 
+/// The host's DCZID_EL0.
+fn host_dczid() -> u64 {
+    let v: u64;
+    // SAFETY: DCZID_EL0 is readable at EL0.
+    unsafe { std::arch::asm!("mrs {}, dczid_el0", out(reg) v) };
+    v
+}
+
 /// Where the child's BRK handler writes the captured registers. Set before the
 /// fork, inherited by the child.
 static mut RESULT: *mut Captured = std::ptr::null_mut();
 
+/// Linux: the registers from the signal frame's sigcontext, the vectors from
+/// its first record, the FP/SIMD one (`struct fpsimd_context`: a header of
+/// magic and size, FPSR, FPCR, then V0..V31).
+#[cfg(target_os = "linux")]
+extern "C" fn on_brk(sig: i32, _info: *mut libc::siginfo_t, ucontext: *mut libc::c_void) {
+    const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    // SAFETY: the kernel hands a valid ucontext_t; RESULT points at the
+    // shared mapping.
+    unsafe {
+        let uc = ucontext as *mut libc::ucontext_t;
+        let mc = &(*uc).uc_mcontext;
+        let out = &mut *RESULT;
+        out.x.copy_from_slice(&mc.regs);
+        out.sp = mc.sp;
+        out.pc = mc.pc;
+        out.nzcv = mc.pstate & 0xf000_0000;
+        // `__reserved` (private in libc): after fault_address, regs, sp, pc and
+        // pstate, 16-aligned.
+        let rec = (mc as *const libc::mcontext_t as *const u8).add(288);
+        if (rec as *const u32).read_unaligned() == FPSIMD_MAGIC {
+            std::ptr::copy_nonoverlapping(rec.add(16), out.v.as_mut_ptr() as *mut u8, 512);
+        }
+        out.done = 1;
+        out.sig = sig as u64;
+        libc::_exit(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 extern "C" fn on_brk(sig: i32, _info: *mut libc::siginfo_t, ucontext: *mut libc::c_void) {
     // SAFETY: the kernel hands a valid ucontext_t; its mcontext matches the
     // layout above. RESULT points at the shared mapping.
@@ -784,7 +821,9 @@ impl Gen<'_> {
                     base,
                     scratch + slot as u64 + self.rng.bits(6) as u64,
                 ));
-                out.push(dc_zva(base));
+                // Only where the host's block is the one the translator
+                // offers (qemu's `max` CPU zeroes 512 bytes): a NOP otherwise.
+                out.push(if host_dczid() == 4 { dc_zva(base) } else { 0xd503_201f });
             }
             61 => {
                 // The flags as a register, and back.
