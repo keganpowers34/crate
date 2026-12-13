@@ -459,6 +459,12 @@ impl Alarm {
         }
     }
 
+    /// `cpu`'s deadline.
+    #[cfg(test)]
+    pub(crate) fn get(&self, cpu: usize) -> Option<u64> {
+        self.deadlines.lock().unwrap()[cpu]
+    }
+
     /// Sets (or clears) `cpu`'s deadline.
     pub fn set(&self, cpu: usize, deadline: Option<u64>) {
         let mut d = self.deadlines.lock().unwrap();

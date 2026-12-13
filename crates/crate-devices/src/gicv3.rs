@@ -645,6 +645,13 @@ fn write_banked(
     }
 }
 
+/// Whether `reg` is in the CPU interface's encoding space (op0 3, op1 0, CRn
+/// 12 with CRm 8..12, or ICC_PMR_EL1), so other registers -- the timer's,
+/// which a guest touches on every tick -- are turned away without the lock.
+fn is_cpu_interface_register(reg: SysReg) -> bool {
+    reg == ICC_PMR_EL1 || (reg.0 >> 7 == SysReg::new(3, 0, 12, 0, 0).0 >> 7 && (8..=12).contains(&((reg.0 >> 3) & 0xf)))
+}
+
 fn is_ap_register(reg: SysReg) -> bool {
     (ICC_AP0R0_EL1..=ICC_AP0R3_EL1).contains(&reg) || (ICC_AP1R0_EL1..=ICC_AP1R3_EL1).contains(&reg)
 }
@@ -724,6 +731,9 @@ impl CpuInterrupts for GicV3 {
     }
 
     fn read_sysreg(&self, cpu: usize, reg: SysReg) -> Option<u64> {
+        if !is_cpu_interface_register(reg) {
+            return None;
+        }
         let mut state = self.state.lock().unwrap();
         if cpu >= state.cpus.len() {
             return None;
@@ -762,6 +772,9 @@ impl CpuInterrupts for GicV3 {
     }
 
     fn write_sysreg(&self, cpu: usize, reg: SysReg, value: u64) -> bool {
+        if !is_cpu_interface_register(reg) {
+            return false;
+        }
         let mut state = self.state.lock().unwrap();
         if cpu >= state.cpus.len() {
             return false;
@@ -1166,6 +1179,31 @@ mod tests {
         gic.write_sysreg(0, ICC_PMR_EL1, 0);
         check(&gic);
         assert_eq!(gic.pending(0), (false, false));
+    }
+
+    #[test]
+    fn every_cpu_interface_register_is_in_its_space() {
+        for reg in [
+            ICC_PMR_EL1, ICC_IAR0_EL1, ICC_EOIR0_EL1, ICC_HPPIR0_EL1, ICC_BPR0_EL1, ICC_AP0R0_EL1,
+            ICC_AP0R3_EL1, ICC_AP1R0_EL1, ICC_AP1R3_EL1, ICC_DIR_EL1, ICC_RPR_EL1, ICC_SGI1R_EL1,
+            ICC_ASGI1R_EL1, ICC_SGI0R_EL1, ICC_IAR1_EL1, ICC_EOIR1_EL1, ICC_HPPIR1_EL1,
+            ICC_BPR1_EL1, ICC_CTLR_EL1, ICC_SRE_EL1, ICC_IGRPEN0_EL1, ICC_IGRPEN1_EL1,
+        ] {
+            assert!(is_cpu_interface_register(reg), "{reg:?}");
+        }
+        for reg in [
+            SysReg::new(3, 3, 14, 3, 1), // CNTV_CTL_EL0
+            SysReg::new(3, 3, 14, 3, 2), // CNTV_CVAL_EL0
+            SysReg::new(3, 0, 12, 0, 0), // VBAR_EL1
+            SysReg::new(3, 0, 12, 1, 0), // ISR_EL1
+            SysReg::new(3, 4, 12, 12, 0), // EL2's ICH space
+            SysReg::new(3, 0, 4, 6, 1),
+        ] {
+            assert!(!is_cpu_interface_register(reg), "{reg:?}");
+        }
+        let (gic, _) = gic(1);
+        assert_eq!(gic.read_sysreg(0, SysReg::new(3, 3, 14, 3, 1)), None);
+        assert!(!gic.write_sysreg(0, SysReg::new(3, 3, 14, 3, 1), 1));
     }
 
     #[test]

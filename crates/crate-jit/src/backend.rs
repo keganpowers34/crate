@@ -582,6 +582,11 @@ pub struct Cpu {
     vtimer_line: bool,
     ptimer_line: bool,
     timer_fired: [bool; 2],
+    /// The deadline last given the alarm, if any was: while the next one is
+    /// the same, the alarm's lock is not taken again. (The alarm drops a
+    /// deadline only once the counter has passed it, after which no timer
+    /// that has not fired can have it, so the note never hides a change.)
+    alarm_deadline: Option<Option<u64>>,
     /// An interrupt was pending but masked when last looked at.
     masked_pending: bool,
     /// When that was found: PSTATE's I and F bits, and the interrupt
@@ -628,6 +633,7 @@ impl Cpu {
             vtimer_line: false,
             ptimer_line: false,
             timer_fired: [false; 2],
+            alarm_deadline: None,
             masked_pending: false,
             masked_at: None,
             trace: Trace::from_env(),
@@ -1968,8 +1974,17 @@ impl Cpu {
                 next = Some(next.map_or(cval, |n| n.min(cval)));
             }
         }
+        self.set_alarm(next);
+    }
+
+    /// Tells the alarm when this CPU's next timer is due, if that changed.
+    fn set_alarm(&mut self, next: Option<u64>) {
+        if self.alarm_deadline == Some(next) {
+            return;
+        }
         if let Some(smp) = self.smp() {
             smp.alarm().set(self.cpu, next);
+            self.alarm_deadline = Some(next);
         }
     }
 
@@ -2301,9 +2316,7 @@ impl Cpu {
                     if self.ptimer_line {
                         board.lines.set_ppi(self.cpu, board.ptimer_ppi, false);
                     }
-                    if let Some(smp) = self.smp() {
-                        smp.alarm().set(self.cpu, None);
-                    }
+                    self.set_alarm(None);
                     crate_core::debug!("CPU {} off", self.cpu);
                 }
             }
@@ -3068,6 +3081,40 @@ mod tests {
             assert_eq!(cpu.state.x[19], 0x55);
             assert_eq!(cpu.state.x[24], 7);
             assert_eq!(cpu.counters.sysreg_calls, 0);
+        }
+
+        /// The alarm skips a deadline it was already given, yet always holds
+        /// what the timers say: also after it dropped a deadline that
+        /// passed and the guest wrote that same compare value again.
+        #[test]
+        fn the_alarm_holds_the_next_deadline_through_its_note() {
+            let (mut cpu, _cache, board, _gic) = machine(&[], true);
+            let smp = Smp::new(1, board.run.clone());
+            cpu.smp = &smp as *const Smp;
+            let now = crate_host::jit::counter::now();
+            let freq = crate_host::jit::counter::frequency();
+            let soon = now + freq / 10; // 100 ms
+            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, soon);
+            assert_eq!(smp.alarm().get(0), None, "not enabled yet");
+            cpu.write_sysreg(&board, sr::CNTV_CTL_EL0, 1);
+            assert_eq!(smp.alarm().get(0), Some(soon));
+            cpu.read_sysreg(&board, sr::CNTV_CTL_EL0);
+            assert_eq!(smp.alarm().get(0), Some(soon));
+            while crate_host::jit::counter::now() < soon {
+                std::thread::yield_now();
+            }
+            // The alarm thread drops a deadline that passed.
+            smp.alarm().set(0, None);
+            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, soon);
+            assert_eq!(smp.alarm().get(0), None, "fired: nothing to wait for");
+            assert!(cpu.vtimer_line);
+            let later = soon + freq;
+            cpu.write_sysreg(&board, sr::CNTV_CVAL_EL0, later);
+            assert_eq!(smp.alarm().get(0), Some(later));
+            cpu.write_sysreg(&board, sr::CNTV_CTL_EL0, 3); // masked
+            assert_eq!(smp.alarm().get(0), None);
+            cpu.write_sysreg(&board, sr::CNTV_CTL_EL0, 1);
+            assert_eq!(smp.alarm().get(0), Some(later));
         }
 
         #[test]
