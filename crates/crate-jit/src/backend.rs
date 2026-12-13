@@ -2317,20 +2317,40 @@ impl crate_core::board::CpuBackend for Jit {
         let smp_ref: &Smp = &smp;
         MACHINE.store(smp_ref as *const Smp as *mut Smp, Ordering::Release);
         install_dump_handler();
+        // Each CPU waits here until its thread takes it, so one whose thread
+        // could not be started is still ours to keep (the closure given to a
+        // failed spawn is dropped, and with it whatever it owned).
+        let parked: Vec<Mutex<Option<(Box<Cpu>, CodeCache)>>> = cpus
+            .into_iter()
+            .zip(caches)
+            .map(|p| Mutex::new(Some(p)))
+            .collect();
+        let mut spawn_error = None;
         std::thread::scope(|scope| {
             scope.spawn(|| smp_ref.run_alarm());
-            for (c, (mut cpu, mut cache)) in cpus.into_iter().zip(caches).enumerate() {
-                std::thread::Builder::new()
+            for (c, slot) in parked.iter().enumerate() {
+                let started = std::thread::Builder::new()
                     .name(format!("crate-jit{c}"))
                     .spawn_scoped(scope, move || {
+                        let (cpu, mut cache) = slot.lock().unwrap().take().expect("parked CPU");
                         run_then_keep(smp_ref, c, cpu, |cpu| cpu.power_cycle(board, &mut cache))
-                    })
-                    .expect("spawning a vCPU thread");
+                    });
+                if let Err(e) = started {
+                    // Stop the CPUs already running, so the scope ends.
+                    let msg = format!("starting vCPU {c}: {e}");
+                    board.run.stop(StopReason::Error(msg.clone()));
+                    spawn_error = Some(msg);
+                    break;
+                }
             }
         });
+        keep_unstarted(smp_ref, parked);
         MACHINE.store(std::ptr::null_mut(), Ordering::Release);
         for window in board.memory.windows() {
             window.detach();
+        }
+        if let Some(msg) = spawn_error {
+            return Err(crate_core::Error::NoMemory(msg));
         }
         Ok(board.run.reason().unwrap_or(StopReason::Killed))
     }
@@ -2347,6 +2367,18 @@ fn run_then_keep(smp: &Smp, c: usize, mut cpu: Box<Cpu>, run: impl FnOnce(&mut C
     smp.keep(c, cpu.state);
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// Hands the machine the states of the CPUs no thread took (their thread
+/// could not be started): they are attached, so kicks still reach them.
+fn keep_unstarted<T>(smp: &Smp, parked: Vec<Mutex<Option<(Box<Cpu>, T)>>>) {
+    for (c, slot) in parked.into_iter().enumerate() {
+        let taken = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Some((cpu, _)) = taken {
+            let cpu = *cpu;
+            smp.keep(c, cpu.state);
+        }
     }
 }
 
@@ -2938,6 +2970,30 @@ mod tests {
         // SAFETY: kept alive by `smp`.
         let s = unsafe { &*(state as *const CpuState) };
         assert_eq!(s.irq_hint().load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cpus_whose_thread_never_started_leave_their_state_to_the_machine() {
+        let smp = Smp::new(2, Arc::new(crate_core::run::RunControl::new()));
+        let (mut started, ..) = two_page_cpu();
+        let (mut unstarted, ..) = two_page_cpu();
+        smp.attach(0, &mut *started.state);
+        smp.attach(1, &mut *unstarted.state);
+        let late = &*unstarted.state as *const CpuState as usize;
+        let parked = vec![
+            Mutex::new(Some((started, ()))),
+            Mutex::new(Some((unstarted, ()))),
+        ];
+        // CPU 0's thread took its CPU (and kept it itself); CPU 1's never ran.
+        let (cpu0, ()) = parked[0].lock().unwrap().take().unwrap();
+        run_then_keep(&smp, 0, cpu0, |_| {});
+        keep_unstarted(&smp, parked);
+        assert_eq!(smp.kept_count(), 2);
+        // The stop's kick_all reaches the CPU that never started.
+        smp.kick_all();
+        // SAFETY: kept alive by `smp`.
+        let s = unsafe { &*(late as *const CpuState) };
+        assert_eq!(s.exit_request().load(Ordering::Acquire), 1);
     }
 
     #[test]
