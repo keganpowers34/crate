@@ -805,6 +805,10 @@ impl Block {
                 if self.ctx.fast_paths() && self.emit_inline_sysreg(read, reg, rt, word, pc) {
                     return self.terminated;
                 }
+                if self.ctx.fast_paths() && self.ctx.el == 1 && sysreg_by_call(reg) {
+                    self.emit_sysreg_call(read, rt, word, pc);
+                    return self.terminated;
+                }
                 self.exit(
                     Exit::Sysreg as u32,
                     Next::Const(pc.wrapping_add(4)),
@@ -2231,6 +2235,43 @@ impl Block {
         false
     }
 
+    /// An access to a timer or interrupt-controller register (see
+    /// `sysreg_by_call`) through the memory slow path's stub, which calls the
+    /// same Rust handler the dispatcher would, on the state's copies of the
+    /// registers, without leaving the block. If the access made an interrupt
+    /// takeable (or anything else asked this CPU back), the handler has set
+    /// the exit request, and the block leaves at the next instruction.
+    fn emit_sysreg_call(&mut self, read: bool, rt: u32, word: u32, pc: u64) {
+        self.need(rt, !read, read);
+        let mut regs = Regs::default();
+        if (19..=29).contains(&rt) {
+            regs.push(rt);
+        }
+        self.emit_slow_inline(word, pc, regs.as_slice());
+        // Leave at the next instruction if the call (or anyone) asked to; no
+        // barrier, unlike at an ISB: the request that matters is this
+        // thread's own.
+        let go = self.asm.label();
+        let cont = self.asm.label();
+        self.asm.emit(str_imm(3, 16, SP, offsets::scratch(0)));
+        self.asm.emit(ldr_imm(2, 16, SP, offsets::EXIT_REQUEST));
+        self.asm.cbnz(false, 16, go);
+        self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
+        self.asm.b(cont);
+        self.asm.set_cold(true);
+        self.asm.bind(go);
+        self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
+        let (terminated, cache) = (self.terminated, self.cache);
+        self.exit(
+            Exit::Branch as u32,
+            Next::Const(pc.wrapping_add(4)),
+            ExitInfo::default(),
+        );
+        (self.terminated, self.cache) = (terminated, cache);
+        self.asm.set_cold(false);
+        self.asm.bind(cont);
+    }
+
     /// Rt = the 64-bit state field at `off` (Rt may be X18 or the zero
     /// register).
     fn load_state_into(&mut self, rt: u32, off: u32) {
@@ -2359,6 +2400,34 @@ fn ldar(size: u32, rt: Reg, rn: Reg) -> u32 {
 /// STLR of `size`.
 fn stlr(size: u32, rt: Reg, rn: Reg) -> u32 {
     size << 30 | 0x089f_fc00 | rn << 5 | rt
+}
+
+/// Whether an EL1 access to `reg` goes through a call from the block (see
+/// `Block::emit_sysreg_call`) rather than an exit: the generic timer's
+/// CNTP/CNTV CTL, CVAL and TVAL (S3_3_C14_C2_0..2 and S3_3_C14_C3_0..2) and
+/// the GICv3 CPU interface (S3_0_C12_C8..C12_*, and ICC_PMR_EL1 at
+/// S3_0_C4_C6_0) -- every access a guest timer tick makes. Their handlers
+/// change no translation, and the CPU's state only through its registers.
+pub(crate) fn sysreg_by_call(reg: u16) -> bool {
+    let (op0, op1, crn, crm, op2) = (
+        reg >> 14,
+        (reg >> 11) & 7,
+        (reg >> 7) & 0xf,
+        (reg >> 3) & 0xf,
+        reg & 7,
+    );
+    match (op0, op1, crn) {
+        (3, 3, 14) => (crm == 2 || crm == 3) && op2 <= 2,
+        (3, 0, 12) => (8..=12).contains(&crm),
+        (3, 0, 4) => crm == 6 && op2 == 0,
+        _ => false,
+    }
+}
+
+/// Whether `word` is an MRS or MSR (register), as opposed to the memory
+/// instructions that also reach the memory stub.
+pub(crate) fn is_sysreg_word(word: u32) -> bool {
+    word & 0xffd0_0000 == 0xd510_0000
 }
 
 /// System-register encodings the translator inlines, packed as `SysReg`.

@@ -532,7 +532,12 @@ pub(crate) struct Counters {
     pub slow_device: u64,
     pub slow_cross: u64,
     pub slow_fault: u64,
-    /// Exits by system register.
+    /// Timer and GIC register accesses made through a call from the block
+    /// instead of an exit, and how many of them then asked for an exit (an
+    /// interrupt to take).
+    pub sysreg_calls: u64,
+    pub sysreg_call_exits: u64,
+    /// Exits by system register (system words by their op0..op2 fields).
     pub sysregs: std::collections::BTreeMap<u16, u64>,
 }
 
@@ -1421,7 +1426,10 @@ impl Cpu {
                         }
                     }
                     Some(Exit::Sysreg) if self.state.sysreg as u16 == SYSTEM_WORD_MARKER => {
-                        c.system_word += 1
+                        c.system_word += 1;
+                        // By encoding: op0 0 (MSR immediate) or 1 (SYS: TLBI, DC, IC, AT).
+                        let word = self.state.exception_syndrome as u32;
+                        *c.sysregs.entry((word >> 5) as u16).or_default() += 1;
                     }
                     Some(Exit::Sysreg) => {
                         c.sysreg += 1;
@@ -2305,6 +2313,62 @@ impl Cpu {
 
 /// System-register reads and writes the translator traps.
 impl Cpu {
+    /// A timer or GIC register access a block makes through the memory
+    /// stub (see `translate::sysreg_by_call`): performed on the state's
+    /// copies of the registers by the same handlers as a `Sysreg` exit.
+    /// Returns 0 to carry on (with the exit request set if an interrupt can
+    /// be taken now), or 1 with nothing done and a `Sysreg` exit set up for
+    /// the dispatcher, which then handles it, undefined registers included.
+    pub(crate) fn sysreg_call(&mut self, word: u32, pc: u64) -> u64 {
+        let reg = SysReg((word >> 5) as u16);
+        let rt = word & 31;
+        let read = word & (1 << 21) != 0;
+        let board = self.board;
+        if board.is_null() {
+            return self.sysreg_exit(reg, rt, read, pc);
+        }
+        // SAFETY: the board outlives the run.
+        let board = unsafe { &*board };
+        let done = if read {
+            match self.read_sysreg(board, reg) {
+                Some(v) => {
+                    if rt != 31 {
+                        self.state.x[rt as usize] = v;
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            let value = if rt == 31 { 0 } else { self.state.x[rt as usize] };
+            self.write_sysreg(board, reg, value)
+        };
+        if !done {
+            return self.sysreg_exit(reg, rt, read, pc);
+        }
+        self.counters.sysreg_calls += 1;
+        // What the dispatcher would look at before the next block: an
+        // interrupt this access unmasked, raised or uncovered is taken there.
+        if self.interrupt_may_be_taken() && self.poll_interrupts(board).is_some() {
+            self.counters.sysreg_call_exits += 1;
+            self.state.irq_hint().store(1, Ordering::Relaxed);
+            self.state.exit_request().store(1, Ordering::Release);
+        }
+        0
+    }
+
+    /// Sets up the `Sysreg` exit the translator would have made for the
+    /// access at `pc`.
+    fn sysreg_exit(&mut self, reg: SysReg, rt: u32, read: bool, pc: u64) -> u64 {
+        self.state.sysreg = reg.0 as u32;
+        self.state.sysreg_rt = rt;
+        self.state.sysreg_read = read as u32;
+        self.state.pc = pc;
+        self.state.next_pc = pc.wrapping_add(4);
+        self.state.exit = Exit::Sysreg as u32;
+        1
+    }
+
     fn handle_sysreg(&mut self, board: &Board, cache: &mut CodeCache) {
         let reg = SysReg(self.state.sysreg as u16);
         let rt = self.state.sysreg_rt;
@@ -2810,6 +2874,225 @@ mod tests {
     #[test]
     fn epilogue_symbol_resolves() {
         assert_ne!(CodeCache::epilogue_addr(), 0);
+    }
+
+    // ---- timer and GIC registers through a call from the block ----
+
+    mod sysreg_calls {
+        use super::*;
+        use crate::asm::{brk, movz, mrs, msr};
+        use crate_core::bus::MmioBus;
+        use crate_core::cpu::{CpuInterrupts, CpuWaker};
+        use crate_core::memory::{HeapRam, RamBlock};
+        use crate_core::psci::Psci;
+        use crate_core::run::RunControl;
+        use crate_devices::gicv3::GicV3;
+
+        const RAM: u64 = 0x4000_0000;
+        const CNTV_CTL: u16 = sr::CNTV_CTL_EL0.0;
+        const CNTV_CVAL: u16 = sr::CNTV_CVAL_EL0.0;
+        const CNTV_TVAL: u16 = sr::CNTV_TVAL_EL0.0;
+        const ICC_PMR: u16 = SysReg::new(3, 0, 4, 6, 0).0;
+        const ICC_IAR1: u16 = SysReg::new(3, 0, 12, 12, 0).0;
+        const ICC_EOIR1: u16 = SysReg::new(3, 0, 12, 12, 1).0;
+        const ICC_IGRPEN1: u16 = SysReg::new(3, 0, 12, 12, 7).0;
+
+        /// What the machine's waker does to a CPU's state.
+        struct Waker(usize);
+        impl CpuWaker for Waker {
+            fn wake(&self, _cpu: usize) {
+                // SAFETY: the test's CPU state outlives the GIC's use of it.
+                let s = unsafe { &*(self.0 as *const CpuState) };
+                s.irq_wakes().fetch_add(1, Ordering::Release);
+                s.irq_hint().store(1, Ordering::Release);
+                s.kick();
+            }
+        }
+
+        /// One CPU at EL1 (MMU off) with `words` at RAM, on a board with a
+        /// GICv3 whose distributor and redistributor are set up the way
+        /// Linux does it, with the virtual timer's PPI (INTID 27) enabled in
+        /// group 1. The CPU interface (PMR, IGRPEN1) is left to the guest.
+        fn machine(words: &[u32], irq_masked: bool) -> (Box<Cpu>, CodeCache, Box<Board>, Arc<GicV3>) {
+            let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10000).unwrap());
+            let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
+            for (i, w) in words.iter().enumerate() {
+                mem.write_u32(RAM + 4 * i as u64, *w).unwrap();
+            }
+            let gic = GicV3::new(&[0x8000_0000], 64);
+            gic.distributor().write(0, 4, 0x12); // ARE | EnableGrp1
+            let redist = gic.redistributors();
+            redist.write(0x1_0080, 4, 1 << 27); // IGROUPR0: INTID 27 in group 1
+            redist.write(0x1_0100, 4, 1 << 27); // ISENABLER0
+            let run = Arc::new(RunControl::new());
+            let board = Box::new(Board {
+                memory: mem.clone(),
+                mmio: MmioBus::new(),
+                interrupts: gic.clone(),
+                lines: gic.clone(),
+                mpidrs: vec![0x8000_0000],
+                boot: Default::default(),
+                vtimer_ppi: 11,
+                ptimer_ppi: 14,
+                psci: Psci::new(vec![0x8000_0000], run.clone()),
+                run,
+            });
+            let mut cpu = Cpu::new(mem);
+            cpu.board = &*board as *const Board;
+            cpu.state.pc = RAM;
+            cpu.state.pstate = 0b0101 | if irq_masked { PSTATE_I } else { 0 }; // EL1h
+            gic.set_waker(Arc::new(Waker(&*cpu.state as *const CpuState as usize)));
+            let cache = CodeCache::new(1 << 20).unwrap();
+            (cpu, cache, board, gic)
+        }
+
+        #[test]
+        fn timer_and_gic_registers_need_no_exit() {
+            let far = 1u64 << 62;
+            let (mut cpu, mut cache, _board, _gic) = machine(
+                &[
+                    msr(CNTV_CVAL, 20),
+                    msr(CNTV_CTL, 21),
+                    mrs(19, CNTV_CTL),
+                    mrs(18, CNTV_CVAL),
+                    msr(ICC_PMR, 22),
+                    mrs(23, ICC_PMR),
+                    mrs(31, CNTV_TVAL),
+                    mrs(5, CNTV_CTL),
+                    brk(1),
+                ],
+                true,
+            );
+            cpu.state.x[20] = far;
+            cpu.state.x[21] = 1;
+            cpu.state.x[22] = 0x80;
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(1));
+            assert_eq!(cpu.counters.sysreg_calls, 8, "every access by a call");
+            assert_eq!(cpu.state.banked.cntv_cval, far);
+            assert_eq!(cpu.state.banked.cntv_ctl, 1);
+            assert_eq!(cpu.state.x[19], 1, "enabled, unmasked, not firing");
+            assert_eq!(cpu.state.x[5], 1);
+            assert_eq!(cpu.state.x[18], far);
+            assert_eq!(cpu.state.x[23], 0x80);
+            assert_eq!(cpu.state.x[20], far, "the operand survives the call");
+            assert_eq!(cpu.counters.sysreg_call_exits, 0);
+        }
+
+        /// A timer that fires on the write that enables it raises its PPI; an
+        /// unmasked CPU leaves the block right after, to take it, with every
+        /// register intact.
+        #[test]
+        fn a_timer_write_that_raises_an_unmasked_interrupt_leaves_the_block() {
+            let (mut cpu, mut cache, _board, gic) = machine(
+                &[
+                    msr(ICC_PMR, 22),
+                    msr(ICC_IGRPEN1, 21),
+                    msr(CNTV_CVAL, 31), // 0: already past
+                    msr(CNTV_CTL, 21),
+                    movz(true, 24, 5, 0),
+                    brk(2),
+                ],
+                false,
+            );
+            cpu.state.x[21] = 1;
+            cpu.state.x[22] = 0xf0;
+            cpu.state.x[25] = 0x1234;
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(2));
+            assert!(cpu.vtimer_line);
+            assert!(gic.irq_pending(0));
+            assert_eq!(cpu.counters.sysreg_call_exits, 1);
+            assert_eq!(cpu.state.exit_request().load(Ordering::Relaxed), 1);
+            assert_eq!(cpu.state.x[24], 5);
+            assert_eq!(cpu.state.x[25], 0x1234);
+            assert_eq!(cpu.timer_ctl(0), 0b101, "ISTATUS");
+        }
+
+        /// The same with IRQs masked: the block runs on, the interrupt left
+        /// pending for when they are unmasked; then the handler's
+        /// acknowledge, mask and EOI, all without an exit.
+        #[test]
+        fn a_masked_cpu_acknowledges_and_ends_the_interrupt_in_the_block() {
+            let (mut cpu, mut cache, _board, gic) = machine(
+                &[
+                    msr(ICC_PMR, 22),
+                    msr(ICC_IGRPEN1, 21),
+                    msr(CNTV_CVAL, 31),
+                    msr(CNTV_CTL, 21),
+                    brk(3),
+                    mrs(19, ICC_IAR1),
+                    msr(CNTV_CTL, 25), // enabled, masked: the line drops
+                    msr(ICC_EOIR1, 19),
+                    mrs(20, ICC_IAR1),
+                    brk(4),
+                ],
+                true,
+            );
+            cpu.state.x[21] = 1;
+            cpu.state.x[22] = 0xf0;
+            cpu.state.x[25] = 3;
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(3));
+            assert_eq!(cpu.counters.sysreg_call_exits, 0);
+            assert!(gic.irq_pending(0));
+            assert!(cpu.masked_at.is_some(), "pending but masked, noted");
+            cpu.state.pc = RAM + 20;
+            cpu.state.exit_request().store(0, Ordering::Relaxed);
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(4));
+            assert_eq!(cpu.state.x[19], 27);
+            assert_eq!(cpu.state.x[20], 1023, "nothing more pending");
+            assert!(!cpu.vtimer_line);
+            assert!(!gic.irq_pending(0));
+            assert_eq!(cpu.counters.sysreg_call_exits, 0);
+            assert_eq!(cpu.counters.sysreg_calls, 4 + 4);
+        }
+
+        /// Without a board, the call hands the access to the dispatcher as
+        /// the exit it would have been, the operand untouched.
+        #[test]
+        fn without_a_board_the_access_is_a_sysreg_exit() {
+            let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10000).unwrap());
+            let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
+            mem.write_u32(RAM, movz(true, 24, 7, 0)).unwrap();
+            mem.write_u32(RAM + 4, msr(CNTV_CTL, 19)).unwrap();
+            mem.write_u32(RAM + 8, brk(5)).unwrap();
+            let mut cpu = Cpu::new(mem);
+            cpu.state.pc = RAM;
+            cpu.state.pstate = 0b0101;
+            cpu.state.x[19] = 0x55;
+            let mut cache = CodeCache::new(1 << 20).unwrap();
+            assert_eq!(cpu.run(&mut cache), Stop::Sysreg);
+            assert_eq!(cpu.state.sysreg as u16, CNTV_CTL);
+            assert_eq!(cpu.state.sysreg_rt, 19);
+            assert_eq!(cpu.state.sysreg_read, 0);
+            assert_eq!(cpu.state.pc, RAM + 4);
+            assert_eq!(cpu.state.next_pc, RAM + 8);
+            assert_eq!(cpu.state.x[19], 0x55);
+            assert_eq!(cpu.state.x[24], 7);
+            assert_eq!(cpu.counters.sysreg_calls, 0);
+        }
+
+        #[test]
+        fn only_timer_and_gic_registers_are_called() {
+            use crate::translate::{is_sysreg_word, sysreg_by_call};
+            for r in [CNTV_CTL, CNTV_CVAL, CNTV_TVAL, ICC_PMR, ICC_IAR1, ICC_EOIR1, ICC_IGRPEN1] {
+                assert!(sysreg_by_call(r), "{:?}", SysReg(r));
+            }
+            for r in [
+                sr::CNTVCT_EL0,
+                sr::CNTKCTL_EL1,
+                sr::SCTLR_EL1,
+                sr::VBAR_EL1,
+                sr::TTBR0_EL1,
+                SysReg::new(3, 0, 12, 1, 0), // ISR_EL1
+                SysReg::new(3, 3, 14, 0, 0), // CNTFRQ_EL0
+            ] {
+                assert!(!sysreg_by_call(r.0), "{r:?}");
+            }
+            assert!(is_sysreg_word(mrs(3, CNTV_CTL)));
+            assert!(is_sysreg_word(msr(CNTV_CTL, 3)));
+            assert!(!is_sysreg_word(0xf940_0020)); // ldr x0, [x1]
+            assert!(!is_sysreg_word(0xd503_201f)); // nop
+            assert!(!is_sysreg_word(0xd508_8720)); // tlbi (SYS)
+        }
     }
 
     /// Maps two adjacent guest pages to two *non-adjacent* physical frames, so a

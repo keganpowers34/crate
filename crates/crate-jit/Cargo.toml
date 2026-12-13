@@ -13,5 +13,8 @@ libc.workspace = true
 crate-core.workspace = true
 crate-host.workspace = true
 
+[dev-dependencies]
+crate-devices.workspace = true
+
 [lints]
 workspace = true

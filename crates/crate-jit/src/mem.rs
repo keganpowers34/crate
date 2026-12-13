@@ -49,6 +49,9 @@ pub(crate) unsafe extern "C" fn jit_mem(
     };
     let pc = cpu.state.page_va.wrapping_add(off);
     cpu.state.pc = pc;
+    if crate::translate::is_sysreg_word(word) {
+        return cpu.sysreg_call(word, pc);
+    }
     cpu.counters.slow_mem += 1;
     match cpu.memory_access(word, pc) {
         Ok(()) => 0,
