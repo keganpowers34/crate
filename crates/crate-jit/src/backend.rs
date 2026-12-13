@@ -37,8 +37,11 @@ unsafe extern "C" {
 
 core::arch::global_asm!(
     ".p2align 2",
+    // Mach-O symbols carry a leading underscore; ELF ones do not.
     ".globl _crate_jit_enter",
+    ".globl crate_jit_enter",
     "_crate_jit_enter:",
+    "crate_jit_enter:",
     // Save the host's callee-saved registers and make a frame.
     "stp x29, x30, [sp, #-176]!",
     "stp x19, x20, [sp, #16]",
@@ -97,8 +100,11 @@ core::arch::global_asm!(
     // Jump to the block.
     "ldr x16, [sp, #{dispatch}]",
     "br x16",
+    // Mach-O symbols carry a leading underscore; ELF ones do not.
     ".globl _crate_jit_epilogue",
+    ".globl crate_jit_epilogue",
     "_crate_jit_epilogue:",
+    "crate_jit_epilogue:",
     // Reached from a stub with SP = state block; return the exit code.
     "ldr w0, [sp, #{exit}]",
     "ldr x9, [sp, #{host_sp}]",

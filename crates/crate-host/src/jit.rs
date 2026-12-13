@@ -31,6 +31,12 @@ enum Kind {
     MapJit,
     /// Two mappings of the same pages, owned here.
     Dual,
+    /// One read-write-execute mapping, owned here (Linux, opt-in through
+    /// `CRATE_JIT_SINGLE_MAP=1`): for running under an emulator such as
+    /// qemu-user, which notices code being rewritten only through the
+    /// address it runs it at.
+    #[cfg(target_os = "linux")]
+    Single,
     /// Memory the app handed over, released by the app.
     Borrowed,
     /// Part of another region, which it keeps alive and whose way of
@@ -124,7 +130,13 @@ impl JitRegion {
     /// The same pages mapped twice, writable at one address and executable at
     /// another: the layout iOS needs. On a Mac it is the way to test that the
     /// translator keeps the two apart.
+    /// On Linux, `CRATE_JIT_SINGLE_MAP=1` gives one RWX mapping instead
+    /// (`new_single`).
     pub fn new_dual(len: usize) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("CRATE_JIT_SINGLE_MAP").is_some_and(|v| v == "1") {
+            return Self::new_single(len);
+        }
         let len = len.div_ceil(page_size()) * page_size();
         // SAFETY: dual_map returns two fresh mappings of `len` bytes.
         let (exec, write) = unsafe { dual_map(len)? };
@@ -133,6 +145,35 @@ impl JitRegion {
             write,
             len,
             kind: Kind::Dual,
+        })
+    }
+
+    /// One read-write-execute mapping (see `Kind::Single`).
+    #[cfg(target_os = "linux")]
+    pub fn new_single(len: usize) -> Result<Self> {
+        let len = len.div_ceil(page_size()) * page_size();
+        // SAFETY: a fresh anonymous mapping aliases nothing.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::Jit(format!(
+                "RWX mapping: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(JitRegion {
+            exec: ptr.cast(),
+            write: ptr.cast(),
+            len,
+            kind: Kind::Single,
         })
     }
 
@@ -251,6 +292,11 @@ impl Drop for JitRegion {
             Kind::Dual => unsafe {
                 libc::munmap(self.exec.cast(), self.len);
                 libc::munmap(self.write.cast(), self.len);
+            },
+            #[cfg(target_os = "linux")]
+            // SAFETY: mapped in new_single with this length.
+            Kind::Single => unsafe {
+                libc::munmap(self.exec.cast(), self.len);
             },
             Kind::Borrowed | Kind::Slice(_) => {}
         }
