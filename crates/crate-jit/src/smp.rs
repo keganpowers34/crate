@@ -192,6 +192,12 @@ impl Smp {
         self.kept.lock().unwrap().push(state);
     }
 
+    /// How many states `keep` holds.
+    #[cfg(test)]
+    pub(crate) fn kept_count(&self) -> usize {
+        self.kept.lock().unwrap().len()
+    }
+
     fn state(&self, cpu: usize) -> Option<&CpuState> {
         let p = self.slots.get(cpu)?.state.load(Ordering::Acquire);
         // SAFETY: an attached state lives until its thread ends and then,

@@ -2323,11 +2323,7 @@ impl crate_core::board::CpuBackend for Jit {
                 std::thread::Builder::new()
                     .name(format!("crate-jit{c}"))
                     .spawn_scoped(scope, move || {
-                        cpu.power_cycle(board, &mut cache);
-                        // Other threads may still kick this CPU: its state
-                        // lives on with the machine.
-                        let cpu = *cpu;
-                        smp_ref.keep(c, cpu.state);
+                        run_then_keep(smp_ref, c, cpu, |cpu| cpu.power_cycle(board, &mut cache))
                     })
                     .expect("spawning a vCPU thread");
             }
@@ -2337,6 +2333,20 @@ impl crate_core::board::CpuBackend for Jit {
             window.detach();
         }
         Ok(board.run.reason().unwrap_or(StopReason::Killed))
+    }
+}
+
+/// Runs CPU `c` on this thread with `run`, then hands its state to the
+/// machine (`Smp::keep`) -- also when `run` panics: other threads may still
+/// kick the CPU (a device raising an interrupt after the panic stopped the
+/// run, another CPU mid-broadcast), and the state must not be freed under
+/// them while the panic unwinds. The panic then goes on.
+fn run_then_keep(smp: &Smp, c: usize, mut cpu: Box<Cpu>, run: impl FnOnce(&mut Cpu)) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cpu)));
+    let cpu = *cpu;
+    smp.keep(c, cpu.state);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -2911,6 +2921,24 @@ mod sr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_that_panics_still_leaves_its_state_to_the_machine() {
+        let smp = Smp::new(1, Arc::new(crate_core::run::RunControl::new()));
+        let (mut cpu, ..) = two_page_cpu();
+        smp.attach(0, &mut *cpu.state);
+        let state = &*cpu.state as *const CpuState as usize;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_then_keep(&smp, 0, cpu, |_| panic!("an engine bug"))
+        }));
+        assert!(r.is_err(), "the panic goes on");
+        assert_eq!(smp.kept_count(), 1);
+        // A device's interrupt after the panic lands in the kept state.
+        crate_core::cpu::CpuWaker::wake(&smp, 0);
+        // SAFETY: kept alive by `smp`.
+        let s = unsafe { &*(state as *const CpuState) };
+        assert_eq!(s.irq_hint().load(Ordering::Acquire), 1);
+    }
 
     #[test]
     fn epilogue_symbol_resolves() {
