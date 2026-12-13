@@ -140,7 +140,7 @@ pub struct CodeCache {
 /// Blocks translated by one CPU, kept for the others of the machine (see the
 /// module's comment).
 pub struct Templates {
-    map: Mutex<FastMap<TemplateKey, (Arc<Template>, usize)>>,
+    store: Mutex<Store>,
     /// How many CPUs may take a template; it goes once the others all have.
     cpus: usize,
     /// Templates used, and translations made, while sharing.
@@ -148,8 +148,25 @@ pub struct Templates {
     pub made: AtomicU64,
 }
 
-/// The most templates kept: beyond it they are all dropped.
-const MAX_TEMPLATES: usize = 1 << 15;
+#[derive(Default)]
+struct Store {
+    map: FastMap<TemplateKey, (Arc<Template>, usize)>,
+    /// The memory the templates take, about, and the most they took.
+    bytes: usize,
+    peak: usize,
+}
+
+impl Store {
+    fn remove(&mut self, k: &TemplateKey) {
+        if let Some((t, _)) = self.map.remove(k) {
+            self.bytes -= t.bytes();
+        }
+    }
+}
+
+/// The most memory templates take: beyond it they are all dropped. Code
+/// that one CPU alone runs leaves its templates here until then.
+const MAX_TEMPLATE_BYTES: usize = 8 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct TemplateKey {
@@ -201,6 +218,14 @@ impl Template {
     fn guest(&self) -> &[u32] {
         &self.words[self.code_len + self.cold_len..]
     }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.words.len() * 4
+            + self.relocs.len() * std::mem::size_of::<Reloc>()
+            + self.entries.len() * 16
+            + 64
+    }
 }
 
 /// Whether `a` and `b` hold the same words: a loop the compiler vectorises
@@ -212,7 +237,7 @@ fn same_words(a: &[u32], b: &[u32]) -> bool {
 impl Templates {
     pub fn new(cpus: usize) -> Arc<Self> {
         Arc::new(Templates {
-            map: Mutex::new(FastMap::default()),
+            store: Mutex::new(Store::default()),
             cpus,
             hits: AtomicU64::new(0),
             made: AtomicU64::new(0),
@@ -230,8 +255,8 @@ impl Templates {
     /// The template for `key` at `pc` if it was translated from `words` (a
     /// prefix of them) for the same stub layout, counting the use.
     fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 12]) -> Option<Arc<Template>> {
-        let mut map = self.map.lock().unwrap();
-        let (t, uses) = map.get_mut(&k)?;
+        let mut store = self.store.lock().unwrap();
+        let (t, uses) = store.map.get_mut(&k)?;
         let guest = t.guest();
         let fits = guest.len() <= words.len()
             && same_words(guest, &words[..guest.len()])
@@ -239,30 +264,51 @@ impl Templates {
         if !fits {
             // Stale (the guest rewrote the code): the next translation
             // replaces it.
-            map.remove(&k);
+            store.remove(&k);
             return None;
         }
         let t = t.clone();
         *uses += 1;
         if *uses + 1 >= self.cpus {
-            map.remove(&k);
+            store.remove(&k);
         }
         Some(t)
     }
 
     fn put(&self, k: TemplateKey, t: Template) {
-        let mut map = self.map.lock().unwrap();
-        if map.len() >= MAX_TEMPLATES {
-            map.clear();
+        let bytes = t.bytes();
+        let mut store = self.store.lock().unwrap();
+        if store.bytes + bytes > MAX_TEMPLATE_BYTES {
+            store.map.clear();
+            store.bytes = 0;
         }
-        map.insert(k, (Arc::new(t), 0));
+        store.remove(&k);
+        store.bytes += bytes;
+        store.peak = store.peak.max(store.bytes);
+        store.map.insert(k, (Arc::new(t), 0));
     }
 
     /// How many templates are kept.
     pub fn len(&self) -> usize {
-        self.map.lock().unwrap().len()
+        self.store.lock().unwrap().map.len()
+    }
+
+    /// The memory the templates take now, and the most they took.
+    pub fn bytes(&self) -> (usize, usize) {
+        let store = self.store.lock().unwrap();
+        (store.bytes, store.peak)
     }
 }
+
+/// Whether every template placed is checked against a translation of its
+/// own (`CRATE_JIT_SHARE_VERIFY=1`; slow, for testing).
+fn verify_templates() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CRATE_JIT_SHARE_VERIFY").is_some_and(|v| v != "0"))
+}
+
+/// Templates checked by `verify_templates`.
+pub static VERIFIED: AtomicU64 = AtomicU64::new(0);
 
 /// A fault while translating: the region filled up.
 #[derive(Debug)]
@@ -326,6 +372,11 @@ impl CodeCache {
             at(s.jc_chain[0]),
             at(s.jc_chain[1]),
         ]
+    }
+
+    /// What the templates this cache shares take: now, at most (bytes).
+    pub fn template_bytes(&self) -> (usize, usize) {
+        self.shared.as_ref().map_or((0, 0), |t| t.bytes())
     }
 
     pub fn stubs(&self) -> &Stubs {
@@ -400,11 +451,15 @@ impl CodeCache {
             if let Some(t) = templates.take(tkey, words, &self.layout()) {
                 templates.hits.fetch_add(1, Ordering::Relaxed);
                 self.shared_hits += 1;
-                return self.install_template(key, &t).unwrap_or_else(|_| {
+                let entry = self.install_template(key, &t).unwrap_or_else(|_| {
                     self.reset();
                     self.install_template(key, &t)
                         .expect("a block in an empty cache")
                 });
+                if verify_templates() {
+                    self.verify(entry, &t, ctx, pc, words, limit);
+                }
+                return entry;
             }
         }
         let keep = |s: &Self| {
@@ -457,6 +512,42 @@ impl CodeCache {
             self.install(key, block, None)
                 .expect("a block in an empty cache")
         })
+    }
+
+    /// Checks that the copy of `t` placed at `entry` is word for word what
+    /// translating the block here would have made (`CRATE_JIT_SHARE_VERIFY`).
+    fn verify(&mut self, entry: u64, t: &Template, ctx: Ctx, pc: u64, words: &[u32], limit: usize) {
+        let mut block = translate::translate(
+            Ctx {
+                stubs: self.stubs,
+                ..ctx
+            },
+            pc,
+            words,
+            limit,
+            translate::Spare::default(),
+        );
+        let off = (entry - self.exec(0)) as usize;
+        let cold = self.cold;
+        let room = (block.asm.size_bound() + 16, block.asm.cold_size());
+        block.asm.finish_split(entry, self.exec(cold));
+        let read = |at: usize, n: usize| -> Vec<u32> {
+            // SAFETY: inside the region, just written.
+            unsafe {
+                std::slice::from_raw_parts(self.region.exec_base().add(at).cast::<u32>(), n)
+                    .to_vec()
+            }
+        };
+        let cold_words = block.asm.cold_words();
+        let ok = room == t.room
+            && read(off, block.asm.words.len()) == block.asm.words
+            && (cold_words.is_empty() || read(cold, cold_words.len()) == cold_words);
+        if !ok {
+            panic!(
+                "a template placed at {entry:#x} for guest pc {pc:#x} differs from its translation"
+            );
+        }
+        VERIFIED.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Places another CPU's translation here: its words, with those that
