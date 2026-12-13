@@ -87,6 +87,39 @@ Apple systems as it is registered, so writing to a forwarded connection whose
 other end has gone fails with EPIPE rather than raising SIGPIPE, which there
 goes to the whole process: an app embedding crate need not ignore it.
 
+### Memory: the balloon
+
+Guest RAM is one anonymous private mapping (`crate-host::ram`): a page costs
+the host nothing until the guest touches it. A Linux guest touches all of its
+RAM in time (page cache, short-lived processes) and never says when it frees
+a page, so without help the host's footprint only grows, to the VM's whole
+size plus the JIT region and the GPU's buffers; on iOS that is what gets the
+app killed. **virtio-balloon** (`virtio::balloon`, last virtio slot, on by
+default through the C API, `--balloon` in crate-run) gives memory back:
+
+- *Free page reporting* (`VIRTIO_BALLOON_F_REPORTING`): Linux hands the
+  device free blocks of at least 2 MiB (`page_reporting_order`, pageblock
+  order on 4 KiB pages) about 2 s after they come free; the device releases
+  them and completes the buffer, and the guest keeps using them as it likes.
+- *Inflating*: the host sets `num_pages` (`BalloonControl::set_target`,
+  `crate_machine_set_balloon_target`); the driver takes that many 4 KiB pages
+  out of use, dropping cache to find them, and lists them on the inflate
+  queue. A host page larger than 4 KiB (16 KiB on Apple silicon) is released
+  once every 4 KiB page in it is in the balloon. `VIRTIO_BALLOON_F_DEFLATE_ON_OOM`
+  lets the guest take pages back rather than kill a process.
+
+Releasing is `GuestMemory::discard` -> `RamBlock::discard`: whole host pages
+only, inside one RAM region, every guest address and length checked.
+`MADV_DONTNEED` on Linux; `MADV_FREE_REUSABLE` on Darwin, where DONTNEED
+leaves pages in `phys_footprint` (what jetsam reads). Nothing is unmapped, so
+the CPUs, the translator's host pointers and devices reach a released page as
+before and it simply faults back in, zeroed or with old bytes; a free page's
+contents mean nothing to the guest. `MUST_TELL_HOST` and `PAGE_POISON` are not
+offered: a guest that poisons or zeroes free pages (page_poison=1,
+init_on_free=1) turns reporting off by itself. Queue order is inflate,
+deflate, reporting (statsq and free_page_vq are never offered, and queues of
+features that are off take no number).
+
 ## The GPU, the display and input
 
 **virtio-gpu** (crate-devices, `virtio::gpu`) has one scanout. Every command

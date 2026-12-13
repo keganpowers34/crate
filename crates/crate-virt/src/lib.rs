@@ -28,6 +28,8 @@ use crate_core::run::{RunControl, StopReason};
 use crate_core::window::HostWindow;
 use crate_core::{Error, Result, debug};
 use crate_devices::gicv3::{self, GicV3};
+use crate_devices::virtio::balloon::Balloon;
+pub use crate_devices::virtio::balloon::{BalloonControl, BalloonStats, GuestMemoryStats};
 use crate_devices::virtio::console::{Console, ConsoleInput};
 use crate_devices::virtio::gpu::{Gpu, GpuConfig, GpuControl};
 use crate_devices::virtio::input::{Input, InputKind, Inputs};
@@ -116,6 +118,9 @@ pub struct VirtConfig {
     pub input: InputConfig,
     /// One optional playback-only virtio sound card, 48 kHz stereo.
     pub audio: Option<sound::Output>,
+    /// A virtio balloon with free page reporting, so the host gets back
+    /// RAM the guest frees (see `VirtMachine::balloon`).
+    pub balloon: bool,
 }
 
 enum ConsoleHandle {
@@ -129,6 +134,7 @@ pub struct VirtMachine {
     displays: Vec<GpuControl>,
     input: Arc<Inputs>,
     dtb: Vec<u8>,
+    balloon: Option<BalloonControl>,
     _ram: Arc<dyn RamBlock>,
 }
 
@@ -177,6 +183,7 @@ impl VirtMachine {
             + config.input.keyboard as usize
             + config.input.tablet as usize
             + config.audio.is_some() as usize
+            + config.balloon as usize
             + config
                 .consoles
                 .iter()
@@ -322,6 +329,13 @@ impl VirtMachine {
         if let Some(output) = config.audio {
             devices.push(Box::new(Sound::new(output, run.clone())?));
         }
+        // Last, so the other devices keep their slots with or without it.
+        let mut balloon = None;
+        if config.balloon {
+            let device = Balloon::new(config.memory);
+            balloon = Some(device.control());
+            devices.push(Box::new(device));
+        }
         let virtio_count = devices.len();
         for (slot, device) in devices.into_iter().enumerate() {
             let irq = IrqLine::new(lines.clone(), VIRTIO_SPI_BASE + slot as u32);
@@ -375,6 +389,7 @@ impl VirtMachine {
             displays,
             input: Arc::new(Inputs::new(keyboard, tablet)),
             dtb,
+            balloon,
             _ram: ram,
         })
     }
@@ -395,6 +410,12 @@ impl VirtMachine {
     /// Stops the machine at once, as pulling the plug does.
     pub fn kill(&self) {
         self.board.run.stop(StopReason::Killed);
+    }
+
+    /// The balloon, if the config asked for one: set how much RAM to ask the
+    /// guest for, and see what free page reporting has given back.
+    pub fn balloon(&self) -> Option<&BalloonControl> {
+        self.balloon.as_ref()
     }
 
     /// Display `index`'s controls, in the order the config listed them.
@@ -691,6 +712,7 @@ mod tests {
             displays: Vec::new(),
             input: InputConfig::default(),
             audio: None,
+            balloon: false,
         };
         assert!(matches!(
             VirtMachine::new(config(0, 1 << 30)),

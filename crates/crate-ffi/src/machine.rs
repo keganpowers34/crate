@@ -233,6 +233,7 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
         consoles,
         displays,
         audio: config.audio.clone(),
+        balloon: config.balloon,
         input: InputConfig {
             keyboard: config.input & display::INPUT_KEYBOARD != 0,
             tablet: config.input & display::INPUT_TABLET != 0,
@@ -516,6 +517,92 @@ pub unsafe extern "C" fn crate_machine_free(machine: *mut Machine) {
     *RUNNING.lock().unwrap() = None;
     drop(m);
     EXISTS.store(false, Ordering::Release);
+}
+
+/// `crate_balloon_stats`, as laid out in crate.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BalloonStats {
+    pub active: bool,
+    pub reporting: bool,
+    pub target_bytes: u64,
+    pub actual_bytes: u64,
+    pub reported_bytes: u64,
+    pub released_bytes: u64,
+    pub guest_total_bytes: u64,
+    pub guest_free_bytes: u64,
+    pub guest_available_bytes: u64,
+    pub guest_cache_bytes: u64,
+}
+
+/// `crate_machine_set_balloon_target`.
+///
+/// # Safety
+///
+/// `machine` is NULL or a live machine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_machine_set_balloon_target(
+    machine: *mut Machine,
+    bytes: u64,
+) -> Status {
+    guarded(|| {
+        // SAFETY: the caller's contract.
+        let m = match unsafe { machine_ref(machine) } {
+            Ok(m) => m,
+            Err(status) => return status,
+        };
+        match m.virt.balloon() {
+            Some(balloon) => {
+                balloon.set_target(bytes);
+                Status::Ok
+            }
+            None => fail(Status::Unsupported, "the machine has no balloon"),
+        }
+    })
+}
+
+/// `crate_machine_balloon_stats`.
+///
+/// # Safety
+///
+/// `machine` is NULL or a live machine; `stats` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_machine_balloon_stats(
+    machine: *const Machine,
+    stats: *mut BalloonStats,
+) -> Status {
+    guarded(|| {
+        // SAFETY: the caller's contract.
+        let m = match unsafe { machine_ref(machine) } {
+            Ok(m) => m,
+            Err(status) => return status,
+        };
+        if stats.is_null() {
+            return fail(Status::InvalidArgument, "stats is NULL");
+        }
+        let Some(balloon) = m.virt.balloon() else {
+            return fail(Status::Unsupported, "the machine has no balloon");
+        };
+        let s = balloon.stats();
+        // SAFETY: the caller's contract.
+        unsafe {
+            stats.write(BalloonStats {
+                active: s.active,
+                reporting: s.reporting,
+                target_bytes: (s.target_pages as u64) << 12,
+                actual_bytes: (s.actual_pages as u64) << 12,
+                reported_bytes: s.reported_bytes,
+                released_bytes: s.released_bytes,
+                guest_total_bytes: s.guest.total,
+                guest_free_bytes: s.guest.free,
+                guest_available_bytes: s.guest.available,
+                guest_cache_bytes: s.guest.caches,
+            })
+        };
+        // Fresh numbers for the next call.
+        balloon.request_stats();
+        Status::Ok
+    })
 }
 
 /// `crate_console_write`.
