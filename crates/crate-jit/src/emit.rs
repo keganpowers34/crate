@@ -225,11 +225,16 @@ pub fn jc_stubs(
     stats: bool,
     copies: usize,
     helper: Option<u64>,
-    own: Option<(u64, u32)>,
+    own: Option<u32>,
 ) -> JcStubs {
     let miss = asm.label();
     let kicked = asm.label();
     let leave = asm.label();
+    // Where these stubs start, near the start of their region: the chain
+    // hits' test of a region's own blocks is relative to it, so the stubs
+    // are the same words in every region.
+    let origin = asm.label();
+    asm.bind(origin);
     // A miss, from a lookup or from an empty entry: the key is in X17 (for
     // EL0 code the PC and the address space's context number in the top
     // bits) and, for EL1 code, the PC still in X16.
@@ -302,14 +307,15 @@ pub fn jc_stubs(
     // A chain's lookup that hit, when a helper patches chains: the PC back in
     // X16 (for EL0 the tag replaced it; the key, in X17, has it), then the
     // call.
-    // Only for an entry in the region's own first 2^shift bytes (`own`): X15
-    // the entry, the key stored in PENDING_KEY, X17 free (EL0's key is in
-    // PENDING_KEY; EL1's tag compared equal), the flags the guest's.
+    // Only for an entry in the 2^shift bytes from the stubs (`own`, about
+    // the region's own; the helper checks the rest): X15 the entry, the key
+    // stored in PENDING_KEY, X17 free (EL0's key is in PENDING_KEY; EL1's
+    // tag compared equal), the flags the guest's.
     let chain_hit = asm.label();
-    if let (Some(_), Some((base, shift))) = (helper, own) {
+    if let (Some(_), Some(shift)) = (helper, own) {
         let not_own = asm.label();
         asm.bind(chain_hit);
-        asm.mov_imm(17, base);
+        asm.adr(17, origin);
         asm.emit(sub_reg(true, 17, 15, 17));
         asm.emit(lsr_imm(17, 17, shift));
         asm.cbnz(true, 17, not_own);

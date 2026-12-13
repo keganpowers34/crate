@@ -1008,12 +1008,11 @@ impl CodeCache {
             let base = self.exec(self.cursor);
             let lookups = crate::translate::fast_exceptions() && self.fast;
             // A chain's lookup that hits calls the helper to patch the chain
-            // only when both ends are in this region's first 2^n bytes (a
-            // block's own region; a chain into shared code is never patched).
-            let own = (lookups && self.own_chains).then(|| {
-                let shift = usize::BITS - 1 - self.capacity.leading_zeros();
-                (self.exec(0), shift)
-            });
+            // only when its target is within 2^n bytes of these stubs, at
+            // the region's start (a block's own region; a chain into shared
+            // code is never patched).
+            let own = (lookups && self.own_chains)
+                .then(|| usize::BITS - 1 - self.capacity.leading_zeros());
             let at = emit::jc_stubs(
                 &mut asm,
                 el,
