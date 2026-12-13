@@ -593,6 +593,8 @@ pub struct Cpu {
     /// controller's wake count. Until either changes, nothing new can be
     /// taken, so the dispatcher does not ask the controller again.
     masked_at: Option<(u64, u32)>,
+    /// The last SIGUSR1 (`DUMP`) this CPU reported for.
+    dumped: u64,
     trace: Trace,
 }
 
@@ -636,6 +638,7 @@ impl Cpu {
             alarm_deadline: None,
             masked_pending: false,
             masked_at: None,
+            dumped: 0,
             trace: Trace::from_env(),
         });
         cpu.state.epilogue = epilogue_addr();
@@ -1358,9 +1361,7 @@ impl Cpu {
                 chain = None;
                 self.apply_remote(cache);
                 self.service_timer(board);
-                if dump_requested() {
-                    self.dump();
-                }
+                self.dump_if_requested();
             }
             if self.interrupt_may_be_taken() && self.take_pending_interrupt(board) {
                 chain = None;
@@ -1451,6 +1452,19 @@ impl Cpu {
                     _ => {}
                 }
             }
+            {
+                let i = self.cpu.min(LAST_EXIT.len() - 1);
+                LAST_EXIT[i].store(code as u64, Ordering::Relaxed);
+                match Exit::from_u32(code) {
+                    Some(Exit::WaitForInterrupt) => {
+                        DUMP_WFI[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(Exit::WaitForEvent) => {
+                        DUMP_WFE[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
             match Exit::from_u32(code) {
                 Some(Exit::Branch) => {
                     self.state.pc = self.state.next_pc;
@@ -1519,8 +1533,108 @@ impl Cpu {
         );
     }
 
+    /// SIGUSR1's report of this CPU: where it is, its interrupt state and
+    /// timers, the code it runs and a frame-pointer backtrace of the guest.
     fn dump(&self) {
-        self.dump_regs();
+        let s = &self.state;
+        let now = self.guest_counter();
+        let b = &s.banked;
+        let mut out = format!(
+            "crate-dump cpu{} pc={:#x} el={} pstate={:#x} daif={:#x} sp={:#x} sp_el0={:#x} x29={:#x} x30={:#x} \
+             x0={:#x} x1={:#x} x2={:#x} x3={:#x} elr={:#x} esr={:#x} spsr={:#x} vbar={:#x} \
+             exit_req={} irq_hint={} irq_wakes={} masked_pending={} masked_at={:?} monitor={:#x} \
+             cntv_ctl={:#x} cntv_cval={:#x} cntp_ctl={:#x} cntp_cval={:#x} now={:#x} vline={} pline={} last_exit={} wfi={} wfe={}",
+            self.cpu,
+            s.pc,
+            self.el(),
+            s.pstate,
+            (s.pstate >> 6) & 0xf,
+            s.sp,
+            b.sp_el0,
+            s.x[29],
+            s.x[30],
+            s.x[0],
+            s.x[1],
+            s.x[2],
+            s.x[3],
+            b.elr_el1,
+            b.esr_el1,
+            b.spsr_el1,
+            b.vbar_el1,
+            s.exit_request().load(Ordering::Relaxed),
+            s.irq_hint().load(Ordering::Relaxed),
+            s.irq_wakes().load(Ordering::Relaxed),
+            self.masked_pending,
+            self.masked_at,
+            s.monitor,
+            b.cntv_ctl,
+            b.cntv_cval,
+            b.cntp_ctl,
+            b.cntp_cval,
+            now,
+            self.vtimer_line,
+            self.ptimer_line,
+            LAST_EXIT[self.cpu.min(LAST_EXIT.len() - 1)].load(Ordering::Relaxed),
+            DUMP_WFI[self.cpu.min(DUMP_WFI.len() - 1)].load(Ordering::Relaxed),
+            DUMP_WFE[self.cpu.min(DUMP_WFE.len() - 1)].load(Ordering::Relaxed),
+        );
+        if !self.board.is_null() {
+            // SAFETY: the board outlives the run.
+            let board = unsafe { &*self.board };
+            out += &format!(
+                " irq={} fiq={} gic[{}]",
+                board.interrupts.irq_pending(self.cpu),
+                board.interrupts.fiq_pending(self.cpu),
+                board.interrupts.describe(self.cpu)
+            );
+        }
+        // The code at the PC and a frame-pointer walk of the guest stack.
+        let el = self.el();
+        let regs = s.mmu;
+        let read = |va: u64| -> Option<u64> {
+            let t = mmu::translate(&self.mem, &regs, el, va, Access::Read).ok()?;
+            self.mem.read_u64(t.pa).ok()
+        };
+        out += " code=";
+        for i in 0..8u64 {
+            match read(s.pc.wrapping_add(i * 8 - 16)) {
+                Some(w) => out += &format!("{:08x} {:08x} ", w as u32, (w >> 32) as u32),
+                None => out += "? ",
+            }
+        }
+        out += "bt=";
+        let mut fp = s.x[29];
+        for _ in 0..24 {
+            if fp == 0 || fp & 7 != 0 {
+                break;
+            }
+            let (Some(next), Some(lr)) = (read(fp), read(fp.wrapping_add(8))) else {
+                break;
+            };
+            out += &format!("{lr:#x} ");
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        crate_core::warn!("{out}");
+    }
+
+    /// Reports this CPU once per SIGUSR1.
+    fn dump_if_requested(&mut self) {
+        let want = DUMP.load(Ordering::Relaxed);
+        if want != self.dumped {
+            self.dumped = want;
+            self.dump();
+        }
+    }
+
+    /// Stops the machine with an error (no-op without a board).
+    pub(crate) fn stop_on_error(&self, message: String) {
+        if !self.board.is_null() {
+            // SAFETY: the board outlives the run.
+            unsafe { &*self.board }.run.stop(StopReason::Error(message));
+        }
     }
 
     // ---- interrupts ----
@@ -1610,6 +1724,7 @@ impl Cpu {
             self.state.exit_request().store(0, Ordering::Relaxed);
             self.apply_remote(cache);
             self.service_timer(board);
+            self.dump_if_requested();
             // WFI ends on a pending interrupt even if it is masked.
             let (irq, fiq) = board.interrupts.pending(self.cpu);
             if irq || fiq {
@@ -2011,13 +2126,17 @@ enum ExcKind {
 /// The last guest PC each CPU's dispatcher entered, for diagnostics.
 static LAST_PC: [std::sync::atomic::AtomicU64; 32] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 32];
-static DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bumped by each SIGUSR1; each CPU reports when it sees a new value.
+static DUMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Each CPU's last exit code, and its WFI and WFE exits, for diagnostics.
+static LAST_EXIT: [std::sync::atomic::AtomicU64; 32] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+static DUMP_WFI: [std::sync::atomic::AtomicU64; 32] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+static DUMP_WFE: [std::sync::atomic::AtomicU64; 32] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 32];
 static MACHINE: std::sync::atomic::AtomicPtr<Smp> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-fn dump_requested() -> bool {
-    DUMP.load(Ordering::Relaxed)
-}
 
 /// SIGUSR1: print where each CPU is, and ask every CPU to report its
 /// registers. A boot watcher sends it before it gives up on a silent guest.
@@ -2044,12 +2163,18 @@ extern "C" fn on_dump_signal(_sig: libc::c_int) {
             buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
             n += 1;
         }
+        for &b in b" last exit " {
+            buf[n] = b;
+            n += 1;
+        }
+        buf[n] = b'0' + (LAST_EXIT[cpu].load(Ordering::Relaxed) % 10) as u8;
+        n += 1;
         buf[n] = b'\n';
         n += 1;
         // SAFETY: write(2) is async-signal-safe; the buffer is ours.
         unsafe { libc::write(2, buf.as_ptr().cast(), n) };
     }
-    DUMP.store(true, Ordering::Relaxed);
+    DUMP.fetch_add(1, Ordering::Relaxed);
     let smp = MACHINE.load(Ordering::Acquire);
     // SAFETY: the machine outlives the handler's registration; kicking only
     // stores to atomics and notifies condition variables... which is not
@@ -2241,20 +2366,68 @@ impl crate_core::board::CpuBackend for Jit {
         let smp_ref: &Smp = &smp;
         MACHINE.store(smp_ref as *const Smp as *mut Smp, Ordering::Release);
         install_dump_handler();
+        // Each CPU waits here until its thread takes it, so one whose thread
+        // could not be started is still ours to keep (the closure given to a
+        // failed spawn is dropped, and with it whatever it owned).
+        let parked: Vec<Mutex<Option<(Box<Cpu>, CodeCache)>>> = cpus
+            .into_iter()
+            .zip(caches)
+            .map(|p| Mutex::new(Some(p)))
+            .collect();
+        let mut spawn_error = None;
         std::thread::scope(|scope| {
             scope.spawn(|| smp_ref.run_alarm());
-            for (c, (mut cpu, mut cache)) in cpus.into_iter().zip(caches).enumerate() {
-                std::thread::Builder::new()
+            for (c, slot) in parked.iter().enumerate() {
+                let started = std::thread::Builder::new()
                     .name(format!("crate-jit{c}"))
-                    .spawn_scoped(scope, move || cpu.power_cycle(board, &mut cache))
-                    .expect("spawning a vCPU thread");
+                    .spawn_scoped(scope, move || {
+                        let (cpu, mut cache) = slot.lock().unwrap().take().expect("parked CPU");
+                        run_then_keep(smp_ref, c, cpu, |cpu| cpu.power_cycle(board, &mut cache))
+                    });
+                if let Err(e) = started {
+                    // Stop the CPUs already running, so the scope ends.
+                    let msg = format!("starting vCPU {c}: {e}");
+                    board.run.stop(StopReason::Error(msg.clone()));
+                    spawn_error = Some(msg);
+                    break;
+                }
             }
         });
+        keep_unstarted(smp_ref, parked);
         MACHINE.store(std::ptr::null_mut(), Ordering::Release);
         for window in board.memory.windows() {
             window.detach();
         }
+        if let Some(msg) = spawn_error {
+            return Err(crate_core::Error::NoMemory(msg));
+        }
         Ok(board.run.reason().unwrap_or(StopReason::Killed))
+    }
+}
+
+/// Runs CPU `c` on this thread with `run`, then hands its state to the
+/// machine (`Smp::keep`) -- also when `run` panics: other threads may still
+/// kick the CPU (a device raising an interrupt after the panic stopped the
+/// run, another CPU mid-broadcast), and the state must not be freed under
+/// them while the panic unwinds. The panic then goes on.
+fn run_then_keep(smp: &Smp, c: usize, mut cpu: Box<Cpu>, run: impl FnOnce(&mut Cpu)) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cpu)));
+    let cpu = *cpu;
+    smp.keep(c, cpu.state);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Hands the machine the states of the CPUs no thread took (their thread
+/// could not be started): they are attached, so kicks still reach them.
+fn keep_unstarted<T>(smp: &Smp, parked: Vec<Mutex<Option<(Box<Cpu>, T)>>>) {
+    for (c, slot) in parked.into_iter().enumerate() {
+        let taken = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Some((cpu, _)) = taken {
+            let cpu = *cpu;
+            smp.keep(c, cpu.state);
+        }
     }
 }
 
@@ -2887,6 +3060,48 @@ mod sr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_that_panics_still_leaves_its_state_to_the_machine() {
+        let smp = Smp::new(1, Arc::new(crate_core::run::RunControl::new()));
+        let (mut cpu, ..) = two_page_cpu();
+        smp.attach(0, &mut *cpu.state);
+        let state = &*cpu.state as *const CpuState as usize;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_then_keep(&smp, 0, cpu, |_| panic!("an engine bug"))
+        }));
+        assert!(r.is_err(), "the panic goes on");
+        assert_eq!(smp.kept_count(), 1);
+        // A device's interrupt after the panic lands in the kept state.
+        crate_core::cpu::CpuWaker::wake(&smp, 0);
+        // SAFETY: kept alive by `smp`.
+        let s = unsafe { &*(state as *const CpuState) };
+        assert_eq!(s.irq_hint().load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cpus_whose_thread_never_started_leave_their_state_to_the_machine() {
+        let smp = Smp::new(2, Arc::new(crate_core::run::RunControl::new()));
+        let (mut started, ..) = two_page_cpu();
+        let (mut unstarted, ..) = two_page_cpu();
+        smp.attach(0, &mut *started.state);
+        smp.attach(1, &mut *unstarted.state);
+        let late = &*unstarted.state as *const CpuState as usize;
+        let parked = vec![
+            Mutex::new(Some((started, ()))),
+            Mutex::new(Some((unstarted, ()))),
+        ];
+        // CPU 0's thread took its CPU (and kept it itself); CPU 1's never ran.
+        let (cpu0, ()) = parked[0].lock().unwrap().take().unwrap();
+        run_then_keep(&smp, 0, cpu0, |_| {});
+        keep_unstarted(&smp, parked);
+        assert_eq!(smp.kept_count(), 2);
+        // The stop's kick_all reaches the CPU that never started.
+        smp.kick_all();
+        // SAFETY: kept alive by `smp`.
+        let s = unsafe { &*(late as *const CpuState) };
+        assert_eq!(s.exit_request().load(Ordering::Acquire), 1);
+    }
 
     #[test]
     fn epilogue_symbol_resolves() {

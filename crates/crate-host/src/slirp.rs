@@ -283,10 +283,14 @@ unsafe extern "C" fn send_packet(buf: *const c_void, len: usize, opaque: *mut c_
             std::slice::from_raw_parts(buf.cast::<u8>(), len),
         )
     };
-    if let Some(sink) = ctx.shared.sink.get() {
-        sink.deliver(frame);
-    }
-    len as isize
+    // Unwinding into libslirp would abort the app.
+    crate_core::catch_panic("delivering a packet to the guest", || {
+        if let Some(sink) = ctx.shared.sink.get() {
+            sink.deliver(frame);
+        }
+        len as isize
+    })
+    .unwrap_or(-1)
 }
 
 unsafe extern "C" fn guest_error(msg: *const c_char, _opaque: *mut c_void) {

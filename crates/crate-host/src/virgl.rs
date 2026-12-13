@@ -481,13 +481,16 @@ extern "C" fn gl_message(
 extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
     // SAFETY: the cookie is the renderer's Gl, alive while virglrenderer is.
     let gl = unsafe { &*(cookie as *const Gl) };
-    gl.retired.borrow_mut().push(fence);
+    // Unwinding into virglrenderer would abort the app.
+    crate_core::catch_panic("retiring a fence", || gl.retired.borrow_mut().push(fence));
 }
 
 extern "C" fn write_context_fence(cookie: *mut c_void, context: u32, ring: u32, fence: u64) {
     // SAFETY: as in write_fence.
     let gl = unsafe { &*(cookie as *const Gl) };
-    gl.retired_rings.borrow_mut().push((context, ring, fence));
+    crate_core::catch_panic("retiring a fence", || {
+        gl.retired_rings.borrow_mut().push((context, ring, fence))
+    });
 }
 
 extern "C" fn create_gl_context(

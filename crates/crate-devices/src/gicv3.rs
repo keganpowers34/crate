@@ -850,6 +850,44 @@ impl CpuInterrupts for GicV3 {
         true
     }
 
+    fn describe(&self, cpu: usize) -> String {
+        let state = self.state.lock().unwrap();
+        let Some(c) = state.cpus.get(cpu) else {
+            return String::new();
+        };
+        let bits = |f: &dyn Fn(&Irq) -> bool| {
+            c.private
+                .iter()
+                .enumerate()
+                .fold(0u32, |m, (i, irq)| m | ((f(irq) as u32) << i))
+        };
+        let spis: Vec<usize> = state
+            .spis
+            .irqs
+            .iter()
+            .enumerate()
+            .filter(|(_, irq)| irq.pending() || irq.active)
+            .map(|(i, _)| i + PRIVATE)
+            .collect();
+        format!(
+            "ctlr={:#x} en={:#x} pend={:#x} act={:#x} grp1={:#x} pmr={:#x} rpr={:#x} ap={:x?} igrpen={}{} asleep={} hp1={:?} sig1={} spis_pend_or_act={:?}",
+            state.ctlr,
+            bits(&|i| i.enabled),
+            bits(&|i| i.pending()),
+            bits(&|i| i.active),
+            bits(&|i| i.group1),
+            c.pmr,
+            c.running_priority(),
+            c.ap,
+            c.igrpen0 as u8,
+            c.igrpen1 as u8,
+            c.asleep,
+            state.highest_pending(cpu, Group::G1),
+            state.signalled(cpu, Group::G1),
+            spis
+        )
+    }
+
     fn set_waker(&self, waker: Arc<dyn CpuWaker>) {
         *self.waker.write().unwrap() = Some(waker);
     }
@@ -1139,6 +1177,24 @@ mod tests {
         // A target list in another cluster reaches nobody.
         gic.write_sysreg(0, ICC_SGI1R_EL1, (2 << 24) | (1 << 16) | 0xf);
         assert_eq!(gic.read_sysreg(3, ICC_IAR1_EL1), Some(SPURIOUS));
+    }
+
+    #[test]
+    fn describes_a_pending_then_active_sgi() {
+        let (gic, _woken) = gic(2);
+        linux_init(&gic);
+        let redist = gic.redistributors();
+        redist.write(REDISTRIBUTOR_SIZE + 0x1_0100, 4, 0xffff);
+        gic.write_sysreg(0, ICC_SGI1R_EL1, (3 << 24) | 0b10);
+        let d = gic.describe(1);
+        assert!(d.contains("pend=0x8 act=0x0"), "{d}");
+        assert!(d.contains("hp1=Some((3,"), "{d}");
+        assert!(d.contains("sig1=true"), "{d}");
+        assert_eq!(gic.read_sysreg(1, ICC_IAR1_EL1), Some(3));
+        let d = gic.describe(1);
+        assert!(d.contains("pend=0x0 act=0x8"), "{d}");
+        assert!(d.contains("sig1=false"), "{d}");
+        assert!(gic.describe(5).is_empty(), "no such CPU");
     }
 
     #[test]

@@ -53,18 +53,28 @@ pub(crate) unsafe extern "C" fn jit_mem(
         return cpu.sysreg_call(word, pc);
     }
     cpu.counters.slow_mem += 1;
-    match cpu.memory_access(word, pc) {
-        Ok(()) => 0,
-        Err(fault) => {
-            cpu.counters.slow_fault += 1;
-            // A watchpoint has already recorded its own exception kind.
-            if cpu.state.exception_kind != WATCHPOINT_KIND {
-                cpu.take_data_abort(fault);
+    // A device's MMIO handler runs in here: a panic must not unwind into
+    // translated code (an abort of the app); it stops the machine instead.
+    let done = crate_core::catch_panic("a guest memory access", || {
+        match cpu.memory_access(word, pc) {
+            Ok(()) => 0,
+            Err(fault) => {
+                cpu.counters.slow_fault += 1;
+                // A watchpoint has already recorded its own exception kind.
+                if cpu.state.exception_kind != WATCHPOINT_KIND {
+                    cpu.take_data_abort(fault);
+                }
+                cpu.state.exit = Exit::Exception as u32;
+                1
             }
-            cpu.state.exit = Exit::Exception as u32;
-            1
         }
-    }
+    });
+    done.unwrap_or_else(|| {
+        cpu.stop_on_error(format!("engine panic in a memory access at pc {pc:#x}"));
+        // No exit has this code: the dispatcher stops.
+        cpu.state.exit = u32::MAX;
+        1
+    })
 }
 
 /// An alignment fault (DFSC 0b100001).
