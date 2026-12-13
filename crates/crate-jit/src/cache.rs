@@ -1352,6 +1352,53 @@ impl CodeCache {
         w.patch_word(off, b(delta));
         drop(w);
         self.dirty.push((off, 4));
+        self.chain_cond(off, entry - base);
+    }
+
+    /// A chain that is the taken way of a conditional branch, marked by a
+    /// UDF after it (see `Block::emit_cond_tails`): points the conditional
+    /// branch itself at `entry` too, if it reaches, so the way costs one
+    /// branch. Checks that the word the marker names is a conditional branch
+    /// to the chain.
+    fn chain_cond(&mut self, off: usize, entry: u64) {
+        if off + 8 > self.cursor {
+            return;
+        }
+        let word = |o: usize| {
+            // SAFETY: inside the used part of the region, which is mapped
+            // readable; this CPU alone writes it.
+            unsafe { (self.region.exec_base().add(o) as *const u32).read() }
+        };
+        let marker = word(off + 4);
+        let back = (marker & 0xffff) as usize * 4;
+        if marker >> 16 != 0 || back == 0 || back > off {
+            return;
+        }
+        let at = off - back;
+        let w = word(at);
+        // B.cond, CBZ/CBNZ (imm19 at bit 5) or TBZ/TBNZ (imm14 at bit 5).
+        let (shift, bits) = if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
+            (5, 19)
+        } else if w & 0x7e00_0000 == 0x3600_0000 {
+            (5, 14)
+        } else {
+            return;
+        };
+        let mask = (1u32 << bits) - 1;
+        let imm = ((w >> shift) & mask) as i64;
+        let imm = (imm << (64 - bits)) >> (64 - bits);
+        if at as i64 + imm * 4 != off as i64 {
+            return;
+        }
+        let delta = (entry as i64 - at as i64) / 4;
+        if delta < -(1 << (bits - 1)) || delta >= 1 << (bits - 1) {
+            return;
+        }
+        let patched = (w & !(mask << shift)) | ((delta as u32 & mask) << shift);
+        let mut wr = self.region.writer();
+        wr.patch_word(at, patched);
+        drop(wr);
+        self.dirty.push((at, 4));
     }
 
     /// Patches the guarded chain to another page whose literal is at

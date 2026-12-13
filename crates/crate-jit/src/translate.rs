@@ -342,6 +342,20 @@ pub fn superblock_branches() -> usize {
     })
 }
 
+/// Whether a forward conditional branch in the page may be patched to go
+/// straight to its target (`CRATE_JIT_COND_DIRECT=0`: no).
+fn cond_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_COND_DIRECT").map_or(true, |v| v != "0"))
+}
+
+/// Whether a group of accesses may span the conditional branches a block goes
+/// on past (`CRATE_JIT_GROUP_PAST=0`: no).
+fn group_past_branches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_GROUP_PAST").map_or(true, |v| v != "0"))
+}
+
 /// Whether an instruction always ends the block it is in, so looking further
 /// ahead is pointless. With `calls` a call does not: the block goes on with
 /// the code it returns to (see `Block::emit_call`).
@@ -477,7 +491,11 @@ fn plan_groups(ops: &[(Op, u32, u64)], groups: &mut Vec<Group>, member: &mut Vec
         let (mut lo, mut hi, mut store) = (off0, off0 + m0.total as i64 - 1, !m0.load);
         let mut members = vec![i];
         for (j, &(op, word, _)) in ops.iter().enumerate().skip(i + 1) {
-            if stops_group(&op) {
+            // A conditional branch the block goes on past (not its last
+            // instruction) does not: its taken way leaves from a tail after
+            // the block, where the host base is not needed.
+            let past = matches!(op, Op::CondBranch { .. }) && j + 1 < ops.len();
+            if stops_group(&op) && !(past && group_past_branches()) {
                 break;
             }
             if let Op::Memory(m) = op {
@@ -575,8 +593,9 @@ pub struct Block {
     calls: Vec<(Label, u64, u64, Option<u64>)>,
     /// The taken ways of the conditional branches the block goes on past
     /// (see `superblock_branches`): the label the branch goes to, the
-    /// target and the branch's PC.
-    cond_tails: Vec<(Label, u64, u64)>,
+    /// target, the branch's PC, and the branch's offset in the code (if it is
+    /// in the code section).
+    cond_tails: Vec<(Label, u64, u64, Option<u32>)>,
     /// The link value of a call just translated: the next instruction, if it
     /// is translated right after the call, is an entry.
     returns_to: Option<u64>,
@@ -608,7 +627,7 @@ pub struct Spare {
     ahead: Vec<(u32, u32)>,
     entries: Vec<(u64, Label)>,
     calls: Vec<(Label, u64, u64, Option<u64>)>,
-    cond_tails: Vec<(Label, u64, u64)>,
+    cond_tails: Vec<(Label, u64, u64, Option<u32>)>,
     groups: Vec<Group>,
     member: Vec<Option<usize>>,
 }
@@ -2174,23 +2193,56 @@ impl Block {
     /// code, which goes to the target; the code after the branch follows.
     fn emit_cond_branch_past(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) {
         let tail = self.asm.label();
-        self.cond_branch_to(word, kind, tail);
-        self.cond_tails.push((tail, taken, pc));
+        let at = self.cond_branch_to(word, kind, tail);
+        self.cond_tails.push((tail, taken, pc, at));
     }
 
     /// The taken ways of the branches the block went on past: each from the
     /// registers in place, like a block's start.
+    ///
+    /// A forward branch in the page ends in a chain (a B the dispatcher
+    /// patches) with a marker after it, never run: a UDF whose immediate is
+    /// the distance back to the conditional branch, in words. When the
+    /// dispatcher patches the B it also points the conditional branch
+    /// straight at the target block if that is within its reach
+    /// (`CodeCache::chain`), so the taken way is one branch as in the guest.
+    /// Like any chain in the page, it goes when the page's code does.
     fn emit_cond_tails(&mut self) {
-        for (tail, taken, pc) in std::mem::take(&mut self.cond_tails) {
+        for (tail, taken, pc, at) in std::mem::take(&mut self.cond_tails) {
             self.asm.bind(tail);
             self.cache = RegCache::default();
-            self.goto_const(taken, None, pc);
+            let direct = taken >> 12 == self.page && taken & 3 == 0 && taken > pc;
+            match at {
+                Some(at) if direct && cond_direct() => {
+                    let exit = self.asm.label();
+                    let site = self.asm.label();
+                    self.asm.bind(site);
+                    let back = (self.asm.here() - at) / 4;
+                    self.asm.b(exit);
+                    if back <= 0xffff {
+                        self.asm.emit(back);
+                    }
+                    self.asm.set_cold(true);
+                    self.asm.bind(exit);
+                    self.exit(
+                        Exit::Branch as u32,
+                        Next::Const(taken),
+                        ExitInfo {
+                            chain_site: Some(site),
+                            ..Default::default()
+                        },
+                    );
+                    self.asm.set_cold(false);
+                }
+                _ => self.goto_const(taken, None, pc),
+            }
         }
         self.terminated = true;
     }
 
-    /// Syncs the registers and emits the branch of `kind` to `label`.
-    fn cond_branch_to(&mut self, word: u32, kind: CondKind, label: Label) {
+    /// Syncs the registers and emits the branch of `kind` to `label`; returns
+    /// the branch's offset if it is in the code section.
+    fn cond_branch_to(&mut self, word: u32, kind: CondKind, label: Label) -> Option<u32> {
         let rt = match kind {
             CondKind::Cbz { rt, .. }
             | CondKind::Cbnz { rt, .. }
@@ -2201,12 +2253,15 @@ impl Block {
         self.need(rt, true, false);
         self.sync();
         let r = if rt == 18 {
-            self.asm.emit(ldr_imm(3, 16, SP, offsets::x(18)));
-            self.cache.loaded &= !(1 << 16);
-            16
+            // Not a group's host base, which the code after the branch
+            // still uses.
+            let t = self.temp(0).expect("X15..X17 are not all pinned");
+            self.asm.emit(ldr_imm(3, t, SP, offsets::x(18)));
+            t
         } else {
             rt
         };
+        let at = (!self.asm.is_cold()).then(|| self.asm.here());
         match kind {
             CondKind::Cond => self.asm.b_cond(word & 0xf, label),
             CondKind::Cbz { sf, .. } => self.asm.cbz(sf, r, label),
@@ -2214,6 +2269,7 @@ impl Block {
             CondKind::Tbz { bit, .. } => self.asm.tbz(r, bit, label),
             CondKind::Tbnz { bit, .. } => self.asm.tbnz(r, bit, label),
         }
+        at
     }
 
     fn emit_cond_branch(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) {
