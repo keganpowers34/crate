@@ -718,6 +718,11 @@ impl CpuInterrupts for GicV3 {
         self.state.lock().unwrap().signalled(cpu, Group::G0)
     }
 
+    fn pending(&self, cpu: usize) -> (bool, bool) {
+        let state = self.state.lock().unwrap();
+        (state.signalled(cpu, Group::G1), state.signalled(cpu, Group::G0))
+    }
+
     fn read_sysreg(&self, cpu: usize, reg: SysReg) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
         if cpu >= state.cpus.len() {
@@ -1125,6 +1130,42 @@ mod tests {
         assert!(!gic.irq_pending(0));
         assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(SPURIOUS));
         assert_eq!(gic.read_sysreg(0, ICC_IAR0_EL1), Some(32));
+    }
+
+    #[test]
+    fn pending_is_irq_and_fiq_pending_at_once() {
+        let (gic, _) = gic(2);
+        let dist = gic.distributor();
+        dist.write(0, 4, (CTLR_ENABLE_GRP0 | CTLR_ENABLE_GRP1) as u64);
+        dist.write(0x0104, 4, 0b11); // enable SPIs 32 and 33
+        dist.write(0x0084, 4, 0b10); // SPI 33 group 1, SPI 32 group 0 (both routed to CPU 0)
+        for cpu in 0..2 {
+            gic.write_sysreg(cpu, ICC_PMR_EL1, 0xf0);
+            gic.write_sysreg(cpu, ICC_IGRPEN0_EL1, 1);
+            gic.write_sysreg(cpu, ICC_IGRPEN1_EL1, 1);
+        }
+        let check = |gic: &Arc<GicV3>| {
+            for cpu in 0..2 {
+                assert_eq!(
+                    gic.pending(cpu),
+                    (gic.irq_pending(cpu), gic.fiq_pending(cpu)),
+                    "cpu {cpu}"
+                );
+            }
+        };
+        check(&gic);
+        assert_eq!(gic.pending(0), (false, false));
+        gic.set_spi(0, true);
+        check(&gic);
+        assert_eq!(gic.pending(0), (false, true));
+        gic.set_spi(1, true);
+        check(&gic);
+        assert_eq!(gic.pending(0), (true, true));
+        assert_eq!(gic.pending(1), (false, false));
+        // Masked by the priority mask: neither.
+        gic.write_sysreg(0, ICC_PMR_EL1, 0);
+        check(&gic);
+        assert_eq!(gic.pending(0), (false, false));
     }
 
     #[test]

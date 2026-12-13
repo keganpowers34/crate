@@ -87,6 +87,11 @@ pub trait CpuWaker: Send + Sync {
 pub trait CpuInterrupts: Send + Sync {
     fn irq_pending(&self, cpu: usize) -> bool;
     fn fiq_pending(&self, cpu: usize) -> bool;
+    /// `(irq_pending, fiq_pending)` of one look at the controller (a CPU
+    /// checking for an interrupt to take wants both).
+    fn pending(&self, cpu: usize) -> (bool, bool) {
+        (self.irq_pending(cpu), self.fiq_pending(cpu))
+    }
     /// `None` if the register is not the controller's.
     fn read_sysreg(&self, cpu: usize, reg: SysReg) -> Option<u64>;
     /// `false` if the register is not the controller's.

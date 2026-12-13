@@ -1514,11 +1514,30 @@ impl Cpu {
     /// Takes an IRQ or FIQ that is pending and unmasked. Leaves the hint set
     /// while one is pending but masked, so unmasking looks again.
     fn take_pending_interrupt(&mut self, board: &Board) -> bool {
+        let pc = self.state.pc;
+        match self.poll_interrupts(board) {
+            Some(ExcKind::Irq) => {
+                self.counters.irq += 1;
+                self.take_exception_kind(ExcKind::Irq, Some(0), None, pc);
+                true
+            }
+            Some(kind) => {
+                self.take_exception_kind(kind, Some(0), None, pc);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Asks the controller what is pending: the interrupt to take now (an
+    /// unmasked IRQ before an unmasked FIQ), with the hint cleared -- or
+    /// `None`, and then the hint stays set only while one is pending but
+    /// masked, with the mask and the wake count it was found under.
+    fn poll_interrupts(&mut self, board: &Board) -> Option<ExcKind> {
         self.state.irq_hint().store(0, Ordering::Relaxed);
         self.masked_at = None;
         let wakes = self.state.irq_wakes().load(Ordering::Acquire);
-        let irq = board.interrupts.irq_pending(self.cpu);
-        let fiq = board.interrupts.fiq_pending(self.cpu);
+        let (irq, fiq) = board.interrupts.pending(self.cpu);
         let pstate = self.state.pstate;
         if self.trace.irq {
             crate_core::warn!(
@@ -1527,25 +1546,23 @@ impl Cpu {
                 self.state.pc
             );
         }
-        if irq && pstate & PSTATE_I == 0 {
-            let pc = self.state.pc;
-            self.counters.irq += 1;
+        let take = if irq && pstate & PSTATE_I == 0 {
+            Some(ExcKind::Irq)
+        } else if fiq && pstate & PSTATE_F == 0 {
+            Some(ExcKind::Fiq)
+        } else {
+            None
+        };
+        if take.is_some() {
             self.masked_pending = false;
-            self.take_exception_kind(ExcKind::Irq, Some(0), None, pc);
-            return true;
-        }
-        if fiq && pstate & PSTATE_F == 0 {
-            let pc = self.state.pc;
-            self.masked_pending = false;
-            self.take_exception_kind(ExcKind::Fiq, Some(0), None, pc);
-            return true;
+            return take;
         }
         self.masked_pending = irq || fiq;
         if self.masked_pending {
             self.state.irq_hint().store(1, Ordering::Relaxed);
             self.masked_at = Some((pstate & (PSTATE_I | PSTATE_F), wakes));
         }
-        false
+        None
     }
 
     /// Whether an interrupt could be taken now that was not when last looked
@@ -1580,7 +1597,8 @@ impl Cpu {
             self.apply_remote(cache);
             self.service_timer(board);
             // WFI ends on a pending interrupt even if it is masked.
-            if board.interrupts.irq_pending(self.cpu) || board.interrupts.fiq_pending(self.cpu) {
+            let (irq, fiq) = board.interrupts.pending(self.cpu);
+            if irq || fiq {
                 self.recheck_interrupts();
                 return;
             }
