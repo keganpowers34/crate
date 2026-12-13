@@ -50,7 +50,7 @@ changes incompatibly as needed (see
       crate-core        machine model: guest memory, CPUs, buses, interrupts, traits
       crate-jit         the translator (CPU backend for hosts without a hypervisor)
       crate-hvf         CPU backend on Apple's Hypervisor framework (macOS)
-      crate-devices     GICv3, UART, RTC, virtio (block, network, console, GPU, input, sound)
+      crate-devices     GICv3, UART, RTC, virtio (block, network, console, GPU, input, sound, balloon)
       crate-virt        the virt machine: memory map, device tree, Linux boot
       crate-host        executable memory, guest RAM, disks, network, GPU
       crate-vnc         an optional VNC server for a display
