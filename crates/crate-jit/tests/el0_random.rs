@@ -823,7 +823,11 @@ impl Gen<'_> {
                 ));
                 // Only where the host's block is the one the translator
                 // offers (qemu's `max` CPU zeroes 512 bytes): a NOP otherwise.
-                out.push(if host_dczid() == 4 { dc_zva(base) } else { 0xd503_201f });
+                out.push(if host_dczid() == 4 {
+                    dc_zva(base)
+                } else {
+                    0xd503_201f
+                });
             }
             61 => {
                 // The flags as a register, and back.
