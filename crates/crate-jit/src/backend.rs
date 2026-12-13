@@ -1615,6 +1615,14 @@ impl Cpu {
         }
     }
 
+    /// Stops the machine with an error (no-op without a board).
+    pub(crate) fn stop_on_error(&self, message: String) {
+        if !self.board.is_null() {
+            // SAFETY: the board outlives the run.
+            unsafe { &*self.board }.run.stop(StopReason::Error(message));
+        }
+    }
+
     // ---- interrupts ----
 
     /// Takes an IRQ or FIQ that is pending and unmasked. Leaves the hint set
