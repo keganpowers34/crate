@@ -823,7 +823,10 @@ impl Block {
                 if self.ctx.fast_paths() && self.emit_inline_sysreg(read, reg, rt, word, pc) {
                     return self.terminated;
                 }
-                if self.ctx.fast_paths() && self.ctx.el == 1 && sysreg_by_call(reg) {
+                if self.ctx.fast_paths()
+                    && self.ctx.el == 1
+                    && (sysreg_by_call(reg) || !read && sysreg_write_by_call(reg))
+                {
                     self.emit_sysreg_call(read, rt, word, pc);
                     return self.terminated;
                 }
@@ -851,11 +854,16 @@ impl Block {
                 true
             }
             Op::System { .. }
-                if self.ctx.el == 1 && self.ctx.fast_paths() && is_tlbi_word(word) && fast_tlbi() =>
+                if self.ctx.el == 1
+                    && self.ctx.fast_paths()
+                    && (is_tlbi_word(word) || is_ic_ivau_word(word))
+                    && fast_tlbi() =>
             {
-                // A TLB invalidation through the memory stub's helper, which
-                // does what the dispatcher would; the block then goes on to
-                // the next instruction (a System op still ends the block).
+                // A TLB invalidation (or an IC IVAU of a page no CPU has
+                // translated code from) through the memory stub's helper,
+                // which does what the dispatcher would; the block then goes
+                // on to the next instruction (a System op still ends the
+                // block). The helper leaves for the dispatcher otherwise.
                 self.emit_sysreg_call(false, word & 31, word, pc);
                 self.goto_const(pc.wrapping_add(4), None, pc);
                 true
@@ -2609,8 +2617,6 @@ pub(crate) fn sysreg_by_call(reg: u16) -> bool {
     }
 }
 
-/// Whether `word` is an MRS or MSR (register), as opposed to the memory
-/// instructions that also reach the memory stub.
 /// Whether SVC (from EL0) and ERET (at EL1) are taken in translated code
 /// (`CRATE_JIT_FAST_EXC=0` sends them to the dispatcher, as before).
 pub(crate) fn fast_exceptions() -> bool {
@@ -2630,6 +2636,11 @@ pub(crate) fn is_tlbi_word(word: u32) -> bool {
     word & 0xfff8_f000 == 0xd508_8000
 }
 
+/// IC IVAU (SYS #3, C7, C5, #1).
+pub(crate) fn is_ic_ivau_word(word: u32) -> bool {
+    word & 0xffff_ffe0 == 0xd50b_7520
+}
+
 /// PSTATE.SS in `CpuState::pstate`.
 const PSTATE_SS_BIT: u64 = 1 << 21;
 
@@ -2638,6 +2649,19 @@ const fn banked(off: usize) -> u32 {
     offsets::banked(off)
 }
 
+/// Whether an EL1 write of `reg` goes through a call from the block rather
+/// than an exit: TTBR0_EL1, TTBR1_EL1 and CNTKCTL_EL1, which a context
+/// switch writes (the
+/// handler changes translations, the jump caches' keys and the ASID other
+/// CPUs see, none of which needs the dispatcher; when chain keys must be
+/// forgotten, it asks to leave at the next instruction). Off with
+/// `CRATE_JIT_FAST_TLBI=0`.
+pub(crate) fn sysreg_write_by_call(reg: u16) -> bool {
+    (reg == sr::TTBR0_EL1 || reg == sr::TTBR1_EL1 || reg == sr::CNTKCTL_EL1) && fast_tlbi()
+}
+
+/// Whether `word` is an MRS or MSR (register), as opposed to the memory
+/// instructions that also reach the memory stub.
 pub(crate) fn is_sysreg_word(word: u32) -> bool {
     word & 0xffd0_0000 == 0xd510_0000
 }
@@ -2675,6 +2699,7 @@ mod sr {
     pub const SCTLR_EL1: u16 = enc(3, 0, 1, 0, 0);
     pub const TTBR0_EL1: u16 = enc(3, 0, 2, 0, 0);
     pub const TTBR1_EL1: u16 = enc(3, 0, 2, 0, 1);
+    pub const CNTKCTL_EL1: u16 = enc(3, 0, 14, 1, 0);
     pub const TCR_EL1: u16 = enc(3, 0, 2, 0, 2);
     pub const MAIR_EL1: u16 = enc(3, 0, 10, 2, 0);
 }

@@ -995,7 +995,15 @@ impl CodeCache {
         for el in 0..2 {
             let mut asm = Asm::new();
             let base = self.exec(self.cursor);
-            let at = emit::jc_stubs(&mut asm, el, self.stubs.save, stats, emit::JC_COPIES);
+            let lookups = crate::translate::fast_exceptions() && self.fast;
+            let at = emit::jc_stubs(
+                &mut asm,
+                el,
+                self.stubs.save,
+                stats,
+                emit::JC_COPIES,
+                lookups.then_some(self.helper),
+            );
             self.place(asm);
             let el = el as usize;
             self.stubs.jc[el] = base + at.first as u64;

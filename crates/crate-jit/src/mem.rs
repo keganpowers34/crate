@@ -27,7 +27,9 @@ use crate::state::{
 /// The helper the memory stub calls: performs the access the site's
 /// instruction describes. Returns 0 on success and 1 on a fault (with the
 /// exception fields and the exit code set), or 2 on a data abort it took
-/// (the guest's state is at the vector, see `Cpu::take_abort_now`).
+/// (the guest's state is at the vector, see `Cpu::take_abort_now`). With a
+/// null `site` it is the jump-cache lookup's miss path instead, and returns
+/// the entry of the block to go to, or 0 (see `Cpu::jc_lookup`).
 ///
 /// # Safety
 ///
@@ -39,6 +41,11 @@ pub(crate) unsafe extern "C" fn jit_mem(
     site: *const u8,
     _state: *mut CpuState,
 ) -> u64 {
+    if site.is_null() {
+        // The jump-cache lookup's miss path (see `emit::jc_stubs`).
+        // SAFETY: as below.
+        return unsafe { &mut *cpu }.jc_lookup();
+    }
     // SAFETY: the dispatcher owns the Cpu for the block's whole run, and the
     // site literal is 16 bytes of the block's code.
     let (cpu, word, off) = unsafe {
@@ -55,6 +62,9 @@ pub(crate) unsafe extern "C" fn jit_mem(
     }
     if crate::translate::is_tlbi_word(word) {
         return cpu.tlbi_call(word, pc);
+    }
+    if crate::translate::is_ic_ivau_word(word) {
+        return cpu.ic_ivau_call(word, pc);
     }
     cpu.counters.slow_mem += 1;
     // A device's MMIO handler runs in here: a panic must not unwind into

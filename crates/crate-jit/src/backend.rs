@@ -446,6 +446,18 @@ type FetchEntry = (u64, u64, u32, u32);
 
 const FETCH_GLOBAL: u32 = 1 << 8;
 
+/// The EL0 jump-cache key of context number `ctx`: the number in the top 16
+/// bits, which alone make every (PC, context) pair's tag unique (see
+/// `CONTEXTS`), and a spread of it in bits 18..33, which the lookup's index
+/// folds onto bits 2..17. So two processes running the same code at the same
+/// addresses (a parent and its forked child) use different entries rather
+/// than each evicting the other's at every switch. Bits 0..1 stay clear: a
+/// key is never `translate::NEVER_KEY`.
+fn el0_jc_key(ctx: u16) -> u64 {
+    let spread = (ctx as u64).wrapping_mul(0x9e37) & 0xffff;
+    (ctx as u64) << 48 | spread << 18
+}
+
 /// How many context numbers there are. The number goes in an EL0 jump-cache
 /// tag's top 16 bits, which a PC's own are all zeros or all ones; two numbers
 /// below 0x8000 never differ by all ones, so no two (PC, context) pairs make
@@ -565,6 +577,10 @@ pub(crate) struct Counters {
     pub fast_abort: u64,
     /// TLBIs done through a call from translated code.
     pub tlbi_calls: u64,
+    /// IC IVAUs found to need nothing by a call from translated code.
+    pub ic_calls: u64,
+    /// Jump-cache misses resolved by a call from the lookup, without an exit.
+    pub jc_calls: u64,
     /// Exits by system register (system words by their op0..op2 fields).
     pub sysregs: std::collections::BTreeMap<u16, u64>,
 }
@@ -593,6 +609,9 @@ pub struct Cpu {
     board: *const Board,
     /// The machine's CPUs, for kicks and broadcasts. Null when standalone.
     smp: *const Smp,
+    /// The code cache the dispatcher runs this CPU's blocks from, while
+    /// translated code runs (for `jc_lookup`); null outside `dispatch`.
+    cache_ptr: *const CodeCache,
     /// Which CPU this is (its index into the board), for the GIC and PSCI.
     cpu: usize,
     /// Its MPIDR_EL1.
@@ -637,6 +656,7 @@ impl Cpu {
             mem,
             board: std::ptr::null(),
             smp: std::ptr::null(),
+            cache_ptr: std::ptr::null(),
             cpu: 0,
             mpidr: 0x8000_0000,
             asid: None,
@@ -911,6 +931,16 @@ impl Cpu {
             _ => {}
         }
         if cached {
+            self.jc_remember(el_i, pc, entry, size_shift, global);
+        }
+        (entry, true)
+    }
+
+    /// Puts the block at host `entry` for guest `pc` (fetched through a
+    /// mapping of `size_shift`, global or not) in the jump cache of `el_i`,
+    /// with what a TLBI that reaches it must know.
+    fn jc_remember(&mut self, el_i: usize, pc: u64, entry: u64, size_shift: u32, global: bool) {
+        {
             let tag = if el_i == 0 {
                 pc ^ self.state.jc_key[0]
             } else {
@@ -946,7 +976,66 @@ impl Cpu {
                 self.jc.el0_shared = true;
             }
         }
-        (entry, true)
+    }
+
+    /// A jump-cache miss in translated code (the lookup stub calls this with
+    /// the target in `next_pc`): the block the dispatcher would run next, if
+    /// it is already translated and nothing else needs the dispatcher, put
+    /// in the jump cache as the dispatcher would, so the stub jumps to it
+    /// instead of leaving. Returns its entry, or 0 to leave as before (a
+    /// block to translate, a fetch fault, debug, a misaligned PC, outside
+    /// `dispatch`). For a guarded chain's lookup it also records what it
+    /// found, as a hit does, for the dispatcher to patch the chain.
+    pub(crate) fn jc_lookup(&mut self) -> u64 {
+        let pc = self.state.next_pc;
+        if self.cache_ptr.is_null()
+            || self.state.exc_slow != 0
+            || pc & 3 != 0
+            || self.trace.pc
+            || self.trace.trap_pc.is_some()
+            || !crate::translate::fast_exceptions()
+        {
+            return 0;
+        }
+        // SAFETY: set by `dispatch` around the run of translated code that
+        // called this; the dispatcher does not use the cache meanwhile.
+        let cache = unsafe { &*self.cache_ptr };
+        if !cache.fast {
+            return 0;
+        }
+        let el = self.el();
+        let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
+            Some(hit) => hit,
+            None => match mmu::translate_cached(
+                &self.mem,
+                &self.state.mmu,
+                el,
+                pc,
+                Access::Execute,
+                &mut self.walk,
+            ) {
+                Ok(t) => {
+                    self.fetch.insert(el, pc, &t);
+                    (t.pa, t.size_shift, t.global)
+                }
+                Err(_) => return 0,
+            },
+        };
+        let Some(entry) = cache.lookup(&BlockKey { pa, mode: el }) else {
+            return 0;
+        };
+        let el_i = el.min(1) as usize;
+        self.jc_remember(el_i, pc, entry, size_shift, global);
+        if self.state.pending_site != 0 && self.state.pending_host == 0 {
+            self.state.pending_host = entry;
+            self.state.pending_key = if el_i == 0 {
+                pc ^ self.state.jc_key[0]
+            } else {
+                pc
+            };
+        }
+        self.counters.jc_calls += 1;
+        entry
     }
 
     /// Forgets every guarded chain's key if the numbers in them are about to
@@ -1098,7 +1187,7 @@ impl Cpu {
             self.tlbs.blocks[t][0].clear();
         }
         self.fetch.clear();
-        self.walk.clear();
+        // The walk cache's lower-half entries are tagged with their table.
         if self.jc.el1_low {
             self.jc_flush(1);
         }
@@ -1143,7 +1232,7 @@ impl Cpu {
                 c
             }
         };
-        self.state.jc_key[0] = (ctx as u64) << 48;
+        self.state.jc_key[0] = el0_jc_key(ctx);
     }
 
     /// Retires the context numbers of address space `asid` (every one with
@@ -1487,8 +1576,12 @@ impl Cpu {
                     continue;
                 }
             }
+            // Translated code may look blocks up in it (`jc_lookup`); the
+            // dispatcher does not touch it meanwhile.
+            self.cache_ptr = &*cache;
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
+            self.cache_ptr = std::ptr::null();
             smp.leave(self.cpu);
             let missed = self.take_pending_chain(cache, epoch);
             // One instruction ran: leave active-pending unless it faulted.
@@ -2710,6 +2803,11 @@ impl Cpu {
             return self.sysreg_exit(reg, rt, read, pc);
         }
         self.counters.sysreg_calls += 1;
+        if self.jc.forget_chains {
+            // A translation register's write retired every context number:
+            // the dispatcher forgets the chains' keys before more code runs.
+            self.state.exit_request().store(1, Ordering::Release);
+        }
         // What the dispatcher would look at before the next block: an
         // interrupt this access unmasked, raised or uncovered is taken there.
         if self.interrupt_may_be_taken() && self.poll_interrupts(board).is_some() {
@@ -2877,14 +2975,7 @@ impl Cpu {
     /// sets up the exit instead and returns 1.
     pub(crate) fn tlbi_call(&mut self, word: u32, pc: u64) -> u64 {
         if self.state.exc_slow != 0 {
-            // The exit the translator would have made (`system_exit`).
-            self.state.sysreg = SYSTEM_WORD_MARKER as u32;
-            self.state.sysreg_rt = word & 31;
-            self.state.sysreg_read = 0;
-            self.state.exception_syndrome = word as u64;
-            self.state.next_pc = pc.wrapping_add(4);
-            self.state.exit = Exit::Sysreg as u32;
-            return 1;
+            return self.system_word_exit(word, pc);
         }
         let rt = (word & 31) as usize;
         let xt = if rt == 31 { 0 } else { self.state.x[rt] };
@@ -2910,6 +3001,45 @@ impl Cpu {
             self.state.exit_request().store(1, Ordering::Release);
         }
         0
+    }
+
+    /// Sets up the exit the translator would have made for the maintenance
+    /// instruction `word` at `pc` (`system_exit`) and returns 1.
+    fn system_word_exit(&mut self, word: u32, pc: u64) -> u64 {
+        self.state.sysreg = SYSTEM_WORD_MARKER as u32;
+        self.state.sysreg_rt = word & 31;
+        self.state.sysreg_read = 0;
+        self.state.exception_syndrome = word as u64;
+        self.state.next_pc = pc.wrapping_add(4);
+        self.state.exit = Exit::Sysreg as u32;
+        1
+    }
+
+    /// An IC IVAU at EL1 a block makes through the memory stub: nothing to
+    /// do when the address does not translate (as in `handle_system_word`)
+    /// or no CPU ever translated code from its page (the shared bitmap
+    /// `Smp::maybe_code`, noted before any CPU reads a page's code: the
+    /// usual case of the kernel writing code it has not run yet, such as a
+    /// program's pages). Otherwise (code may have to be dropped, here and on
+    /// other CPUs) it sets up the exit for the dispatcher and returns 1.
+    pub(crate) fn ic_ivau_call(&mut self, word: u32, pc: u64) -> u64 {
+        if self.state.exc_slow == 0 && !self.smp.is_null() {
+            let rt = (word & 31) as usize;
+            let xt = if rt == 31 { 0 } else { self.state.x[rt] };
+            let regs = self.state.mmu;
+            let el = self.el();
+            match mmu::translate_cached(&self.mem, &regs, el, xt, Access::Read, &mut self.walk) {
+                Err(_) => return 0,
+                Ok(t) => {
+                    // SAFETY: set for the whole run.
+                    if !unsafe { &*self.smp }.maybe_code(t.pa & !0xfff) {
+                        self.counters.ic_calls += 1;
+                        return 0;
+                    }
+                }
+            }
+        }
+        self.system_word_exit(word, pc)
     }
 
     /// AT S1E{0,1}{R,W}: do a stage-1 translation of the VA in Rt and record

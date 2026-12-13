@@ -212,7 +212,20 @@ fn call_rust(asm: &mut Asm, helper: u64, with_site: bool) {
 /// literal (in X15) in `pending_site`, so the dispatcher chains the branch to
 /// what the lookup finds -- recorded in `pending_host` and `pending_key` on a
 /// hit, or the block it translates after a miss.
-pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -> JcStubs {
+///
+/// With `helper` (the memory helper, `mem::jit_mem`), a miss first asks it,
+/// with a null site, for the block the dispatcher would find
+/// (`Cpu::jc_lookup`): every register saved as the memory stub saves them,
+/// and on an answer restored, the target's page set and the block entered;
+/// otherwise the Branch exit, with the registers already in the state.
+pub fn jc_stubs(
+    asm: &mut Asm,
+    el: u32,
+    save: u64,
+    stats: bool,
+    copies: usize,
+    helper: Option<u64>,
+) -> JcStubs {
     let miss = asm.label();
     let kicked = asm.label();
     let leave = asm.label();
@@ -229,7 +242,45 @@ pub fn jc_stubs(asm: &mut Asm, el: u32, save: u64, stats: bool, copies: usize) -
     asm.emit(ldr_imm(3, 15, SP, offsets::JC_MISSES));
     asm.emit(add_imm(true, 15, 15, 1, false));
     asm.emit(str_imm(3, 15, SP, offsets::JC_MISSES));
-    asm.b(leave);
+    if let Some(helper) = helper {
+        let none = asm.label();
+        asm.emit(str_imm(3, 0, SP, offsets::x(0)));
+        asm.emit(str_imm(3, 30, SP, offsets::x(30)));
+        for n in (1..13).step_by(2) {
+            asm.emit(stp(n, n + 1, SP, offsets::x(n) as i32));
+        }
+        asm.emit(str_imm(3, 13, SP, offsets::x(13)));
+        asm.emit(str_imm(3, 14, SP, offsets::x(14)));
+        asm.emit(mrs(0, NZCV));
+        asm.emit(str_imm(3, 0, SP, offsets::NZCV));
+        save_vectors(asm);
+        asm.emit(str_imm(3, XZR, SP, offsets::SLOW_SITE));
+        call_rust(asm, helper, true);
+        asm.cbz(true, 0, none);
+        asm.emit(mov(15, 0));
+        load_vectors(asm);
+        asm.emit(ldr_imm(3, 0, SP, offsets::NZCV));
+        asm.emit(msr(NZCV, 0));
+        for n in (0..14).step_by(2) {
+            asm.emit(ldp(n, n + 1, SP, offsets::x(n) as i32));
+        }
+        asm.emit(ldr_imm(3, 14, SP, offsets::x(14)));
+        asm.emit(ldr_imm(3, 30, SP, offsets::x(30)));
+        asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        asm.emit(and_imm(true, 17, JUMP_REG, !0xfff));
+        asm.emit(str_imm(3, 17, SP, offsets::PAGE_VA));
+        asm.emit(br(15));
+        // Not found: the Branch exit. X0..X14, X30, the flags and the
+        // vectors are in the state; X19..X29 still hold the guest's.
+        asm.bind(none);
+        asm.emit(movz(true, 0, Exit::Branch as u32, 0));
+        asm.emit(str_imm(2, 0, SP, offsets::EXIT));
+        save_x19_to_x29(asm);
+        asm.emit(ldr_imm(3, 0, SP, offsets::EPILOGUE));
+        asm.emit(br(0));
+    } else {
+        asm.b(leave);
+    }
     asm.bind(kicked);
     asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
     asm.bind(leave);

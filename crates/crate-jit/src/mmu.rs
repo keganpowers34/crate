@@ -151,19 +151,27 @@ const CACHED_LEVEL: i32 = 2;
 /// space each covers, so a walk to another page of the same region reads one
 /// descriptor instead of four. Only valid descriptors are kept; the guest
 /// changes a valid one only by breaking it first and invalidating its TLB
-/// entries, so emptying this along with the software TLBs keeps it right.
+/// entries (or, freeing an address space's tables, all of its entries), so
+/// emptying this on those invalidations keeps it right; lower-half entries
+/// are tagged with TTBR0's table, so a context switch keeps them.
 /// It holds no permissions of its own: the walk checks them at the leaf.
 pub struct WalkCache {
     tags: [u64; WALK_ENTRIES],
+    /// For a lower-half region, the TTBR0 table base the descriptor was
+    /// read under (0 for the upper half), so a context switch need not empty
+    /// the cache: another address space's walks never match it, and its own
+    /// find it again when it runs next.
+    ctxs: [u64; WALK_ENTRIES],
     descs: [u64; WALK_ENTRIES],
 }
 
-const WALK_ENTRIES: usize = 64;
+const WALK_ENTRIES: usize = 128;
 
 impl Default for WalkCache {
     fn default() -> Self {
         WalkCache {
             tags: [u64::MAX; WALK_ENTRIES],
+            ctxs: [0; WALK_ENTRIES],
             descs: [0; WALK_ENTRIES],
         }
     }
@@ -175,14 +183,19 @@ impl WalkCache {
         self.tags.fill(u64::MAX);
     }
 
-    fn get(&self, region: u64) -> Option<u64> {
-        let i = region as usize % WALK_ENTRIES;
-        (self.tags[i] == region).then(|| self.descs[i])
+    fn index(region: u64, ctx: u64) -> usize {
+        (region ^ (ctx >> 12).wrapping_mul(0x9e37_79b9)) as usize % WALK_ENTRIES
     }
 
-    fn insert(&mut self, region: u64, desc: u64) {
-        let i = region as usize % WALK_ENTRIES;
+    fn get(&self, region: u64, ctx: u64) -> Option<u64> {
+        let i = Self::index(region, ctx);
+        (self.tags[i] == region && self.ctxs[i] == ctx).then(|| self.descs[i])
+    }
+
+    fn insert(&mut self, region: u64, ctx: u64, desc: u64) {
+        let i = Self::index(region, ctx);
         self.tags[i] = region;
+        self.ctxs[i] = ctx;
         self.descs[i] = desc;
     }
 }
@@ -265,9 +278,16 @@ fn walk(
     // The region one descriptor at the cached level covers (the address's
     // sign bits keep TTBR0's apart from TTBR1's).
     let region = va >> (page_shift + g.bits);
+    // Lower-half descriptors belong to the address space of TTBR0's table.
+    // (Its whole base: a start-level table may be smaller than a page.)
+    let ctx = if top == 0 {
+        ttbr & 0x0000_ffff_ffff_fffe | 1
+    } else {
+        0
+    };
     let mut known = None;
     if level <= CACHED_LEVEL {
-        if let Some(desc) = cache.as_ref().and_then(|c| c.get(region)) {
+        if let Some(desc) = cache.as_ref().and_then(|c| c.get(region, ctx)) {
             level = CACHED_LEVEL;
             known = Some(desc);
         }
@@ -287,7 +307,7 @@ fn walk(
                     .map_err(|_| Fault::at(Fault::ADDRESS_SIZE, level, write))?;
                 if level == CACHED_LEVEL && desc & 1 != 0 {
                     if let Some(c) = cache.as_mut() {
-                        c.insert(region, desc);
+                        c.insert(region, ctx, desc);
                     }
                 }
                 desc
