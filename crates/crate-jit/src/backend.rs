@@ -611,7 +611,7 @@ pub struct Cpu {
     smp: *const Smp,
     /// The code cache the dispatcher runs this CPU's blocks from, while
     /// translated code runs (for `jc_lookup`); null outside `dispatch`.
-    cache_ptr: *const CodeCache,
+    cache_ptr: *mut CodeCache,
     /// Which CPU this is (its index into the board), for the GIC and PSCI.
     cpu: usize,
     /// Its MPIDR_EL1.
@@ -656,7 +656,7 @@ impl Cpu {
             mem,
             board: std::ptr::null(),
             smp: std::ptr::null(),
-            cache_ptr: std::ptr::null(),
+            cache_ptr: std::ptr::null_mut(),
             cpu: 0,
             mpidr: 0x8000_0000,
             asid: None,
@@ -984,8 +984,10 @@ impl Cpu {
     /// in the jump cache as the dispatcher would, so the stub jumps to it
     /// instead of leaving. Returns its entry, or 0 to leave as before (a
     /// block to translate, a fetch fault, debug, a misaligned PC, outside
-    /// `dispatch`). For a guarded chain's lookup it also records what it
-    /// found, as a hit does, for the dispatcher to patch the chain.
+    /// `dispatch`). A guarded chain's lookup (hit or miss) comes here too,
+    /// and the chain is patched at once, as the dispatcher would after the
+    /// run: in a long run of translated code a later lookup would overwrite
+    /// the record and the chain would stay unpatched.
     pub(crate) fn jc_lookup(&mut self) -> u64 {
         let pc = self.state.next_pc;
         if self.cache_ptr.is_null()
@@ -999,9 +1001,20 @@ impl Cpu {
         }
         // SAFETY: set by `dispatch` around the run of translated code that
         // called this; the dispatcher does not use the cache meanwhile.
-        let cache = unsafe { &*self.cache_ptr };
+        let cache = unsafe { &mut *self.cache_ptr };
         if !cache.fast {
             return 0;
+        }
+        let epoch = cache.epoch();
+        if self.state.pending_site != 0 && self.state.pending_host != 0 {
+            // A guarded chain's lookup hit: patch the chain now, as the
+            // dispatcher would after the run (a later lookup would overwrite
+            // the record), and go where it found.
+            let entry = self.state.pending_host;
+            self.take_pending_chain(cache, epoch);
+            cache.sync();
+            self.counters.jc_calls += 1;
+            return entry;
         }
         let el = self.el();
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
@@ -1026,13 +1039,14 @@ impl Cpu {
         };
         let el_i = el.min(1) as usize;
         self.jc_remember(el_i, pc, entry, size_shift, global);
-        if self.state.pending_site != 0 && self.state.pending_host == 0 {
-            self.state.pending_host = entry;
-            self.state.pending_key = if el_i == 0 {
-                pc ^ self.state.jc_key[0]
-            } else {
-                pc
-            };
+        let site = std::mem::take(&mut self.state.pending_site);
+        if site != 0 {
+            // A guarded chain's lookup missed: patch it to what was found,
+            // with its guard's key (as `find_block` does).
+            let key = pc ^ self.state.jc_key[el_i];
+            self.counters.guarded_chains += 1;
+            cache.chain_guarded(site, epoch, entry, key);
+            cache.sync();
         }
         self.counters.jc_calls += 1;
         entry
@@ -1578,10 +1592,10 @@ impl Cpu {
             }
             // Translated code may look blocks up in it (`jc_lookup`); the
             // dispatcher does not touch it meanwhile.
-            self.cache_ptr = &*cache;
+            self.cache_ptr = &mut *cache;
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
-            self.cache_ptr = std::ptr::null();
+            self.cache_ptr = std::ptr::null_mut();
             smp.leave(self.cpu);
             let missed = self.take_pending_chain(cache, epoch);
             // One instruction ran: leave active-pending unless it faulted.

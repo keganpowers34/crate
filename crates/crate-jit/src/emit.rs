@@ -242,8 +242,12 @@ pub fn jc_stubs(
     asm.emit(ldr_imm(3, 15, SP, offsets::JC_MISSES));
     asm.emit(add_imm(true, 15, 15, 1, false));
     asm.emit(str_imm(3, 15, SP, offsets::JC_MISSES));
+    // A guarded chain's lookup that hit comes here too, with the target in
+    // NEXT_PC: the helper patches the chain at once (see `Cpu::jc_lookup`).
+    let call = asm.label();
     if let Some(helper) = helper {
         let none = asm.label();
+        asm.bind(call);
         asm.emit(str_imm(3, 0, SP, offsets::x(0)));
         asm.emit(str_imm(3, 30, SP, offsets::x(30)));
         for n in (1..13).step_by(2) {
@@ -292,6 +296,19 @@ pub fn jc_stubs(
     asm.b_abs(save);
     // A chain's lookup first records its site for the dispatcher, and on a
     // hit the entry and key it found.
+    // A chain's lookup that hit, when a helper patches chains: the PC back in
+    // X16 (for EL0 the tag replaced it; the key, in X17, has it), then the
+    // call.
+    let chain_hit = asm.label();
+    if helper.is_some() {
+        asm.bind(chain_hit);
+        if el == 0 {
+            asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::jc_key(0)));
+            asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
+        }
+        asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        asm.b(call);
+    }
     let lookup = |asm: &mut Asm, ret: bool, chain: bool| {
         if chain {
             asm.emit(stp(15, XZR, SP, offsets::PENDING_SITE as i32));
@@ -329,6 +346,10 @@ pub fn jc_stubs(
         asm.cbnz(true, tag, miss);
         if chain {
             asm.emit(stp(15, key, SP, offsets::PENDING_HOST as i32));
+            if helper.is_some() {
+                asm.b(chain_hit);
+                return;
+            }
         }
         asm.emit(if ret { ret_reg(15) } else { br(15) });
     };

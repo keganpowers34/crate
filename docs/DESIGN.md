@@ -271,10 +271,15 @@ returns with RET to keep the CPU's return prediction paired with the call. The
 slow path performs the access on the state's copies of the registers and fills
 the TLB entry (a load of a page it may also write fills the store TLB too).
 Refills were 15% of a compile's time, mostly page walks: a walk cache keeps
-the descriptor one level above the pages for the 64 most recent 2 MiB
+the descriptor one level above the pages for the 128 most recent 2 MiB
 regions, so most walks read one descriptor instead of four. It holds only
 valid descriptors, which the guest changes only by breaking them and
-invalidating their TLB entries, so it is emptied with the software TLBs.
+invalidating their TLB entries, so it is emptied by the invalidations that
+can reach a table entry (TLBI VMALLE1, ASIDE1, and VAE1/VAAE1, which are not
+limited to the last level); the last-level forms VALE1 and VAALE1, which the
+kernel uses for page changes, keep it. Lower-half descriptors are tagged
+with TTBR0's table, so a context switch keeps them for when that address
+space runs again.
 Exclusives are a monitor (address and value) set by the load and a
 compare-and-swap at the store, CAS and the LSE atomics are the host's own
 instructions on the host address, and the slow path uses host atomics for all
@@ -341,6 +346,38 @@ million times per CPU in a compile. Everything else exits to the dispatcher,
 which emulates it as before (delegating the GIC's CPU interface to the
 controller), takes exceptions to VBAR with SP banking, and returns through
 ERET.
+
+**Kernel entry and exit without the dispatcher.** A process's work is
+mostly syscalls, page faults and context switches, and each used to be one
+or two dispatcher round trips (saving and loading every register, the
+dispatcher's checks, a block lookup): a getpid cost about 3,300 host
+instructions, 1,100 of them there. Now an SVC at EL0 is an inline sequence
+that makes the dispatcher's exception entry on the state (ESR, ELR, SPSR
+from the host's flags and PSTATE, SP banked, EL1h with DAIF masked, the
+monitor cleared) and goes to the vector through EL1's jump-cache lookup; an
+ERET at EL1 likewise restores PSTATE and the flags from SPSR, unbanks SP and
+goes to ELR through the lookup of the EL it returns to. Both leave for the
+dispatcher as before when it must look first: self-hosted debug is active or
+the bare runner runs (`exc_slow`), another CPU's instruction-cache
+invalidation waits for this context synchronization (`sync_request`), an
+interrupt may be pending when an ERET could unmask it (`irq_hint`), ELR is
+misaligned, or the SPSR is not EL0t/EL1t/EL1h with IL and SS clear. A data
+abort the memory slow path finds is taken by its helper, and the memory stub
+goes on at the vector. TLBIs, IC IVAU of a page no CPU ever translated code
+from (`Smp::maybe_code`), and writes of TTBR0, TTBR1 and CNTKCTL are calls
+through the memory stub, like the timer and GIC registers; anything that
+retires the jump caches' context numbers sets the exit request, so the
+dispatcher forgets chain keys before more code runs. A jump-cache miss calls
+the helper too (with a null site), which finds an already translated block as
+the dispatcher would, fills the entry and enters it; it exits only to
+translate or for a fetch fault. A guarded chain's lookup goes there on a hit
+as well and the chain is patched at once: in long runs of translated code a
+later lookup would otherwise overwrite the record before the dispatcher saw
+it. EL0 jump-cache keys put a spread of the context number in bits 18..33,
+which the index folds in, so a parent and its forked child, running the same
+code at the same addresses, do not evict each other's entries at every
+switch. `CRATE_JIT_FAST_EXC=0` turns the exception paths and lookups off,
+`CRATE_JIT_FAST_TLBI=0` the maintenance and translation-register calls.
 
 **CPUs.** Each guest CPU runs on its own host thread with its own code cache
 (but see shared kernel code below), software TLBs and jump caches, which only
@@ -410,6 +447,17 @@ only promised the new code after its own context synchronization, so it is
 asked to look at its queue at its next ISB; and a page no CPU ever translated
 code from (a shared bitmap) needs no message at all, which is the usual case
 of a JIT writing new code.
+
+A TLBI from translated code applies itself and, for the inner shareable
+domain, posts and waits from inside the memory helper, still counted in
+guest code. It marks its CPU parked meanwhile: a broadcast neither kicks nor
+waits for a parked CPU (it runs no guest code), so two CPUs invalidating at
+once do not wait for each other, and on unparking the CPU applies the TLB
+operations posted to it meanwhile (a sequentially consistent fence on each
+side, as for entering guest code) and leaves code operations queued for its
+next context synchronization. Its generation stays odd throughout, so the
+shared code's reuse, which waits for every CPU to leave guest code, still
+waits for it.
 
 **Entering and leaving.** A trampoline (`crate_jit_enter`) saves the host's
 callee-saved registers, loads the guest state, makes SP the state block, and
