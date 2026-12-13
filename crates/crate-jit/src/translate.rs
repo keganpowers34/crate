@@ -850,6 +850,16 @@ impl Block {
                 self.system_exit(word, pc);
                 true
             }
+            Op::System { .. }
+                if self.ctx.el == 1 && self.ctx.fast_paths() && is_tlbi_word(word) && fast_tlbi() =>
+            {
+                // A TLB invalidation through the memory stub's helper, which
+                // does what the dispatcher would; the block then goes on to
+                // the next instruction (a System op still ends the block).
+                self.emit_sysreg_call(false, word & 31, word, pc);
+                self.goto_const(pc.wrapping_add(4), None, pc);
+                true
+            }
             Op::System { .. } => {
                 self.system_exit(word, pc);
                 true
@@ -863,6 +873,13 @@ impl Block {
             Op::Clrex => {
                 self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
                 false
+            }
+            Op::Call {
+                kind: CallKind::Svc,
+                imm,
+            } if self.ctx.el == 0 && self.ctx.fast_paths() && fast_exceptions() => {
+                self.emit_svc_inline(imm, pc);
+                true
             }
             Op::Call { kind, imm } => {
                 self.exit(
@@ -886,6 +903,10 @@ impl Block {
                     Next::Const(pc.wrapping_add(4)),
                     ExitInfo::default(),
                 );
+                true
+            }
+            Op::Eret if self.ctx.el == 1 && self.ctx.fast_paths() && fast_exceptions() => {
+                self.emit_eret_inline(pc);
                 true
             }
             Op::Eret => {
@@ -2313,6 +2334,129 @@ impl Block {
         self.asm.bind(cont);
     }
 
+    /// An SVC at EL0 taken without leaving translated code: the exception
+    /// entry the dispatcher's `take_exception` makes (ESR, ELR, SPSR, the
+    /// stack pointer banked, EL1h with DAIF masked, the monitor cleared),
+    /// then the jump-cache lookup of the vector. It leaves for the dispatcher
+    /// as before when that must look first: self-hosted debug is active, or
+    /// another CPU's instruction-cache invalidation waits for this context
+    /// synchronization.
+    fn emit_svc_inline(&mut self, imm: u32, pc: u64) {
+        self.sync();
+        let slow = self.asm.label();
+        // X15..X17 are free: the guest's values are in their slots.
+        self.asm.emit(ldr_imm(2, 15, SP, offsets::SYNC_REQUEST));
+        self.asm.emit(ldr_imm(2, 16, SP, offsets::EXC_SLOW));
+        self.asm.emit(orr_reg(false, 15, 15, 16, LSL, 0));
+        self.asm.cbnz(false, 15, slow);
+        self.asm.mov_imm(15, (0x15 << 26) | (1 << 25) | imm as u64);
+        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, esr_el1))));
+        emit::guest_va(&mut self.asm, 15, pc.wrapping_add(4), self.page << 12, 16);
+        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, elr_el1))));
+        // SPSR: the flags and PSTATE, whose only bits are SPSel, EL (0
+        // here), DAIF and SS, where the SPSR has them.
+        self.asm.emit(mrs(15, NZCV));
+        self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
+        self.asm.emit(orr_reg(true, 15, 15, 16, LSL, 0));
+        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        // EL1h, D, A, I and F masked, SS clear.
+        self.asm.emit(and_imm(true, 16, 16, !PSTATE_SS_BIT));
+        self.asm.emit(orr_imm(true, 16, 16, 0x3c0));
+        self.asm.emit(orr_imm(true, 16, 16, 0b100));
+        self.asm.emit(orr_imm(true, 16, 16, 0b1));
+        self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
+        // SP_EL0 = SP; SP = SP_EL1.
+        self.asm.emit(ldr_imm(3, 15, SP, offsets::SP));
+        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm.emit(str_imm(3, 15, SP, offsets::SP));
+        self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
+        // The vector: VBAR, lower EL using AArch64, synchronous.
+        self.asm.emit(ldr_imm(3, JUMP_REG, SP, banked(offset_of!(Banked, vbar_el1))));
+        self.asm.emit(and_imm(true, JUMP_REG, JUMP_REG, !0x7ff));
+        self.asm.emit(add_imm(true, JUMP_REG, JUMP_REG, 0x400, false));
+        self.asm.b_abs(self.ctx.stubs.jc_for(1, pc));
+        self.asm.set_cold(true);
+        self.asm.bind(slow);
+        self.exit(
+            Exit::Call as u32,
+            Next::Const(pc.wrapping_add(4)),
+            ExitInfo {
+                pc: Some(pc),
+                syndrome: Some(((call_kind_code(CallKind::Svc) as u64) << 16) | imm as u64),
+                ..Default::default()
+            },
+        );
+        self.asm.set_cold(false);
+        self.terminated = true;
+    }
+
+    /// An ERET at EL1 without leaving translated code, as the dispatcher's
+    /// `eret` does it (the stack pointer unbanked for EL0, the monitor
+    /// cleared, NZCV and PSTATE from the SPSR), then the jump-cache lookup of
+    /// ELR at the EL it returns to. It leaves for the dispatcher as before
+    /// when debug is active, an invalidation waits for this context
+    /// synchronization, an interrupt may be pending (the return may unmask
+    /// it), ELR is misaligned, or the SPSR is anything but EL0t, EL1t or EL1h
+    /// with IL and SS clear. Uses no flags before it commits, so the slow
+    /// way sees the guest's.
+    fn emit_eret_inline(&mut self, pc: u64) {
+        self.sync();
+        let slow = self.asm.label();
+        let el1 = self.asm.label();
+        let to_el1 = self.asm.label();
+        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        self.asm.emit(and_imm(true, 16, 15, 0b11000)); // M[4:3]: AArch32, EL2, EL3
+        self.asm.cbnz(true, 16, slow);
+        // (TBNZ reaches only 32 KiB, not the cold section.)
+        self.asm.emit(and_imm(true, 16, 15, 0b10)); // M[1]: reserved
+        self.asm.cbnz(true, 16, slow);
+        self.asm.emit(and_imm(true, 16, 15, 0b11 << 20)); // SS, IL
+        self.asm.cbnz(true, 16, slow);
+        self.asm.emit(ldr_imm(2, 16, SP, offsets::IRQ_HINT));
+        self.asm.cbnz(false, 16, slow);
+        self.asm.emit(ldr_imm(2, 16, SP, offsets::SYNC_REQUEST));
+        self.asm.emit(ldr_imm(2, 17, SP, offsets::EXC_SLOW));
+        self.asm.emit(orr_reg(false, 16, 16, 17, LSL, 0));
+        self.asm.cbnz(false, 16, slow);
+        self.asm.emit(ldr_imm(3, 17, SP, banked(offset_of!(Banked, elr_el1))));
+        self.asm.emit(and_imm(true, 16, 17, 3));
+        self.asm.cbnz(true, 16, slow);
+        // Returning to EL0: SP_EL1 = SP; SP = SP_EL0.
+        self.asm.tbnz(15, 2, to_el1);
+        self.asm.emit(ldr_imm(3, 16, SP, offsets::SP));
+        self.asm.emit(str_imm(3, 16, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm.emit(ldr_imm(3, 16, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm.emit(str_imm(3, 16, SP, offsets::SP));
+        self.asm.bind(to_el1);
+        self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
+        self.asm.emit(and_imm(true, 16, 15, 0xf000_0000));
+        self.asm.emit(msr(NZCV, 16));
+        // PSTATE: DAIF, EL (M[3:2]) and SPSel (M[0]); M[1] is clear.
+        self.asm.emit(and_imm(true, 16, 15, 0x3c0));
+        self.asm.emit(and_imm(true, 15, 15, 0xf));
+        self.asm.emit(orr_reg(true, 15, 15, 16, LSL, 0));
+        self.asm.emit(str_imm(3, 15, SP, offsets::PSTATE));
+        self.asm.emit(mov(JUMP_REG, 17));
+        self.asm.tbnz(15, 2, el1);
+        self.asm.b_abs(self.ctx.stubs.jc_for(0, pc));
+        self.asm.bind(el1);
+        self.asm.b_abs(self.ctx.stubs.jc_for(1, pc));
+        self.asm.set_cold(true);
+        self.asm.bind(slow);
+        self.exit(
+            Exit::Exception as u32,
+            Next::None,
+            ExitInfo {
+                pc: Some(pc),
+                syndrome: Some(ERET_MARKER),
+                ..Default::default()
+            },
+        );
+        self.asm.set_cold(false);
+        self.terminated = true;
+    }
+
     /// Rt = the 64-bit state field at `off` (Rt may be X18 or the zero
     /// register).
     fn load_state_into(&mut self, rt: u32, off: u32) {
@@ -2467,6 +2611,33 @@ pub(crate) fn sysreg_by_call(reg: u16) -> bool {
 
 /// Whether `word` is an MRS or MSR (register), as opposed to the memory
 /// instructions that also reach the memory stub.
+/// Whether SVC (from EL0) and ERET (at EL1) are taken in translated code
+/// (`CRATE_JIT_FAST_EXC=0` sends them to the dispatcher, as before).
+pub(crate) fn fast_exceptions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FAST_EXC").map_or(true, |v| v != "0"))
+}
+
+/// Whether TLB invalidations at EL1 are done by a call from translated code
+/// instead of an exit (`CRATE_JIT_FAST_TLBI=0` turns it off).
+pub(crate) fn fast_tlbi() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FAST_TLBI").map_or(true, |v| v != "0"))
+}
+
+/// TLBI (SYS with op1 0, CRn 8) at EL1.
+pub(crate) fn is_tlbi_word(word: u32) -> bool {
+    word & 0xfff8_f000 == 0xd508_8000
+}
+
+/// PSTATE.SS in `CpuState::pstate`.
+const PSTATE_SS_BIT: u64 = 1 << 21;
+
+/// The offset of a field of `Banked` (by its offset there) from SP.
+const fn banked(off: usize) -> u32 {
+    offsets::banked(off)
+}
+
 pub(crate) fn is_sysreg_word(word: u32) -> bool {
     word & 0xffd0_0000 == 0xd510_0000
 }

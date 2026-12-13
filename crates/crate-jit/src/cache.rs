@@ -991,9 +991,6 @@ impl CodeCache {
         let mut asm = Asm::new();
         emit::save_stub(&mut asm);
         self.stubs.save = self.place(asm);
-        let mut asm = Asm::new();
-        emit::mem_stub(&mut asm, self.helper);
-        self.stubs.mem = self.place(asm);
         let stats = std::env::var_os("CRATE_JIT_STATS").is_some();
         for el in 0..2 {
             let mut asm = Asm::new();
@@ -1007,6 +1004,10 @@ impl CodeCache {
             self.stubs.jc_miss[el] = base + at.miss as u64;
             self.stubs.jc_chain[el] = base + at.chain as u64;
         }
+        // After the lookups: a fault the helper takes goes to EL1's.
+        let mut asm = Asm::new();
+        emit::mem_stub(&mut asm, self.helper, self.stubs.jc[1]);
+        self.stubs.mem = self.place(asm);
     }
 
     /// Writes finished code at the cursor and returns its executable address.

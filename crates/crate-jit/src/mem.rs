@@ -26,7 +26,8 @@ use crate::state::{
 
 /// The helper the memory stub calls: performs the access the site's
 /// instruction describes. Returns 0 on success and 1 on a fault (with the
-/// exception fields and the exit code set).
+/// exception fields and the exit code set), or 2 on a data abort it took
+/// (the guest's state is at the vector, see `Cpu::take_abort_now`).
 ///
 /// # Safety
 ///
@@ -52,6 +53,9 @@ pub(crate) unsafe extern "C" fn jit_mem(
     if crate::translate::is_sysreg_word(word) {
         return cpu.sysreg_call(word, pc);
     }
+    if crate::translate::is_tlbi_word(word) {
+        return cpu.tlbi_call(word, pc);
+    }
     cpu.counters.slow_mem += 1;
     // A device's MMIO handler runs in here: a panic must not unwind into
     // translated code (an abort of the app); it stops the machine instead.
@@ -63,6 +67,9 @@ pub(crate) unsafe extern "C" fn jit_mem(
                 // A watchpoint has already recorded its own exception kind.
                 if cpu.state.exception_kind != WATCHPOINT_KIND {
                     cpu.take_data_abort(fault);
+                    if cpu.take_abort_now() {
+                        return 2;
+                    }
                 }
                 cpu.state.exit = Exit::Exception as u32;
                 1

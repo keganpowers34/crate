@@ -276,7 +276,12 @@ pub struct CpuState {
     pub irq_wakes: u32,
     /// Where a block puts its exit code before returning.
     pub exit: u32,
-    pub _pad0: u32,
+    /// Non-zero while exception entry and return must go through the
+    /// dispatcher (self-hosted debug is active, or the bare runner `run`,
+    /// which returns them): translated SVC and ERET test it, and so do the
+    /// helpers that take a data abort or do a TLBI from translated code.
+    /// Only the dispatcher writes it.
+    pub exc_slow: u32,
     /// The guest PC to resume at on a Branch/WFI/Call exit.
     pub next_pc: u64,
     /// The guest virtual address of the 4 KiB page the running block's code
@@ -455,6 +460,8 @@ pub mod offsets {
     pub const PSTATE: u32 = at(offset_of!(CpuState, pstate));
     pub const EXIT_REQUEST: u32 = at(offset_of!(CpuState, exit_request));
     pub const IRQ_HINT: u32 = at(offset_of!(CpuState, irq_hint));
+    pub const SYNC_REQUEST: u32 = at(offset_of!(CpuState, sync_request));
+    pub const EXC_SLOW: u32 = at(offset_of!(CpuState, exc_slow));
     pub const EXIT: u32 = at(offset_of!(CpuState, exit));
     pub const NEXT_PC: u32 = at(offset_of!(CpuState, next_pc));
     pub const PAGE_VA: u32 = at(offset_of!(CpuState, page_va));

@@ -561,6 +561,10 @@ pub(crate) struct Counters {
     /// interrupt to take).
     pub sysreg_calls: u64,
     pub sysreg_call_exits: u64,
+    /// Data aborts taken in the memory slow path, without an exit.
+    pub fast_abort: u64,
+    /// TLBIs done through a call from translated code.
+    pub tlbi_calls: u64,
     /// Exits by system register (system words by their op0..op2 fields).
     pub sysregs: std::collections::BTreeMap<u16, u64>,
 }
@@ -713,6 +717,9 @@ impl Cpu {
     /// the bare runner the EL0 tests use, with no board.
     pub fn run(&mut self, cache: &mut CodeCache) -> Stop {
         self.bind_cache(cache);
+        // With no board, exceptions and TLB maintenance come back here, as
+        // `Stop`s and exits: nothing is taken in translated code.
+        self.state.exc_slow = self.board.is_null() as u32;
         let mut chain: Option<(u64, u64)> = None;
         loop {
             let (target, cacheable) = self.next_block(cache, chain.take());
@@ -1178,7 +1185,16 @@ impl Cpu {
 
     /// Drops the translations of `va` (TLBI VAE1 and friends), including every
     /// piece of a block mapping that covers it.
+    #[cfg(test)]
     fn flush_va(&mut self, va: u64, asid: Option<u16>) {
+        self.flush_va_level(va, asid, false);
+    }
+
+    /// `flush_va`; with `leaf` (TLBI VALE1, VAALE1) the table descriptors the
+    /// walk cache holds stay, as the architecture lets them (those forms need
+    /// not reach any level but the last, so the guest uses them only when it
+    /// changed a last-level entry). Otherwise the walk cache is emptied.
+    fn flush_va_level(&mut self, va: u64, asid: Option<u16>, leaf: bool) {
         let page = va >> 12;
         let half = ((va >> 55) & 1) as usize;
         // The EL0 TLBs hold the running address space's lower-half
@@ -1225,7 +1241,9 @@ impl Cpu {
             }
         }
         self.fetch.clear();
-        self.walk.clear();
+        if !leaf {
+            self.walk.clear();
+        }
         for el in 0..2 {
             let in_large = match &self.jc.large[el] {
                 Some(list) => list.iter().any(|&(shift, base)| va >> shift == base),
@@ -1250,7 +1268,7 @@ impl Cpu {
     fn apply(&mut self, op: Remote, cache: &mut CodeCache, issuer: bool) {
         match op {
             Remote::FlushAll => self.flush_all(),
-            Remote::FlushVa(va, asid) => self.flush_va(va, asid),
+            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
             Remote::FlushUser(asid) => self.flush_user(asid),
             Remote::CodePage(pa) => {
                 if issuer {
@@ -1444,6 +1462,7 @@ impl Cpu {
                 continue;
             }
             let stepping_now = step_on && self.state.pstate & PSTATE_SS != 0;
+            self.state.exc_slow = debug as u32;
             let (target, cacheable) = self.next_block(cache, chain.take());
             self.state.dispatch_target = target;
             self.state.page_va = pc & !0xfff;
@@ -1891,6 +1910,24 @@ impl Cpu {
         // builds the full ESR; here record the fault class and FAR.
         self.state.exception_syndrome = fault.fsc as u64 | ((fault.write as u64) << 6);
         self.state.exception_kind = DATA_ABORT_KIND;
+    }
+
+    /// A data abort the memory slow path just recorded, taken at once when
+    /// nothing needs the dispatcher to look first (as for an SVC in
+    /// translated code: no self-hosted debug, no invalidation waiting for
+    /// this context synchronization). Returns whether it was taken: the
+    /// state is then at the vector, and the memory stub goes there through
+    /// the jump cache.
+    pub(crate) fn take_abort_now(&mut self) -> bool {
+        if !crate::translate::fast_exceptions()
+            || self.state.exc_slow != 0
+            || self.state.sync_request().load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        self.counters.fast_abort += 1;
+        self.handle_exception_exit();
+        true
     }
 
     /// Checks a watchpoint before an access; on a match it records a watchpoint
@@ -2769,24 +2806,7 @@ impl Cpu {
             // CLREX: clear the exclusive monitor.
             self.state.monitor = MONITOR_CLEAR;
         } else if crn == 0b1000 && op1 == 0 {
-            // TLBI at EL1: CRm 0011 inner shareable (and 0001 outer), 0111 local.
-            let broadcast = crm != 0b0111;
-            // VA[55:12] is in bits 43:0, sign-extended from VA bit 55; the ASID
-            // in bits 63:48.
-            let va = (((xt << 20) as i64) >> 8) as u64 & !0xfff;
-            let width = if self.state.mmu.tcr_el1 & (1 << 36) != 0 {
-                0xffff
-            } else {
-                0xff
-            };
-            let asid = (xt >> 48) as u16 & width;
-            let op = match (crm, op2) {
-                (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
-                (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid)), // VA(L)E1
-                (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None), // VAA(L)E1
-                (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
-                _ => Remote::FlushAll, // range forms and the rest: everything
-            };
+            let (op, broadcast) = self.tlbi_op(word, xt);
             self.maintain(op, broadcast, cache);
         } else if crn == 0b0111 {
             match (op1, crm, op2) {
@@ -2806,6 +2826,90 @@ impl Cpu {
                 _ => {}
             }
         }
+    }
+
+    /// The operation a TLBI at EL1 (`word`, with Rt's value `xt`) asks for,
+    /// and whether it is for the inner shareable domain (every CPU).
+    fn tlbi_op(&self, word: u32, xt: u64) -> (Remote, bool) {
+        let crm = (word >> 8) & 0xf;
+        let op2 = (word >> 5) & 7;
+        // CRm 0011 inner shareable (and 0001 outer), 0111 local.
+        let broadcast = crm != 0b0111;
+        // VA[55:12] is in bits 43:0, sign-extended from VA bit 55; the ASID
+        // in bits 63:48.
+        let va = (((xt << 20) as i64) >> 8) as u64 & !0xfff;
+        let width = if self.state.mmu.tcr_el1 & (1 << 36) != 0 {
+            0xffff
+        } else {
+            0xff
+        };
+        let asid = (xt >> 48) as u16 & width;
+        let op = match (crm, op2) {
+            (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
+            (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid), op2 == 5), // VA(L)E1
+            (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None, op2 == 7), // VAA(L)E1
+            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
+            _ => Remote::FlushAll, // range forms and the rest: everything
+        };
+        (op, broadcast)
+    }
+
+    /// A TLB operation (never a code one) on this CPU.
+    fn apply_tlb(&mut self, op: Remote) {
+        match op {
+            Remote::FlushAll => self.flush_all(),
+            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
+            Remote::FlushUser(asid) => self.flush_user(asid),
+            Remote::CodePage(_) | Remote::CodeAll => unreachable!("not a TLB operation"),
+        }
+    }
+
+    /// A TLBI at EL1 a block makes through the memory stub (see
+    /// `translate::is_tlbi_word`), done as `handle_system_word` does it,
+    /// without leaving translated code. For the inner shareable domain with
+    /// other CPUs, this one is marked parked while it posts and waits (it
+    /// runs no guest code meanwhile, so other CPUs' broadcasts need not wait
+    /// for it, and two CPUs invalidating at once do not wait for each other),
+    /// then applies the TLB operations posted to it meanwhile; code ones stay
+    /// queued for its next context synchronization. Returns 0; the exit
+    /// request is set when the dispatcher must run before any more translated
+    /// code (chain keys to forget). Under the bare runner (`exc_slow`) it
+    /// sets up the exit instead and returns 1.
+    pub(crate) fn tlbi_call(&mut self, word: u32, pc: u64) -> u64 {
+        if self.state.exc_slow != 0 {
+            // The exit the translator would have made (`system_exit`).
+            self.state.sysreg = SYSTEM_WORD_MARKER as u32;
+            self.state.sysreg_rt = word & 31;
+            self.state.sysreg_read = 0;
+            self.state.exception_syndrome = word as u64;
+            self.state.next_pc = pc.wrapping_add(4);
+            self.state.exit = Exit::Sysreg as u32;
+            return 1;
+        }
+        let rt = (word & 31) as usize;
+        let xt = if rt == 31 { 0 } else { self.state.x[rt] };
+        let (op, broadcast) = self.tlbi_op(word, xt);
+        self.counters.tlbi_calls += 1;
+        self.apply_tlb(op);
+        if broadcast {
+            let smp = self.smp;
+            if !smp.is_null() {
+                // SAFETY: set for the whole run.
+                let smp = unsafe { &*smp };
+                if smp.cpus() > 1 {
+                    smp.park(self.cpu, true);
+                    smp.broadcast(self.cpu, op);
+                    for op in smp.unpark(self.cpu) {
+                        self.counters.remote += 1;
+                        self.apply_tlb(op);
+                    }
+                }
+            }
+        }
+        if self.jc.forget_chains {
+            self.state.exit_request().store(1, Ordering::Release);
+        }
+        0
     }
 
     /// AT S1E{0,1}{R,W}: do a stage-1 translation of the VA in Rt and record
@@ -3347,6 +3451,57 @@ mod tests {
             assert_eq!(cpu.state.x[23], 0x80);
             assert_eq!(cpu.state.x[20], far, "the operand survives the call");
             assert_eq!(cpu.counters.sysreg_call_exits, 0);
+        }
+
+        /// An ERET to EL0, an SVC there and a TLBI are all done without
+        /// leaving translated code: the exception entry is the one the
+        /// dispatcher makes (ESR, ELR, SPSR with the flags, SP banked, EL1h
+        /// with DAIF masked). The bare runner would stop at the ERET or the
+        /// SVC if either left the block.
+        #[test]
+        fn eret_svc_and_tlbi_stay_in_translated_code() {
+            const VBAR: u16 = SysReg::new(3, 0, 12, 0, 0).0;
+            const ELR: u16 = SysReg::new(3, 0, 4, 0, 1).0;
+            const SPSR: u16 = SysReg::new(3, 0, 4, 0, 0).0;
+            const ESR: u16 = SysReg::new(3, 0, 5, 2, 0).0;
+            let mut words = vec![0u32; 0x340];
+            words[..6].copy_from_slice(&[
+                msr(VBAR, 10),
+                msr(ELR, 11),
+                msr(SPSR, 12),
+                0xd5088320, // tlbi vae1is, x0
+                0xd69f03e0, // eret
+                brk(1),
+            ]);
+            // EL0, at RAM + 0x400: set Z, then SVC #5.
+            words[0x100..0x104].copy_from_slice(&[
+                movz(true, 4, 7, 0),
+                0xeb04009f, // cmp x4, x4
+                0xd40000a1, // svc #5
+                brk(2),
+            ]);
+            // The vector for a synchronous exception from EL0: VBAR + 0x400.
+            words[0x300..0x305].copy_from_slice(&[
+                mrs(1, ESR),
+                mrs(2, ELR),
+                mrs(3, SPSR),
+                0x910003e5, // mov x5, sp
+                brk(9),
+            ]);
+            let (mut cpu, mut cache, _board, _gic) = machine(&words, true);
+            cpu.state.x[10] = RAM + 0x800;
+            cpu.state.x[11] = RAM + 0x400;
+            cpu.state.x[12] = 0; // EL0t, DAIF clear
+            cpu.state.banked.sp_el0 = 0x7000;
+            cpu.state.sp = 0x9000;
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(9));
+            assert_eq!(cpu.state.x[1], 0x15 << 26 | 1 << 25 | 5, "ESR: SVC64, IL, imm");
+            assert_eq!(cpu.state.x[2], RAM + 0x40c, "ELR: after the SVC");
+            assert_eq!(cpu.state.x[3], 0x6000_0000, "SPSR: Z and C (equal), EL0t, DAIF clear");
+            assert_eq!(cpu.state.x[5], 0x9000, "SP_EL1 again");
+            assert_eq!(cpu.state.banked.sp_el0, 0x7000);
+            assert_eq!(cpu.state.pstate & 0x3cf, 0x3c5, "EL1h, DAIF masked");
+            assert_eq!(cpu.counters.tlbi_calls, 1);
         }
 
         /// A timer that fires on the write that enables it raises its PPI; an

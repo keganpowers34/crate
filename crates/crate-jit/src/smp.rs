@@ -56,7 +56,9 @@ pub enum Remote {
     FlushAll,
     /// TLBI VAE1/VAAE1/VALE1/VAALE1(IS): translations of this address, of
     /// one address space (the ASID) or of all.
-    FlushVa(u64, Option<u16>),
+    /// The flag: last level only (VALE1, VAALE1), which leaves cached
+    /// table descriptors alone.
+    FlushVa(u64, Option<u16>, bool),
     /// TLBI ASIDE1(IS): every non-global translation of an address space.
     FlushUser(u16),
     /// IC IVAU: code translated from this 4 KiB physical page.
@@ -69,7 +71,7 @@ impl Remote {
     /// The address space the operation is limited to, if it is.
     fn asid(&self) -> Option<u16> {
         match *self {
-            Remote::FlushVa(va, asid) if va >> 55 & 1 == 0 => asid,
+            Remote::FlushVa(va, asid, _) if va >> 55 & 1 == 0 => asid,
             Remote::FlushUser(asid) => Some(asid),
             _ => None,
         }
@@ -103,6 +105,9 @@ pub struct Slot {
     pending: AtomicBool,
     /// The ASID of the address space the CPU runs, or NO_ASID.
     asid: AtomicU64,
+    /// Set while the CPU, though counted in guest code, runs none: it is
+    /// inside a TLBI's helper, posting and waiting (see `park`).
+    parked: AtomicBool,
 }
 
 /// The CPUs of one machine.
@@ -131,6 +136,7 @@ impl Smp {
                     queue: Mutex::new(Queue::default()),
                     pending: AtomicBool::new(false),
                     asid: AtomicU64::new(NO_ASID),
+                    parked: AtomicBool::new(false),
                 })
                 .collect(),
             alarm: Alarm::new(cpus),
@@ -272,6 +278,45 @@ impl Smp {
         self.slots[cpu].generation.fetch_add(1, Ordering::Release);
     }
 
+    /// Marks `cpu`, which is in guest code, as running none of it for a
+    /// while (a TLBI from translated code posting and waiting): a TLB
+    /// operation another CPU posts meanwhile does not wait for it, since it
+    /// applies what was posted when it unparks, before running guest code.
+    pub fn park(&self, cpu: usize, on: bool) {
+        self.slots[cpu].parked.store(on, Ordering::SeqCst);
+    }
+
+    /// Ends `park`: returns the TLB operations posted to `cpu`, for it to
+    /// apply now. Code operations stay queued, with the CPU's sync request
+    /// set, for its next context synchronization or dispatcher entry.
+    pub fn unpark(&self, cpu: usize) -> Vec<Remote> {
+        let slot = &self.slots[cpu];
+        slot.parked.store(false, Ordering::SeqCst);
+        // Either a poster sees this CPU unparked (and waits for it), or this
+        // sees what it posted.
+        fence(Ordering::SeqCst);
+        if !slot.pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut q = slot.queue.lock().unwrap();
+        let out = if q.tlb_all {
+            vec![Remote::FlushAll]
+        } else {
+            std::mem::take(&mut q.tlb)
+        };
+        q.tlb.clear();
+        q.tlb_all = false;
+        if q.code_all || !q.code.is_empty() {
+            drop(q);
+            if let Some(s) = self.state(cpu) {
+                s.sync_request().store(1, Ordering::Release);
+            }
+        } else {
+            slot.pending.store(false, Ordering::Release);
+        }
+        out
+    }
+
     /// The operations posted to `cpu`: TLB ones first, then code ones.
     pub fn take(&self, cpu: usize) -> Vec<Remote> {
         let slot = &self.slots[cpu];
@@ -368,7 +413,7 @@ impl Smp {
                 continue;
             }
             let g = slot.generation.load(Ordering::SeqCst);
-            if g & 1 == 1 {
+            if g & 1 == 1 && !slot.parked.load(Ordering::SeqCst) {
                 running.push((cpu, g));
                 self.kick(cpu);
             }
@@ -376,7 +421,10 @@ impl Smp {
         for (cpu, g) in running {
             let slot = &self.slots[cpu];
             let mut spins = 0u32;
-            while slot.generation.load(Ordering::Acquire) == g && !self.run.is_stopped() {
+            while slot.generation.load(Ordering::Acquire) == g
+                && !slot.parked.load(Ordering::Acquire)
+                && !self.run.is_stopped()
+            {
                 spins += 1;
                 if spins < 64 {
                     std::hint::spin_loop();
@@ -542,6 +590,44 @@ pub fn instant_of(deadline: u64) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broadcast_does_not_wait_for_a_parked_cpu_which_applies_it_on_unparking() {
+        let smp = Smp::new(2, std::sync::Arc::new(RunControl::new()));
+        let mut states = [CpuState::new(), CpuState::new()];
+        for (cpu, s) in states.iter_mut().enumerate() {
+            smp.attach(cpu, &mut **s);
+        }
+        // Both CPUs are in guest code; CPU 1 is inside a TLBI's helper.
+        assert!(smp.enter(0));
+        assert!(smp.enter(1));
+        smp.park(1, true);
+        // CPU 0's broadcast returns at once (it would spin while CPU 1 stays
+        // in guest code, were it not parked), and does not kick it.
+        let op = Remote::FlushVa(0x4000, Some(3), true);
+        smp.broadcast(0, op);
+        smp.note_code(0x8000_0000);
+        smp.broadcast(0, Remote::CodePage(0x8000_0000));
+        assert_eq!(states[1].exit_request().load(Ordering::Relaxed), 0);
+        // Unparking hands CPU 1 the TLB operation; the code one stays queued
+        // for its next context synchronization.
+        assert_eq!(smp.unpark(1), vec![op]);
+        assert_eq!(states[1].sync_request().load(Ordering::Relaxed), 1);
+        assert_eq!(smp.take(1), vec![Remote::CodePage(0x8000_0000)]);
+        // Unparked, CPU 1 is waited for again: a broadcast kicks it.
+        let smp = std::sync::Arc::new(smp);
+        let waiter = {
+            let smp = smp.clone();
+            std::thread::spawn(move || smp.broadcast(0, Remote::FlushAll))
+        };
+        while states[1].exit_request().load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        smp.leave(1);
+        waiter.join().unwrap();
+        assert_eq!(smp.unpark(1), vec![Remote::FlushAll]);
+        smp.leave(0);
+    }
 
     #[test]
     fn a_cpu_whose_thread_ended_can_still_be_kicked_and_woken() {

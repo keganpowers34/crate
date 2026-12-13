@@ -122,7 +122,12 @@ fn load_vectors(asm: &mut Asm) {
 /// site's `BL`. The site then reloads whichever of X15..X17 and X19..X29 the
 /// instruction names. On a fault the helper has recorded the exception, so
 /// the stub saves the rest of the registers and leaves through the epilogue.
-pub fn mem_stub(asm: &mut Asm, helper: u64) {
+///
+/// The helper may also have taken the exception itself (it returns 2, see
+/// `mem::jit_mem`): the stub then reloads the registers as on success and
+/// goes to the jump-cache lookup of EL1 code (`jc_el1`) for the vector,
+/// which is the PC in the state.
+pub fn mem_stub(asm: &mut Asm, helper: u64, jc_el1: u64) {
     asm.emit(str_imm(3, 17, SP, offsets::SLOW_SITE));
     asm.emit(str_imm(3, 30, SP, offsets::SLOW_RET));
     for n in (0..14).step_by(2) {
@@ -147,6 +152,21 @@ pub fn mem_stub(asm: &mut Asm, helper: u64) {
     asm.emit(ret_reg(16));
 
     asm.bind(fault);
+    let leave = asm.label();
+    asm.emit(sub_imm(true, 1, 0, 2, false));
+    asm.cbnz(true, 1, leave);
+    // Taken: every register as the guest has it, then the vector's block.
+    load_vectors(asm);
+    asm.emit(ldr_imm(3, 0, SP, offsets::NZCV));
+    asm.emit(msr(NZCV, 0));
+    for n in (0..14).step_by(2) {
+        asm.emit(ldp(n, n + 1, SP, offsets::x(n) as i32));
+    }
+    asm.emit(ldr_imm(3, 14, SP, offsets::x(14)));
+    asm.emit(ldr_imm(3, 30, SP, offsets::x(30)));
+    asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::PC));
+    asm.b_abs(jc_el1);
+    asm.bind(leave);
     // X0..X14, X30, the flags and the vectors are in the state already, and
     // X15..X17 always were; X19..X29 still hold the guest's values (the call
     // preserved them).
