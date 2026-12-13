@@ -529,6 +529,10 @@ pub struct BalloonStats {
     pub actual_bytes: u64,
     pub reported_bytes: u64,
     pub released_bytes: u64,
+    pub guest_total_bytes: u64,
+    pub guest_free_bytes: u64,
+    pub guest_available_bytes: u64,
+    pub guest_cache_bytes: u64,
 }
 
 /// `crate_machine_set_balloon_target`.
@@ -589,8 +593,14 @@ pub unsafe extern "C" fn crate_machine_balloon_stats(
                 actual_bytes: (s.actual_pages as u64) << 12,
                 reported_bytes: s.reported_bytes,
                 released_bytes: s.released_bytes,
+                guest_total_bytes: s.guest.total,
+                guest_free_bytes: s.guest.free,
+                guest_available_bytes: s.guest.available,
+                guest_cache_bytes: s.guest.caches,
             })
         };
+        // Fresh numbers for the next call.
+        balloon.request_stats();
         Status::Ok
     })
 }

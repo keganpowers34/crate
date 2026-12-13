@@ -21,6 +21,12 @@
 //!   `VIRTIO_BALLOON_F_DEFLATE_ON_OOM` the guest deflates by itself rather
 //!   than kill a process, so asking costs the guest cache, not programs.
 //!
+//! - Statistics (`VIRTIO_BALLOON_F_STATS_VQ`): the guest's free, available
+//!   and cache memory, so the host can size an inflation to reach past the
+//!   free memory (which reporting has already given back) into the cache.
+//!   The device holds the guest's stats buffer and hands it back when the
+//!   host wants fresh numbers (`BalloonControl::request_stats`).
+//!
 //! `VIRTIO_BALLOON_F_MUST_TELL_HOST` is not offered: releasing never unmaps
 //! anything, so a guest may reuse a deflated page before the device hears
 //! of it. `VIRTIO_BALLOON_F_PAGE_POISON` is not offered either: a guest that
@@ -59,10 +65,30 @@ const MAX_PFN_BYTES: usize = 64 << 10;
 
 const INFLATE: u16 = 0;
 const DEFLATE: u16 = 1;
-/// The third queue is the reporting queue: queues are numbered in order with
-/// the ones whose feature is off left out, and statsq and free_page_vq are
-/// never offered.
-const REPORTING: u16 = 2;
+// Then statsq if STATS_VQ was negotiated, then reportq if REPORTING was:
+// queues of features that are off take no number (free_page_vq, between
+// them, is never offered).
+
+/// Statistics tags (VIRTIO 1.2, 5.5.6.3).
+const S_MEMFREE: u16 = 4;
+const S_MEMTOT: u16 = 5;
+const S_AVAIL: u16 = 6;
+const S_CACHES: u16 = 7;
+/// Stats buffers are a few dozen bytes; anything past this is ignored.
+const MAX_STATS_BYTES: usize = 4096;
+
+/// What the guest last said of its memory, in bytes (0: not said).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryStats {
+    pub total: u64,
+    pub free: u64,
+    /// What it could have without swapping (MemAvailable).
+    pub available: u64,
+    /// Page cache it can drop.
+    pub caches: u64,
+    /// How many times the guest has sent statistics.
+    pub updates: u64,
+}
 
 /// What the balloon has done, for the app's logs and UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +104,8 @@ pub struct BalloonStats {
     pub reported_bytes: u64,
     /// Bytes of host memory released (reported or inflated), all told.
     pub released_bytes: u64,
+    /// The guest's last statistics, if it sends them.
+    pub guest: GuestMemoryStats,
 }
 
 #[derive(Default)]
@@ -90,6 +118,68 @@ struct Shared {
     released: AtomicU64,
     /// Set while the driver is up, to tell it the target changed.
     interrupt: Mutex<Option<Arc<Interrupt>>>,
+    stats: Mutex<StatsQueue>,
+}
+
+/// The stats queue, shared with the control so it can ask for new numbers.
+#[derive(Default)]
+struct StatsQueue {
+    queue: Option<(Queue, Arc<Interrupt>)>,
+    /// The guest's buffer, held until the host wants fresh numbers.
+    held: Option<u16>,
+    latest: GuestMemoryStats,
+}
+
+impl StatsQueue {
+    /// Takes the guest's new statistics and holds its buffer.
+    fn receive(&mut self) {
+        let Some((queue, _)) = &mut self.queue else {
+            return;
+        };
+        loop {
+            let chain = match queue.pop() {
+                Ok(Some(chain)) => chain,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("virtio-balloon: {e}");
+                    break;
+                }
+            };
+            if let Ok(bytes) = chain.read_all(queue.memory(), MAX_STATS_BYTES) {
+                let mut s = GuestMemoryStats {
+                    updates: self.latest.updates + 1,
+                    ..self.latest
+                };
+                for entry in bytes.chunks_exact(10) {
+                    let tag = u16::from_le_bytes([entry[0], entry[1]]);
+                    let value = u64::from_le_bytes(entry[2..10].try_into().unwrap());
+                    match tag {
+                        S_MEMFREE => s.free = value,
+                        S_MEMTOT => s.total = value,
+                        S_AVAIL => s.available = value,
+                        S_CACHES => s.caches = value,
+                        _ => {}
+                    }
+                }
+                self.latest = s;
+            }
+            // The spec has one buffer in flight; a second one replaces it.
+            if let Some(old) = self.held.replace(chain.head) {
+                let _ = queue.add_used(old, 0);
+            }
+        }
+    }
+
+    /// Hands the held buffer back, which asks the guest for new numbers.
+    fn request(&mut self) {
+        let (Some((queue, interrupt)), Some(head)) = (&mut self.queue, self.held) else {
+            return;
+        };
+        self.held = None;
+        if queue.add_used(head, 0).is_ok() && queue.needs_interrupt() {
+            interrupt.signal_used();
+        }
+    }
 }
 
 /// The host's side of the balloon: how much memory to ask the guest for.
@@ -118,9 +208,16 @@ impl BalloonControl {
         }
     }
 
+    /// Asks the guest for fresh statistics; `stats` has them once it sends
+    /// them (`GuestMemoryStats::updates` counts up). Linux answers at once.
+    pub fn request_stats(&self) {
+        self.shared.stats.lock().unwrap().request();
+    }
+
     pub fn stats(&self) -> BalloonStats {
         let s = &self.shared;
         BalloonStats {
+            guest: s.stats.lock().unwrap().latest,
             active: s.active.load(Ordering::Acquire),
             reporting: s.reporting.load(Ordering::Acquire),
             target_pages: s.target.load(Ordering::Acquire),
@@ -183,6 +280,8 @@ impl Inflated {
 }
 
 struct Active {
+    stats_index: Option<u16>,
+    report_index: Option<u16>,
     memory: Arc<GuestMemory>,
     interrupt: Arc<Interrupt>,
     inflate: Queue,
@@ -347,11 +446,11 @@ impl VirtioDevice for Balloon {
     }
 
     fn features(&self) -> u64 {
-        F_VERSION_1 | F_DEFLATE_ON_OOM | F_REPORTING
+        F_VERSION_1 | F_STATS_VQ | F_DEFLATE_ON_OOM | F_REPORTING
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
-        &[QUEUE_SIZE, QUEUE_SIZE, QUEUE_SIZE]
+        &[QUEUE_SIZE; 4]
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
@@ -367,24 +466,42 @@ impl VirtioDevice for Balloon {
     }
 
     fn activate(&mut self, activation: Activation) {
-        let reporting = activation.features & F_REPORTING != 0;
         let mut queues = activation.queues.into_iter();
         let (Some(inflate), Some(deflate)) = (queues.next(), queues.next()) else {
             return;
         };
-        let report_queue = queues.next().filter(|_| reporting);
-        let reporting = report_queue.as_ref().is_some_and(Queue::ready);
+        let mut next = 2;
+        let mut take = |feature: u64| {
+            if activation.features & feature == 0 {
+                return None;
+            }
+            let index = next;
+            next += 1;
+            queues.next().map(|q| (index, q))
+        };
+        let stats_queue = take(F_STATS_VQ);
+        let report_queue = take(F_REPORTING);
+        let reporting = report_queue.as_ref().is_some_and(|(_, q)| q.ready());
+        let stats_index = stats_queue.as_ref().map(|(i, _)| *i);
+        let report_index = report_queue.as_ref().map(|(i, _)| *i);
+        {
+            let mut stats = self.shared.stats.lock().unwrap();
+            stats.queue = stats_queue.map(|(_, q)| (q, activation.interrupt.clone()));
+            stats.held = None;
+        }
         *self.shared.interrupt.lock().unwrap() = Some(activation.interrupt.clone());
         self.shared.active.store(true, Ordering::Release);
         self.shared.reporting.store(reporting, Ordering::Release);
         debug!("virtio-balloon: up, free page reporting {reporting}");
         self.active = Some(Active {
+            stats_index,
+            report_index,
             inflated: Inflated::new(&activation.memory),
             memory: activation.memory,
             interrupt: activation.interrupt,
             inflate,
             deflate,
-            reporting: report_queue,
+            reporting: report_queue.map(|(_, q)| q),
         });
     }
 
@@ -395,7 +512,8 @@ impl VirtioDevice for Balloon {
         match index {
             INFLATE => active.inflate_or_deflate(&self.shared, true),
             DEFLATE => active.inflate_or_deflate(&self.shared, false),
-            REPORTING => active.report(&self.shared),
+            i if Some(i) == active.report_index => active.report(&self.shared),
+            i if Some(i) == active.stats_index => self.shared.stats.lock().unwrap().receive(),
             _ => {}
         }
     }
@@ -405,6 +523,11 @@ impl VirtioDevice for Balloon {
         // every page its own.
         self.active = None;
         *self.shared.interrupt.lock().unwrap() = None;
+        {
+            let mut stats = self.shared.stats.lock().unwrap();
+            stats.queue = None;
+            stats.held = None;
+        }
         self.shared.active.store(false, Ordering::Release);
         self.shared.reporting.store(false, Ordering::Release);
         self.shared.actual.store(0, Ordering::Release);
@@ -418,7 +541,7 @@ mod tests {
     use super::*;
     use crate_core::irq::{IrqLine, LevelRecorder};
 
-    /// Three queues in the test RAM, a page apart each.
+    /// Four queues in the test RAM, a page apart each.
     fn queue_config(n: u64) -> QueueConfig {
         QueueConfig {
             size: 8,
@@ -442,13 +565,13 @@ mod tests {
         let irq = Arc::new(LevelRecorder::default());
         dev.activate(Activation {
             memory: memory.clone(),
-            queues: (0..3)
+            queues: (0..4)
                 .map(|n| Queue::new(memory.clone(), queue_config(n)))
                 .collect(),
             interrupt: Interrupt::new(IrqLine::new(irq.clone(), 0)),
             features,
         });
-        let drivers = (0..3)
+        let drivers = (0..4)
             .map(|n| Driver::at(memory.clone(), queue_config(n)))
             .collect();
         Rig {
@@ -472,16 +595,16 @@ mod tests {
     }
 
     #[test]
-    fn offers_reporting_and_oom_deflate_only() {
+    fn offers_stats_reporting_and_oom_deflate() {
         let dev = Balloon::new(1 << 30);
         assert_eq!(dev.device_id(), 5);
         assert_eq!(
             dev.features(),
-            F_VERSION_1 | F_DEFLATE_ON_OOM | F_REPORTING,
-            "no MUST_TELL_HOST, stats, hinting or poison"
+            F_VERSION_1 | F_STATS_VQ | F_DEFLATE_ON_OOM | F_REPORTING,
+            "no MUST_TELL_HOST, hinting or poison"
         );
-        assert_eq!(dev.queue_max_sizes().len(), 3);
-        assert!(dev.queue_max_sizes()[2] >= 32, "Linux wants 32 on reportq");
+        assert_eq!(dev.queue_max_sizes().len(), 4);
+        assert!(dev.queue_max_sizes()[3] >= 32, "Linux wants 32 on reportq");
     }
 
     #[test]
@@ -514,7 +637,7 @@ mod tests {
         r.memory.fill(POOL, 0x4_0000, 0xee).unwrap();
         let free = POOL + 0x1_0000;
         r.drivers[2].offer(&[(free, 0x8000, true), (POOL + 0x3_0000, 0x1000, true)]);
-        r.dev.notify(REPORTING);
+        r.dev.notify(2);
         assert_eq!(r.drivers[2].take_used(), Some((0, 0)));
         assert_eq!(r.memory.read_u32(free).unwrap(), 0);
         assert_eq!(r.memory.read_u32(free + 0x7ffc).unwrap(), 0);
@@ -538,7 +661,7 @@ mod tests {
             (POOL + 0x800, 0x1000, true),        // no whole page in it
             (POOL + 0x2000, u32::MAX, true),     // far too long
         ]);
-        r.dev.notify(REPORTING);
+        r.dev.notify(2);
         assert_eq!(r.drivers[2].take_used(), Some((0, 0)), "still completed");
         assert_eq!(r.dev.control().stats().released_bytes, 0);
         assert_eq!(r.dev.control().stats().reported_bytes, 0x1000);
@@ -552,7 +675,7 @@ mod tests {
         let mut r = rig(F_VERSION_1);
         r.memory.fill(POOL, 0x1000, 0xee).unwrap();
         r.drivers[2].offer(&[(POOL, 0x1000, true)]);
-        r.dev.notify(REPORTING);
+        r.dev.notify(2);
         assert_eq!(r.drivers[2].take_used(), None);
         assert_eq!(r.memory.read_u32(POOL).unwrap(), 0xeeee_eeee);
         assert!(!r.dev.control().stats().reporting);
@@ -625,7 +748,66 @@ mod tests {
         let stats = r.dev.control().stats();
         assert!(!stats.active && !stats.reporting);
         assert_eq!(stats.actual_pages, 0);
-        r.dev.notify(REPORTING);
+        r.dev.notify(2);
         r.dev.control().set_target(4096);
+    }
+
+    fn stat(tag: u16, value: u64) -> [u8; 10] {
+        let mut e = [0; 10];
+        e[..2].copy_from_slice(&tag.to_le_bytes());
+        e[2..].copy_from_slice(&value.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn stats_come_in_and_go_back_when_asked_for() {
+        let all = F_VERSION_1 | F_STATS_VQ | F_REPORTING;
+        let mut r = rig(all);
+        let control = r.dev.control();
+        let buf = POOL + 0x3_0000;
+        let mut bytes = Vec::new();
+        for (tag, value) in [
+            (S_MEMFREE, 100 << 20),
+            (S_MEMTOT, 2 << 30),
+            (99, 5),
+            (S_AVAIL, 300 << 20),
+            (S_CACHES, 150 << 20),
+        ] {
+            bytes.extend_from_slice(&stat(tag, value));
+        }
+        bytes.extend_from_slice(&[1, 2, 3]); // a stray partial entry
+        r.memory.write(buf, &bytes).unwrap();
+        r.drivers[2].offer(&[(buf, bytes.len() as u32, false)]);
+        r.dev.notify(2);
+        let g = control.stats().guest;
+        assert_eq!(
+            (g.free, g.total, g.available, g.caches, g.updates),
+            (100 << 20, 2 << 30, 300 << 20, 150 << 20, 1)
+        );
+        assert_eq!(r.drivers[2].take_used(), None, "held until asked for");
+        control.request_stats();
+        assert_eq!(r.drivers[2].take_used(), Some((0, 0)));
+        assert!(r.irq.level(0));
+        control.request_stats();
+        assert_eq!(r.drivers[2].take_used(), None, "nothing held");
+
+        // With stats on, reporting is the fourth queue.
+        r.memory.fill(POOL, 0x2000, 0xee).unwrap();
+        r.drivers[3].offer(&[(POOL, 0x2000, true)]);
+        r.dev.notify(3);
+        assert_eq!(r.drivers[3].take_used(), Some((0, 0)));
+        assert_eq!(r.memory.read_u32(POOL).unwrap(), 0);
+        assert_eq!(control.stats().reported_bytes, 0x2000);
+    }
+
+    #[test]
+    fn a_stats_buffer_outside_ram_is_held_but_read_as_nothing() {
+        let mut r = rig(F_VERSION_1 | F_STATS_VQ);
+        r.drivers[2].offer(&[(0x1000, 40, false)]);
+        r.dev.notify(2);
+        let control = r.dev.control();
+        assert_eq!(control.stats().guest, GuestMemoryStats::default());
+        control.request_stats();
+        assert_eq!(r.drivers[2].take_used(), Some((0, 0)));
     }
 }

@@ -416,8 +416,17 @@ typedef struct crate_balloon_stats {
     uint64_t actual_bytes;   /* the guest says it has given */
     uint64_t reported_bytes; /* reported free, all told */
     uint64_t released_bytes; /* host memory released, all told */
+    /* What the guest last said of its memory (0 until it has): its RAM, free
+       memory (which free page reporting has mostly given back already), what
+       it could have without swapping (MemAvailable), and its page cache. */
+    uint64_t guest_total_bytes;
+    uint64_t guest_free_bytes;
+    uint64_t guest_available_bytes;
+    uint64_t guest_cache_bytes;
 } crate_balloon_stats;
 
+/* The balloon's counters and the guest's last memory statistics; asks the
+   guest for fresh statistics for the next call (Linux sends them at once). */
 crate_status crate_machine_balloon_stats(const crate_machine *machine, crate_balloon_stats *stats);
 
 /* Kills the machine if it is running, then frees it. Called from one of the

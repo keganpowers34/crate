@@ -29,7 +29,7 @@ use crate_core::window::HostWindow;
 use crate_core::{Error, Result, debug};
 use crate_devices::gicv3::{self, GicV3};
 use crate_devices::virtio::balloon::Balloon;
-pub use crate_devices::virtio::balloon::{BalloonControl, BalloonStats};
+pub use crate_devices::virtio::balloon::{BalloonControl, BalloonStats, GuestMemoryStats};
 use crate_devices::virtio::console::{Console, ConsoleInput};
 use crate_devices::virtio::gpu::{Gpu, GpuConfig, GpuControl};
 use crate_devices::virtio::input::{Input, InputKind, Inputs};

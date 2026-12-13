@@ -540,14 +540,18 @@ fn balloon_thread(
         if now >= next_stats {
             let s = balloon.stats();
             eprintln!(
-                "crate-run: balloon: t={now:.1} active={} reporting={} target={} actual={} reported={} released={} MiB",
+                "crate-run: balloon: t={now:.1} active={} reporting={} target={} actual={} reported={} released={} MiB; guest free={} avail={} cache={} MiB",
                 s.active,
                 s.reporting,
                 (s.target_pages as u64) >> 8,
                 (s.actual_pages as u64) >> 8,
                 s.reported_bytes >> 20,
-                s.released_bytes >> 20
+                s.released_bytes >> 20,
+                s.guest.free >> 20,
+                s.guest.available >> 20,
+                s.guest.caches >> 20
             );
+            balloon.request_stats();
             next_stats += every.unwrap_or(f64::INFINITY);
         }
         let wake = targets.peek().map_or(next_stats, |t| t.1.min(next_stats));
