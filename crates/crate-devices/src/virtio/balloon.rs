@@ -488,6 +488,9 @@ impl VirtioDevice for Balloon {
             let mut stats = self.shared.stats.lock().unwrap();
             stats.queue = stats_queue.map(|(_, q)| (q, activation.interrupt.clone()));
             stats.held = None;
+            // Linux posts its first stats buffer and kicks during probe,
+            // before DRIVER_OK, when the transport has no device to tell.
+            stats.receive();
         }
         *self.shared.interrupt.lock().unwrap() = Some(activation.interrupt.clone());
         self.shared.active.store(true, Ordering::Release);
@@ -798,6 +801,26 @@ mod tests {
         assert_eq!(r.drivers[3].take_used(), Some((0, 0)));
         assert_eq!(r.memory.read_u32(POOL).unwrap(), 0);
         assert_eq!(control.stats().reported_bytes, 0x2000);
+    }
+
+    #[test]
+    fn a_stats_buffer_posted_before_driver_ok_is_read_at_activation() {
+        let memory = memory();
+        let all = F_VERSION_1 | F_STATS_VQ | F_REPORTING;
+        let mut driver = Driver::at(memory.clone(), queue_config(2));
+        memory.write(POOL, &stat(S_MEMFREE, 7 << 20)).unwrap();
+        driver.offer(&[(POOL, 10, false)]);
+        let mut dev = Balloon::new(0x10_0000);
+        dev.activate(Activation {
+            memory: memory.clone(),
+            queues: (0..4)
+                .map(|n| Queue::new(memory.clone(), queue_config(n)))
+                .collect(),
+            interrupt: Interrupt::new(IrqLine::new(Arc::new(LevelRecorder::default()), 0)),
+            features: all,
+        });
+        assert_eq!(dev.control().stats().guest.free, 7 << 20);
+        assert_eq!(dev.control().stats().guest.updates, 1);
     }
 
     #[test]
