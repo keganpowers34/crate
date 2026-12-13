@@ -252,20 +252,30 @@ impl State {
     /// `cpu`, ignoring its priority mask and running priority. Ties go to the
     /// lower INTID.
     fn highest_pending(&self, cpu: usize, group: Group) -> Option<(usize, u8)> {
-        if !self.group_enabled(cpu, group) {
-            return None;
+        self.highest_pending_both(cpu)[group as usize]
+    }
+
+    /// `highest_pending` of group 0 and of group 1, from one search.
+    fn highest_pending_both(&self, cpu: usize) -> [Option<(usize, u8)>; 2] {
+        let enabled = [
+            self.group_enabled(cpu, Group::G0),
+            self.group_enabled(cpu, Group::G1),
+        ];
+        let mut best: [Option<(usize, u8)>; 2] = [None, None];
+        if enabled == [false, false] {
+            return best;
         }
-        let wanted = group == Group::G1;
-        let candidate =
-            |irq: &Irq| irq.enabled && irq.pending() && !irq.active && irq.group1 == wanted;
-        let mut best: Option<(usize, u8)> = None;
+        let candidate = |irq: &Irq| irq.enabled && irq.pending() && !irq.active;
         let mut consider = |intid: usize, irq: &Irq| {
-            if candidate(irq) && best.is_none_or(|(_, p)| irq.priority < p) {
-                best = Some((intid, irq.priority));
+            let g = irq.group1 as usize;
+            if enabled[g] && best[g].is_none_or(|(_, p)| irq.priority < p) {
+                best[g] = Some((intid, irq.priority));
             }
         };
         for (intid, irq) in self.cpus[cpu].private.iter().enumerate() {
-            consider(intid, irq);
+            if candidate(irq) {
+                consider(intid, irq);
+            }
         }
         if self.spis.maybe_pending.get() {
             let mut any = false;
@@ -282,10 +292,10 @@ impl State {
         best
     }
 
-    /// Whether `group`'s signal into `cpu` is asserted: something pending of
+    /// Whether `cpu` signals an interrupt found pending at `priority`: one of
     /// higher priority than both the mask and the running priority.
-    fn signalled(&self, cpu: usize, group: Group) -> bool {
-        match self.highest_pending(cpu, group) {
+    fn beats_mask(&self, cpu: usize, found: Option<(usize, u8)>) -> bool {
+        match found {
             Some((_, priority)) => {
                 let c = &self.cpus[cpu];
                 priority < c.pmr && (priority as u16) < c.running_priority()
@@ -294,11 +304,25 @@ impl State {
         }
     }
 
+    /// Whether `group`'s signal into `cpu` is asserted: something pending of
+    /// higher priority than both the mask and the running priority.
+    fn signalled(&self, cpu: usize, group: Group) -> bool {
+        self.beats_mask(cpu, self.highest_pending(cpu, group))
+    }
+
+    /// `(signalled(G1), signalled(G0))`: the IRQ and FIQ signals, from one
+    /// search.
+    fn signals(&self, cpu: usize) -> (bool, bool) {
+        let [g0, g1] = self.highest_pending_both(cpu);
+        (self.beats_mask(cpu, g1), self.beats_mask(cpu, g0))
+    }
+
     fn acknowledge(&mut self, cpu: usize, group: Group) -> u64 {
-        if !self.signalled(cpu, group) {
+        let found = self.highest_pending(cpu, group);
+        if !self.beats_mask(cpu, found) {
             return SPURIOUS;
         }
-        let Some((intid, priority)) = self.highest_pending(cpu, group) else {
+        let Some((intid, priority)) = found else {
             return SPURIOUS;
         };
         let irq = self
@@ -416,7 +440,10 @@ impl GicV3 {
             let wake: Vec<usize> = cpus
                 .iter()
                 .copied()
-                .filter(|&c| state.signalled(c, Group::G1) || state.signalled(c, Group::G0))
+                .filter(|&c| {
+                    let (irq, fiq) = state.signals(c);
+                    irq || fiq
+                })
                 .collect();
             (result, wake)
         };
@@ -726,8 +753,7 @@ impl CpuInterrupts for GicV3 {
     }
 
     fn pending(&self, cpu: usize) -> (bool, bool) {
-        let state = self.state.lock().unwrap();
-        (state.signalled(cpu, Group::G1), state.signalled(cpu, Group::G0))
+        self.state.lock().unwrap().signals(cpu)
     }
 
     fn read_sysreg(&self, cpu: usize, reg: SysReg) -> Option<u64> {
@@ -1179,6 +1205,86 @@ mod tests {
         gic.write_sysreg(0, ICC_PMR_EL1, 0);
         check(&gic);
         assert_eq!(gic.pending(0), (false, false));
+    }
+
+    /// The one search for both groups finds what a search per group (the
+    /// definition) finds, over random interrupt states.
+    #[test]
+    fn one_search_finds_what_a_search_per_group_finds() {
+        fn reference(state: &State, cpu: usize, group: Group) -> Option<(usize, u8)> {
+            if !state.group_enabled(cpu, group) {
+                return None;
+            }
+            let wanted = group == Group::G1;
+            let mut best: Option<(usize, u8)> = None;
+            let total = PRIVATE + state.spis.len();
+            for intid in 0..total {
+                let irq = state.irq(cpu, intid).unwrap();
+                let routed = intid < PRIVATE || state.routed_to(intid - PRIVATE, cpu);
+                if irq.enabled && irq.pending() && !irq.active && irq.group1 == wanted && routed
+                    && best.is_none_or(|(_, p)| irq.priority < p)
+                {
+                    best = Some((intid, irq.priority));
+                }
+            }
+            best
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (gic, _) = gic(3);
+        let mut found = 0;
+        for round in 0..400 {
+            let mut state = gic.state.lock().unwrap();
+            state.ctlr = rand(4) as u32 | CTLR_ARE;
+            let ncpus = state.cpus.len();
+            for c in 0..ncpus {
+                let cpu = &mut state.cpus[c];
+                cpu.igrpen0 = rand(4) != 0;
+                cpu.igrpen1 = rand(4) != 0;
+                cpu.pmr = (rand(32) as u8) << 3;
+                cpu.ap = [rand(2) as u32 * (1 << rand(32)), rand(2) as u32 * (1 << rand(32))];
+            }
+            // Sparse: a few interesting interrupts, the rest idle.
+            let total = PRIVATE + state.spis.len();
+            for c in 0..ncpus {
+                for intid in 0..PRIVATE {
+                    state.cpus[c].private[intid] = Irq { edge: intid < 16, ..Irq::default() };
+                }
+            }
+            for spi in 0..state.spis.len() {
+                *state.spis.get_mut(spi).unwrap() = Irq::default();
+                state.routes[spi] = if rand(4) == 0 { IROUTER_IRM } else { rand(ncpus as u64) };
+            }
+            for _ in 0..rand(12) {
+                let c = rand(ncpus as u64) as usize;
+                let intid = rand(total as u64) as usize;
+                let irq = state.irq_mut(c, intid).unwrap();
+                irq.enabled = rand(5) != 0;
+                irq.latch = rand(2) != 0;
+                irq.level = rand(2) != 0;
+                irq.active = rand(4) == 0;
+                irq.group1 = rand(3) != 0;
+                irq.priority = (rand(8) as u8) << 5; // ties are likely
+            }
+            if rand(3) == 0 {
+                state.spis.maybe_pending.set(true);
+            }
+            for c in 0..ncpus {
+                let want = [reference(&state, c, Group::G0), reference(&state, c, Group::G1)];
+                found += want.iter().filter(|w| w.is_some()).count();
+                assert_eq!(state.highest_pending_both(c), want, "round {round} cpu {c}");
+                assert_eq!(state.highest_pending(c, Group::G0), want[0]);
+                assert_eq!(state.highest_pending(c, Group::G1), want[1]);
+                let signalled = |g: Group| state.beats_mask(c, want[g as usize]);
+                assert_eq!(state.signals(c), (signalled(Group::G1), signalled(Group::G0)));
+            }
+        }
+        assert!(found > 200, "the states exercise the search: {found}");
     }
 
     #[test]
