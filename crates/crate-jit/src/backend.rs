@@ -2179,7 +2179,14 @@ impl crate_core::board::CpuBackend for Jit {
         // The CPUs share the work of translating the same guest code (see
         // `cache::Templates`), unless `CRATE_JIT_NO_SHARE=1`.
         if count > 1 && std::env::var_os("CRATE_JIT_NO_SHARE").is_none_or(|v| v == "0") {
-            let templates = crate::cache::Templates::new(count);
+            // `CRATE_JIT_TEMPLATE_MB` sets their memory budget (for tuning).
+            let templates = match std::env::var("CRATE_JIT_TEMPLATE_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                Some(mb) => crate::cache::Templates::with_budget(count, mb << 20),
+                None => crate::cache::Templates::new(count),
+            };
             for cache in &mut caches {
                 cache.share(templates.clone());
             }

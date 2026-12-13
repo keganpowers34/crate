@@ -143,6 +143,8 @@ pub struct Templates {
     store: Mutex<Store>,
     /// How many CPUs may take a template; it goes once the others all have.
     cpus: usize,
+    /// The most memory the templates take (`MAX_TEMPLATE_BYTES`).
+    budget: usize,
     /// Templates used, and translations made, while sharing.
     pub hits: AtomicU64,
     pub made: AtomicU64,
@@ -153,24 +155,42 @@ pub struct Templates {
     pub cleared: AtomicU64,
 }
 
+/// The templates in two generations: new ones go into the young map, and
+/// when it fills half the budget the old map is dropped and the young one
+/// becomes old. So the templates made most recently, which the other CPUs
+/// are likeliest still to want, survive the cap.
 #[derive(Default)]
 struct Store {
-    map: FastMap<TemplateKey, (Arc<Template>, usize)>,
-    /// The memory the templates take, about, and the most they took.
-    bytes: usize,
+    maps: [FastMap<TemplateKey, (Arc<Template>, usize)>; 2],
+    /// The memory each generation's templates take, about, and the most
+    /// both took.
+    bytes: [usize; 2],
     peak: usize,
 }
 
 impl Store {
-    fn remove(&mut self, k: &TemplateKey) {
-        if let Some((t, _)) = self.map.remove(k) {
-            self.bytes -= t.bytes();
+    fn remove(&mut self, k: &TemplateKey) -> bool {
+        for g in 0..2 {
+            if let Some((t, _)) = self.maps[g].remove(k) {
+                self.bytes[g] -= t.bytes();
+                return true;
+            }
         }
+        false
+    }
+
+    fn get_mut(&mut self, k: &TemplateKey) -> Option<&mut (Arc<Template>, usize)> {
+        let [young, old] = &mut self.maps;
+        young.get_mut(k).or_else(|| old.get_mut(k))
+    }
+
+    fn len(&self) -> usize {
+        self.maps[0].len() + self.maps[1].len()
     }
 }
 
-/// The most memory templates take: beyond it they are all dropped. Code
-/// that one CPU alone runs leaves its templates here until then.
+/// The most memory templates take. Code that one CPU alone runs leaves its
+/// templates here until their generation goes.
 const MAX_TEMPLATE_BYTES: usize = 8 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,9 +261,14 @@ fn same_words(a: &[u32], b: &[u32]) -> bool {
 
 impl Templates {
     pub fn new(cpus: usize) -> Arc<Self> {
+        Self::with_budget(cpus, MAX_TEMPLATE_BYTES)
+    }
+
+    pub fn with_budget(cpus: usize, budget: usize) -> Arc<Self> {
         Arc::new(Templates {
             store: Mutex::new(Store::default()),
             cpus,
+            budget,
             hits: AtomicU64::new(0),
             made: AtomicU64::new(0),
             stale: AtomicU64::new(0),
@@ -264,7 +289,7 @@ impl Templates {
     /// prefix of them) for the same stub layout, counting the use.
     fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 12]) -> Option<Arc<Template>> {
         let mut store = self.store.lock().unwrap();
-        let (t, uses) = store.map.get_mut(&k)?;
+        let (t, uses) = store.get_mut(&k)?;
         let guest = t.guest();
         let fits = guest.len() <= words.len()
             && same_words(guest, &words[..guest.len()])
@@ -287,29 +312,28 @@ impl Templates {
     fn put(&self, k: TemplateKey, t: Template) {
         let bytes = t.bytes();
         let mut store = self.store.lock().unwrap();
-        if store.bytes + bytes > MAX_TEMPLATE_BYTES {
-            self.cleared.fetch_add(1, Ordering::Relaxed);
-            store.map.clear();
-            store.bytes = 0;
-        }
-        if store.map.contains_key(&k) {
+        if store.remove(&k) {
             self.replaced.fetch_add(1, Ordering::Relaxed);
-            store.remove(&k);
         }
-        store.bytes += bytes;
-        store.peak = store.peak.max(store.bytes);
-        store.map.insert(k, (Arc::new(t), 0));
+        if store.bytes[0] + bytes > self.budget / 2 {
+            self.cleared.fetch_add(1, Ordering::Relaxed);
+            store.maps[1] = std::mem::take(&mut store.maps[0]);
+            store.bytes[1] = std::mem::take(&mut store.bytes[0]);
+        }
+        store.bytes[0] += bytes;
+        store.peak = store.peak.max(store.bytes[0] + store.bytes[1]);
+        store.maps[0].insert(k, (Arc::new(t), 0));
     }
 
     /// How many templates are kept.
     pub fn len(&self) -> usize {
-        self.store.lock().unwrap().map.len()
+        self.store.lock().unwrap().len()
     }
 
     /// The memory the templates take now, and the most they took.
     pub fn bytes(&self) -> (usize, usize) {
         let store = self.store.lock().unwrap();
-        (store.bytes, store.peak)
+        (store.bytes[0] + store.bytes[1], store.peak)
     }
 }
 
@@ -1178,5 +1202,31 @@ mod tests {
         assert_eq!(caches[1].shared_hits, 1);
         assert_eq!(caches[1].epoch(), 1, "the cache was emptied");
         assert_eq!(caches[1].lookup(&key), Some(e));
+    }
+
+    #[test]
+    fn the_newest_templates_outlive_the_budget() {
+        // Room for about four of these templates in each generation.
+        let templates = Templates::with_budget(2, 8 * 1024);
+        let mut make = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        make.share(templates.clone());
+        let key = |i: u64| BlockKey {
+            pa: 0x4000_0000 + (i << 12),
+            mode: 1,
+        };
+        for i in 0..40 {
+            tr(&mut make, key(i), i << 12, &CODE, 0);
+        }
+        let (now, peak) = templates.bytes();
+        assert!(now <= 8 * 1024 && peak <= 8 * 1024, "{now} {peak}");
+        assert!(templates.cleared.load(Ordering::Relaxed) > 0);
+        let mut take = CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        take.share(templates.clone());
+        // The oldest went, the newest are there.
+        tr(&mut take, key(0), 0, &CODE, 1);
+        assert_eq!(take.shared_hits, 0);
+        tr(&mut take, key(39), 39 << 12, &CODE, 1);
+        tr(&mut take, key(38), 38 << 12, &CODE, 1);
+        assert_eq!(take.shared_hits, 2);
     }
 }
