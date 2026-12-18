@@ -42,6 +42,10 @@ jobs:
           if [ "$K" != "vmlinuz" ]; then
             curl -sSfL https://github.com/${{ github.repository }}/releases/download/fastmem-assets/$K.zst -o $K.zst && zstd -q -d --rm $K.zst
           fi
+      - name: fastmem micro-costs
+        run: |
+          cc -O2 -o fmbench ci/ci/fmbench.c && ./fmbench | tee -a $GITHUB_STEP_SUMMARY
+          cat /proc/sys/vm/max_map_count; uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/shmem_enabled || true
       - name: profile
         run: |
           B=src/target/release/crate-run
