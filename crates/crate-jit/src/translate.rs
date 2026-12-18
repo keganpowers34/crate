@@ -364,6 +364,13 @@ fn inline_jc_at(el: u32) -> bool {
     mode == 2 || mode == 1 && el == 0
 }
 
+/// Whether a conditional branch back to its block's start goes straight there
+/// (`Block::emit_self_loop`; `CRATE_JIT_SELF_LOOP=0`: no).
+fn self_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_SELF_LOOP").map_or(true, |v| v != "0"))
+}
+
 /// Whether EL0 BR and BLR remember their first target (`Block::emit_ind_chain`;
 /// `CRATE_JIT_IND_CHAIN=0`: no).
 fn ind_chain() -> bool {
@@ -645,6 +652,8 @@ pub struct Block {
     /// jump-cache lookups' conditional branches (which reach 1 MiB): each
     /// stub's address and the label of the branch there.
     far: Vec<(u64, u32, Label)>,
+    /// The block's first word, its entry (see `emit_self_loop`).
+    entry: Label,
 }
 
 /// The memory a translation works in, kept from one to the next by a code
@@ -700,6 +709,8 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
         dead = (dead & !(reads | writes)) | (writes & !reads);
     }
     t.ops = ops;
+    t.entry = t.asm.label();
+    t.asm.bind(t.entry);
     let mut next = pc;
     for i in 0..t.ops.len() {
         let (op, word, at) = t.ops[i];
@@ -770,6 +781,7 @@ impl Block {
             member: spare.member,
             ops: spare.ops,
             far: Vec::new(),
+            entry: Label::default(),
         }
     }
 
@@ -2399,6 +2411,9 @@ impl Block {
     /// place (as for any exit), then the branch to a tail after the block's
     /// code, which goes to the target; the code after the branch follows.
     fn emit_cond_branch_past(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) {
+        if self.emit_self_loop(word, kind, taken, pc) {
+            return;
+        }
         let tail = self.asm.label();
         let at = self.cond_branch_to(word, kind, tail);
         self.cond_tails.push((tail, taken, pc, at));
@@ -2445,6 +2460,61 @@ impl Block {
             }
         }
         self.terminated = true;
+    }
+
+    /// A conditional branch back to the block's own start (a loop of one
+    /// block): the exit-request test first, then the guest's branch straight
+    /// to the block's entry, so a turn of the loop costs the test and the
+    /// branch (it was the branch to a tail, the test and a chained B there).
+    /// On a request the CPU leaves at the branch itself, which runs again
+    /// from the dispatcher. Returns false (nothing emitted) for any other
+    /// branch. `CRATE_JIT_SELF_LOOP=0`: off.
+    fn emit_self_loop(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) -> bool {
+        if !self.ctx.fast_paths() || !self_loop() || taken != self.start || taken & 3 != 0 {
+            return false;
+        }
+        if self.asm.is_cold() || self.copying {
+            return false;
+        }
+        let near = self.asm.here() + 64 < 30 * 1024;
+        if matches!(kind, CondKind::Tbz { .. } | CondKind::Tbnz { .. }) && !near {
+            return false;
+        }
+        let rt = match kind {
+            CondKind::Cbz { rt, .. }
+            | CondKind::Cbnz { rt, .. }
+            | CondKind::Tbz { rt, .. }
+            | CondKind::Tbnz { rt, .. } => rt,
+            CondKind::Cond => 31,
+        };
+        // A scratch register for the test: one of X15..X17 that is not the
+        // branch's operand nor a group's host base, which the code after the
+        // branch (the way it falls through) still uses.
+        let avoid = 1 << rt | self.pinned;
+        if rt == 18 || [17, 16, 15].iter().all(|&c| avoid & 1 << c != 0) {
+            return false;
+        }
+        self.need(rt, true, false);
+        self.sync();
+        let c = self.temp(1 << rt).expect("checked above");
+        let exit = self.asm.label();
+        self.asm.emit(ldr_imm(2, c, SP, offsets::EXIT_REQUEST));
+        self.asm.cbnz(false, c, exit);
+        let entry = self.entry;
+        match kind {
+            CondKind::Cond => self.asm.b_cond(word & 0xf, entry),
+            CondKind::Cbz { sf, .. } => self.asm.cbz(sf, rt, entry),
+            CondKind::Cbnz { sf, .. } => self.asm.cbnz(sf, rt, entry),
+            CondKind::Tbz { bit, .. } => self.asm.tbz(rt, bit, entry),
+            CondKind::Tbnz { bit, .. } => self.asm.tbnz(rt, bit, entry),
+        }
+        let (terminated, cache) = (self.terminated, self.cache);
+        self.asm.set_cold(true);
+        self.asm.bind(exit);
+        self.exit(Exit::Branch as u32, Next::Const(pc), ExitInfo::default());
+        self.asm.set_cold(false);
+        (self.terminated, self.cache) = (terminated, cache);
+        true
     }
 
     /// Syncs the registers and emits the branch of `kind` to `label`; returns
@@ -2498,6 +2568,11 @@ impl Block {
     }
 
     fn emit_cond_branch(&mut self, word: u32, kind: CondKind, taken: u64, pc: u64) {
+        if self.emit_self_loop(word, kind, taken, pc) {
+            self.goto_const(pc.wrapping_add(4), None, pc);
+            self.terminated = true;
+            return;
+        }
         let taken_label = self.asm.label();
         let rt = match kind {
             CondKind::Cbz { rt, .. }
