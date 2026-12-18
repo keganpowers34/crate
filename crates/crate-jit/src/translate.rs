@@ -371,13 +371,6 @@ fn self_loop() -> bool {
     *ON.get_or_init(|| std::env::var("CRATE_JIT_SELF_LOOP").map_or(true, |v| v != "0"))
 }
 
-/// Whether EL0 BR and BLR remember their first target (`Block::emit_ind_chain`;
-/// `CRATE_JIT_IND_CHAIN=0`: no).
-fn ind_chain() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CRATE_JIT_IND_CHAIN").map_or(true, |v| v != "0"))
-}
-
 /// `CRATE_JIT_STATS` (set: count jump-cache lookups, as the stubs do).
 fn jit_stats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2220,58 +2213,12 @@ impl Block {
     /// block's own copy, or a branch to the region's for `pc`. Guest
     /// register `rn`, if any, still holds the PC.
     fn jc_jump(&mut self, pc: u64, rn: Option<u32>) {
-        if self.ctx.el == 0
-            && inline_jc_at(0)
-            && ind_chain()
-            && crate::state::kick_key()
-            && self.ctx.guard_slots.is_none()
-        {
-            self.emit_ind_chain(rn);
-        } else if inline_jc_at(self.ctx.el) {
+        if inline_jc_at(self.ctx.el) {
             self.emit_jc_inline(false, rn);
         } else {
             let el = self.ctx.el.min(1) as usize;
             self.asm.b_abs(self.ctx.stubs.jc_for(el, pc));
         }
-    }
-
-    /// An EL0 indirect branch (BR, BLR) to the PC in X16 that remembers the
-    /// first target it went to: a guarded chain (see `emit_guarded_chain`)
-    /// whose guard compares the target's key with the one it was patched
-    /// for, and which goes straight to that block. The first time (the
-    /// literal still `NEVER_KEY`) a failed guard takes the chain's lookup,
-    /// which has the dispatcher patch it; once patched, it takes the site's
-    /// own jump-cache lookup instead, so a site with many targets is never
-    /// patched again. Most such sites have one target: python's BLRs went to
-    /// their first target 98% of the time, its BRs 84%. A hit is 8
-    /// instructions, the lookup 11. `CRATE_JIT_IND_CHAIN=0`: the lookup only.
-    ///
-    /// Only for code of one CPU's own (the site's branch and literal are its
-    /// own), and with `state::kick_key`, so the guard also fails on an exit
-    /// request.
-    fn emit_ind_chain(&mut self, rn: Option<u32>) {
-        let fail = self.asm.label();
-        let site = self.asm.label();
-        let record = self.asm.label();
-        let literal = self.asm.value_and_address_literal(NEVER_KEY, site);
-        self.asm.emit(ldr_imm(3, 17, SP, offsets::jc_key(0)));
-        self.asm.emit(eor_reg(true, 17, 17, JUMP_REG, LSL, 0));
-        self.asm.ldr_literal(15, literal);
-        self.asm.emit(emit::sub_reg(true, 17, 17, 15));
-        self.asm.cbnz(true, 17, fail);
-        self.asm.emit(and_imm(true, 15, JUMP_REG, !0xfff));
-        self.asm.emit(str_imm(3, 15, SP, offsets::PAGE_VA));
-        self.asm.bind(site);
-        self.asm.b(fail);
-        // X15 the literal's key: never patched, or patched for another target.
-        self.asm.bind(fail);
-        self.asm
-            .emit(sub_imm(true, 17, 15, NEVER_KEY as u32, false));
-        self.asm.cbz(true, 17, record);
-        self.emit_jc_inline(false, rn);
-        self.asm.bind(record);
-        self.asm.adr(15, literal);
-        self.asm.b_abs(self.ctx.stubs.jc_chain[0]);
     }
 
     /// The block's own copy of the jump-cache lookup (`emit::jc_lookup`) of
