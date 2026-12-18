@@ -127,6 +127,28 @@ pub struct MemfdRam {
     len: usize,
     page: usize,
     fd: i32,
+    /// The mapping asked for transparent huge pages (`shmem_thp`): images
+    /// are then copied in through it (2 MiB faults), not written to the
+    /// file (4 KiB pages).
+    huge: bool,
+}
+
+/// Whether shared memory may get transparent huge pages where asked for
+/// (`MADV_HUGEPAGE`): Linux's `shmem_enabled` is not `never`/`deny`.
+/// `CRATE_RAM_THP=0` turns the request off.
+#[cfg(target_os = "linux")]
+fn shmem_thp() -> bool {
+    if std::env::var("CRATE_RAM_THP").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+        .ok()
+        .and_then(|s| {
+            let a = s.find('[')?;
+            let b = s[a..].find(']')?;
+            Some(!matches!(&s[a + 1..a + b], "never" | "deny"))
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -176,11 +198,18 @@ impl MemfdRam {
             unsafe { libc::close(fd) };
             return Err(err("mmap"));
         }
+        // Huge pages where the host gives shared memory them: a guest's
+        // first touch of RAM then faults once per 2 MiB, as anonymous memory
+        // with THP does, not once per 4 KiB page (most of fastmem's boot
+        // cost). The fastmem windows map 4 KiB pieces of the file as before.
+        // SAFETY: our own mapping.
+        let huge = shmem_thp() && unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) } == 0;
         Ok(MemfdRam {
             ptr: ptr.cast(),
             len,
             page,
             fd,
+            huge,
         })
     }
 }
@@ -231,6 +260,9 @@ unsafe impl RamBlock for MemfdRam {
         Some((self.fd, 0))
     }
     fn load(&self, offset: usize, data: &[u8]) -> bool {
+        if self.huge && !std::env::var("CRATE_RAM_PWRITE").is_ok_and(|v| v == "1") {
+            return false; // copied through the (huge) mapping
+        }
         if offset
             .checked_add(data.len())
             .is_none_or(|end| end > self.len)
