@@ -1,0 +1,62 @@
+name: arm-prof
+# Native arm64 perf profile of one crate-run boot (GitHub ARM runner).
+# gh workflow run arm-prof.yml -R keganpowers34/crate -f ref=kegan-pcache -f initrd=pcache-initrd.cpio -f wl=pyimp1
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "branch/commit", default: "kegan8" }
+      initrd: { description: "initrd asset", default: "pcache-initrd.cpio" }
+      wl: { description: "wl= value", default: "boot" }
+      cpus: { description: "guest vCPUs", default: "1" }
+      env: { description: "extra env for crate-run, space-separated VAR=VALUE", default: "" }
+      pcache: { description: "off | first | warm (seeded by one run of the same wl)", default: "off" }
+
+jobs:
+  prof:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          sudo sysctl -w kernel.kptr_restrict=0 || true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: |
+          git clone -q https://github.com/${{ github.repository }} src && git -C src checkout -q "${{ inputs.ref }}"
+          git -C src log -1 --format='%h %s' | tee -a $GITHUB_STEP_SUMMARY
+          mkdir -p slirpstub && cc -O2 -fPIC -c ci/ci/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
+          export SLIRP_LIB_DIR=$PWD/slirpstub
+          (cd src && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build -q --release -p crate-run)
+      - name: assets
+        run: |
+          mkdir assets && cd assets
+          base=https://github.com/${{ github.repository }}/releases/download/bench-assets
+          curl -sSfLO $base/vmlinuz -O $base/${{ inputs.initrd }}.zst
+          zstd -q -d --rm *.zst
+      - name: profile
+        run: |
+          B=src/target/release/crate-run
+          A=(--backend jit --kernel assets/vmlinuz --initrd assets/${{ inputs.initrd }} --cmdline "console=ttyAMA0 rdinit=/init quiet wl=${{ inputs.wl }}" --cpus ${{ inputs.cpus }} --memory 1024)
+          export CRATE_JIT_SINGLE_MAP=1 ${{ inputs.env }}
+          case "${{ inputs.pcache }}" in
+            first) export CRATE_JIT_PCACHE_PATH=$PWD/pc.bin ;;
+            warm) export CRATE_JIT_PCACHE_PATH=$PWD/pc.bin; $B "${A[@]}" < /dev/null > /dev/null 2>&1; ls -la pc.bin ;;
+          esac
+          [ "${{ inputs.pcache }}" = warm ] && cp pc.bin pc.seed
+          for i in 1 2 3; do
+            [ "${{ inputs.pcache }}" = first ] && rm -f pc.bin
+            [ "${{ inputs.pcache }}" = warm ] && cp pc.seed pc.bin
+            perf stat -x, -e instructions:u,cycles:u,task-clock -o s$i.txt $B "${A[@]}" < /dev/null > out.txt 2>&1
+            grep -v '^#' s$i.txt | tee -a $GITHUB_STEP_SUMMARY
+          done
+          [ "${{ inputs.pcache }}" = first ] && rm -f pc.bin
+          [ "${{ inputs.pcache }}" = warm ] && cp pc.seed pc.bin
+          perf record -q -F 25000 -o p.data $B "${A[@]}" < /dev/null > out.txt 2>&1 || true
+          grep -a BENCH out.txt | head
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          perf report -i p.data --stdio --no-children --sort sym --percent-limit 0.3 2>/dev/null | grep -v '^#' | grep -v '^$' | head -90 | tee -a $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
