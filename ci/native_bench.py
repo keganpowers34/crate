@@ -5,8 +5,14 @@ with `perf stat` (instructions:u, cycles:u, task-clock) when the runner exposes 
 
 Usage: native_bench.py --bin TAG=PATH [--bin ..] --initrd NAME --wl boot --wl gz1 --wl gz2 -n 5
        [--cpus 1] [--mem 1024] [--env TAG=VAR=VALUE] [--out results.json]
-Runs are interleaved (round-robin over bins) so drift hits every binary alike; one at a time."""
-import argparse, json, os, re, shutil, statistics, subprocess, time
+Runs are interleaved (round-robin over bins) so drift hits every binary alike; one at a time.
+
+Persistent translation cache (kegan-pcache): `--env TAG=PCACHE_WARM=1` (a directive for this script,
+not passed to crate-run) splits TAG into three columns: TAG (no cache path: off), TAG~first (a fresh,
+empty cache file: the first run with the cache on) and TAG~warm (the cache file made by one untimed
+seeding run of the same workload just before, as when the program ran in the previous session).
+`--env TAG=PCACHE_SEED=boot` seeds TAG~warm with that workload instead (e.g. only the boot cached)."""
+import argparse, json, os, re, shutil, statistics, subprocess, tempfile, time
 
 A = os.environ.get("ASSETS", "assets")
 
@@ -70,6 +76,16 @@ def main():
         tag, kv = s.split("=", 1)
         k, v = kv.split("=", 1)
         envs.setdefault(tag, {})[k] = v
+    # PCACHE_WARM: TAG -> TAG, TAG~first, TAG~warm (see the docstring).
+    pmode = {}
+    for tag in list(bins):
+        if envs.get(tag, {}).pop("PCACHE_WARM", "0") not in ("0", ""):
+            seed = envs[tag].pop("PCACHE_SEED", "")
+            for v in ("first", "warm"):
+                t = f"{tag}~{v}"
+                bins[t] = bins[tag]
+                envs[t] = dict(envs[tag])
+                pmode[t] = (v, seed)
     use_perf = perf_ok()
     print(f"perf counters: {'yes' if use_perf else 'NO (wall/cpu time only)'}", flush=True)
     rows = []
@@ -77,7 +93,18 @@ def main():
         for wl in a.wl:
             for tag, path in bins.items():
                 env = dict({"CRATE_JIT_SINGLE_MAP": "1"}, **envs.get(tag, {}))
+                work = None
+                if tag in pmode:
+                    work = tempfile.mkdtemp()
+                    env["CRATE_JIT_PCACHE_PATH"] = f"{work}/cache.bin"
+                    v, seed = pmode[tag]
+                    if v == "warm":
+                        run_one(path, a.initrd, seed or wl, a.cpus, a.mem, env, False)
                 r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf)
+                if work:
+                    p = f"{work}/cache.bin"
+                    r["cache_bytes"] = os.path.getsize(p) if os.path.exists(p) else 0
+                    shutil.rmtree(work, ignore_errors=True)
                 r.update(tag=tag, wl=wl, i=i, cpus=a.cpus, initrd=a.initrd)
                 rows.append(r)
                 print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cpu_ms", "gsecs")}), flush=True)
