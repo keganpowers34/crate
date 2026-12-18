@@ -1546,8 +1546,8 @@ impl Cpu {
             // one, which keeps processes below a small mmap window (see
             // `fastmem::guest_va_ok`).
             let t0sz = (self.state.mmu.tcr_el1 & 0x3f) as u32;
-            fm.va_ok =
-                crate::fastmem::guest_va_ok(t0sz, on, mmu::ttbr0_page_shift(&self.state.mmu));
+            let ps = mmu::ttbr0_page_shift(&self.state.mmu);
+            fm.va_ok = crate::fastmem::guest_va_ok(t0sz, on, ps) && fm.pages_ok(ps);
             self.state.fm_base = fm.switch(on.then_some(key));
         }
     }
@@ -5056,6 +5056,7 @@ mod fastmem_tests {
         fm.hot_need = 0;
         fm.max_maps = 0;
         fm.max_misses = 0;
+        fm.small_pages = true;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0

@@ -463,6 +463,13 @@ pub(crate) struct Fastmem {
     /// The guest's EL0 range is one the windows serve (see
     /// `Cpu::context_changed`).
     pub va_ok: bool,
+    /// Serve guests whose pages are smaller than a host page (4 KiB pages
+    /// on 16 KiB iOS pages): `CRATE_JIT_FASTMEM_SMALL_PAGES=1`. Off by
+    /// default: measured on the arm64 runner with emulated 16 KiB host pages
+    /// and a 4 KiB-page guest, gzip ran 0.52x and python 0.74x of fastmem
+    /// with matching pages (most host pages hold guest pages that are not
+    /// one physical run, so they fault every time and take the slow path).
+    pub small_pages: bool,
     pub stats: FmStats,
     /// The last fault the handler mapped a page for, so one that repeats
     /// (the mapping did not help) goes to the slow path.
@@ -938,6 +945,7 @@ impl Fastmem {
             regions,
             hshift,
             va_ok: false,
+            small_pages: std::env::var("CRATE_JIT_FASTMEM_SMALL_PAGES").is_ok_and(|v| v == "1"),
             stats: FmStats::default(),
             last_fault: (0, 0),
             contexts: HashMap::default(),
@@ -952,6 +960,26 @@ impl Fastmem {
             samples: HashMap::default(),
             hot: FastSet::default(),
         }))
+    }
+
+    /// Whether a guest with pages of 2^`page_shift` bytes is served (see
+    /// `small_pages`); logged once when not.
+    pub fn pages_ok(&self, page_shift: u32) -> bool {
+        let ok = page_shift >= self.hshift || self.small_pages;
+        if !ok {
+            static TOLD: AtomicBool = AtomicBool::new(false);
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                let msg = format!(
+                    "guest kernel: {} KiB pages, smaller than the host's {} KiB: fastmem stays idle \
+                     (boot the fast-memory kernel, 16 KiB pages)",
+                    (1u64 << page_shift) >> 10,
+                    self.hpage() >> 10
+                );
+                crate_core::info!("fastmem: {msg}");
+                note_status(&msg);
+            }
+        }
+        ok
     }
 
     /// The host page size of the windows.
