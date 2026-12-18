@@ -37,16 +37,21 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: ci }
       - name: deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libslirp-dev pkg-config zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq libslirp-dev pkg-config zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
       - uses: dtolnay/rust-toolchain@stable
       - name: build each ref
         run: |
+          # Ubuntu 24.04's libslirp is 4.7 (no slirp_pollfds_fill_socket); the benches need no guest
+          # network, so link the same no-op stub the rico harness uses.
+          mkdir -p slirpstub && cc -O2 -fPIC -c ci/ci/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
+          export SLIRP_LIB_DIR=$PWD/slirpstub
           mkdir -p bins
           IFS=, read -ra R <<< "${{ inputs.refs }}"
           for ref in "${R[@]}"; do
             rm -rf src && git clone -q https://github.com/${{ github.repository }} src && git -C src checkout -q "$ref"
             echo "$ref = $(git -C src rev-parse --short HEAD) $(git -C src log -1 --format=%s | cut -c1-80)" | tee -a bins/REFS.txt
-            (cd src && cargo build -q --release -p crate-run) && cp src/target/release/crate-run "bins/crate-run-${ref//\//_}"
+            (cd src && cargo build -q --release -p crate-run) || { echo "BUILD FAILED: $ref" | tee -a $GITHUB_STEP_SUMMARY; exit 1; }
+            cp src/target/release/crate-run "bins/crate-run-${ref//\//_}"
             if [ "${{ inputs.tests }}" = "true" ]; then
               (cd src && cargo test --release --no-fail-fast --workspace --exclude crate-hvf --lib --bins -- --skip answers_arp_for_the_host 2>&1 | tail -40 > ../bins/test-lib-${ref//\//_}.txt; echo "lib EXIT ${PIPESTATUS[0]}" >> ../bins/test-lib-${ref//\//_}.txt) || true
               (cd src && ITERS=2000 cargo test --release --no-fail-fast -p crate-jit --test smoke --test translate_speed --test shared_code --test el0_random 2>&1 | tail -40 > ../bins/test-jit-${ref//\//_}.txt; echo "jit EXIT ${PIPESTATUS[0]}" >> ../bins/test-jit-${ref//\//_}.txt) || true
@@ -68,7 +73,7 @@ jobs:
         with: { name: bins, path: bins }
       - name: deps + assets
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libslirp0 zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq libslirp0 zstd
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
           sudo sysctl -w kernel.perf_event_paranoid=-1 || true
           chmod +x bins/crate-run-*
           mkdir assets && cd assets
