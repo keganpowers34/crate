@@ -48,6 +48,9 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
     start = re.search(r"BENCH-START wl=\S* up=(\S+)", out)
     res["up_start"] = float(start.group(1)) if start else None
     res["hashes"] = {b[0]: b[1] for b in benches}
+    # Workloads that print their result (fmstress: out=...): kept, so a
+    # changing hash can be read.
+    res["outs"] = {m[0]: m[1][:300] for m in re.findall(r"BENCH (\S+) hash=\S+ t0=\S+ t1=\S+ out=([^\r\n]*)", out)}
     res["gsecs"] = {b[0]: round(float(b[3]) - float(b[2]), 3) for b in benches}
     res["uptime_end"] = float(end.group(1)) if end else None
     res["ok"] = r.returncode == 0 and end is not None
@@ -109,7 +112,7 @@ def main():
                     shutil.rmtree(work, ignore_errors=True)
                 r.update(tag=tag, wl=wl, i=i, cpus=a.cpus, initrd=a.initrd)
                 rows.append(r)
-                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cpu_ms", "gsecs")}), flush=True)
+                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cpu_ms", "gsecs", "outs")}), flush=True)
     json.dump({"perf": use_perf, "rows": rows}, open(a.out, "w"), indent=1)
 
     key = "insns" if use_perf else "wall"
