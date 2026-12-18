@@ -119,7 +119,8 @@ unsafe impl RamBlock for AnonymousRam {
 /// mapped a second time elsewhere: the JIT's fastmem windows
 /// (`CRATE_JIT_FASTMEM=1`) map a guest page at the guest's virtual address
 /// within a window. Pages a balloon reports free are punched out of the file
-/// (`MADV_REMOVE`), which every mapping of them then reads as zeros.
+/// (`fallocate` punching a hole), which every mapping of them then reads as
+/// zeros.
 #[cfg(target_os = "linux")]
 pub struct MemfdRam {
     ptr: *mut u8,
@@ -214,8 +215,17 @@ unsafe impl RamBlock for MemfdRam {
         {
             return false;
         }
-        // SAFETY: inside our own mapping; the pages stay mapped (as zeros).
-        unsafe { libc::madvise(self.ptr.add(offset).cast(), len, libc::MADV_REMOVE) == 0 }
+        // Punched out of the file: every mapping of the pages (this one, the
+        // fastmem windows) reads zeros from now on, and the memory is free.
+        // SAFETY: our own descriptor, a range inside the file.
+        unsafe {
+            libc::fallocate(
+                self.fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as libc::off_t,
+                len as libc::off_t,
+            ) == 0
+        }
     }
     fn map_fd(&self) -> Option<(i32, u64)> {
         Some((self.fd, 0))
