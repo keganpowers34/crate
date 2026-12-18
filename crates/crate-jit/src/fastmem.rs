@@ -211,7 +211,7 @@ type FastMap = HashMap<u64, (u64, bool), BuildHasherDefault<FastHasher>>;
 /// How often (ns of its own run time, at the next timer kick) a running
 /// fastmem address space's map rate is checked, and how long it rests from
 /// fastmem when it was too high (doubling each time, halving per good check):
-/// `CRATE_JIT_FASTMEM_CHECK_MS` (default 3) and `CRATE_JIT_FASTMEM_REST_MS`
+/// `CRATE_JIT_FASTMEM_CHECK_MS` (default 8) and `CRATE_JIT_FASTMEM_REST_MS`
 /// (default 20; at most 32 times that).
 fn env_ms(name: &str, default: f64) -> u64 {
     std::env::var(name)
@@ -222,7 +222,7 @@ fn env_ms(name: &str, default: f64) -> u64 {
 
 fn check_ns() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_ms("CRATE_JIT_FASTMEM_CHECK_MS", 3.0))
+    *N.get_or_init(|| env_ms("CRATE_JIT_FASTMEM_CHECK_MS", 8.0))
 }
 
 fn rest_min_ns() -> u64 {
