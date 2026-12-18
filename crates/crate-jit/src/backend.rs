@@ -761,6 +761,10 @@ impl Cpu {
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
+        } else if let Some(dead) = crate::fastmem::dead_window() {
+            // Fastmem code never runs here, but if it did its accesses must
+            // land in a window that is never mapped.
+            cpu.state.fm_base = dead;
         }
         cpu.state.epilogue = epilogue_addr();
         let ptr: *mut Cpu = &mut *cpu;
@@ -831,7 +835,9 @@ impl Cpu {
             // A fastmem fault finds its slow path through `cache_ptr`.
             if self.fm.is_some() {
                 self.cache_ptr = &mut *cache;
-                crate::fastmem::set_current(self);
+                if !crate::fastmem::set_current(self) {
+                    self.fastmem_unavailable();
+                }
             }
             // SAFETY: the state is a stable heap box; the enter trampoline runs
             // the block at `target` and returns the exit code.
@@ -1212,9 +1218,10 @@ impl Cpu {
         // SAFETY: set while translated code runs, which is where we are.
         let slow = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
         let va = fm.va_of(addr);
+        let h = fm.hpage();
         let repeat = fm.last_fault == (pc, addr);
         let debug = self.debug_active();
-        let mut mapped = false;
+        let (mut mapped, mut unmappable) = (false, false);
         if let (Some(va), false, false) = (va, repeat, debug) {
             // SAFETY: `pc` is a word of translated code (found among the
             // cache's fastmem sites).
@@ -1224,30 +1231,19 @@ impl Cpu {
             } else {
                 Access::Read
             };
-            let regs = self.state.mmu;
-            if let Ok(t) = mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) {
-                let fm = self.fm.as_deref_mut().unwrap();
-                mapped = !t.global && fm.map(va, t.pa, t.writable, t.size_shift);
-            }
+            (mapped, unmappable) = self.fm_map_host_page(va, acc);
         }
-        let n = crate::fastmem::around();
+        // Its neighbours the guest's tables already allow, while the walk
+        // of their table is fresh: `around` 4 KiB pieces, whole host pages.
+        let n = (crate::fastmem::around() * 4096 / h).max(1);
         if let (true, Some(va)) = (mapped && n > 1, va) {
-            // Its neighbours the guest's tables already allow, while the
-            // walk of their table is fresh.
-            let regs = self.state.mmu;
-            let first = va & !(n * 4096 - 1);
-            for v in (first..first + n * 4096).step_by(4096) {
-                if v == va & !0xfff || self.fm.as_deref().unwrap().has(v) {
+            let first = va & !(n * h - 1);
+            for v in (first..first + n * h).step_by(h as usize) {
+                if v == va & !(h - 1) || self.fm.as_deref().unwrap().has(v) {
                     continue;
                 }
-                let Ok(t) =
-                    mmu::translate_cached(&self.mem, &regs, 0, v, Access::Read, &mut self.walk)
-                else {
-                    continue;
-                };
-                let fm = self.fm.as_deref_mut().unwrap();
-                if !t.global && fm.map(v, t.pa, t.writable, t.size_shift) {
-                    fm.stats.around_maps += 1;
+                if self.fm_map_host_page(v, Access::Read).0 {
+                    self.fm.as_deref_mut().unwrap().stats.around_maps += 1;
                 }
             }
         }
@@ -1259,9 +1255,62 @@ impl Cpu {
             Some(pc)
         } else {
             fm.stats.redirects += 1;
+            if unmappable {
+                fm.note_unmappable();
+            }
             fm.last_fault = (0, 0);
             Some(slow)
         }
+    }
+
+    /// Maps the host page that holds `va` into the running window if the
+    /// guest's tables allow EL0 the access `acc` at `va` and reads of the
+    /// rest of the host page: returns (mapped, unmappable), the latter when
+    /// the walk allowed the access but the host page cannot be one mapping
+    /// (`fastmem::group`: guest pages smaller than a host page that are not
+    /// one physically contiguous user run).
+    fn fm_map_host_page(&mut self, va: u64, acc: Access) -> (bool, bool) {
+        let regs = self.state.mmu;
+        let Some(h) = self.fm.as_deref().map(|f| f.hpage()) else {
+            return (false, false);
+        };
+        let Ok(t) = mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) else {
+            return (false, false);
+        };
+        if t.global {
+            return (false, false);
+        }
+        if t.size_shift >= h.trailing_zeros() {
+            let fm = self.fm.as_deref_mut().unwrap();
+            return (fm.map(va, t.pa, t.writable, t.size_shift), false);
+        }
+        // Guest pages smaller than the host page: every piece of it.
+        let hva = va & !(h - 1);
+        let k = (h / 4096) as usize;
+        let mut pieces = [None; 16];
+        for (i, piece) in pieces.iter_mut().enumerate().take(k) {
+            let v = hva + i as u64 * 4096;
+            let a = if v == va & !0xfff { acc } else { Access::Read };
+            *piece = mmu::translate_cached(&self.mem, &regs, 0, v, a, &mut self.walk)
+                .ok()
+                .map(|t| (t.pa & !0xfff, t.writable, t.global));
+        }
+        let write = matches!(acc, Access::Write);
+        let fm = self.fm.as_deref_mut().unwrap();
+        let ok = fm.map_group(hva, &pieces[..k], write);
+        (ok, !ok)
+    }
+
+    /// This thread cannot catch this CPU's window faults (no exception
+    /// port): the CPU runs without fastmem from now on, before any fastmem
+    /// code of it ran (`set_current` is asked before translated code first
+    /// runs on a thread). Its base points at the never-mapped dead window
+    /// before its own windows go.
+    fn fastmem_unavailable(&mut self) {
+        if let Some(fm) = self.fm.as_deref() {
+            self.state.fm_base = fm.dead_base();
+        }
+        self.fm = None;
     }
 
     /// Whether the block for code at physical `pa`, run at `el` now, is the
@@ -1493,9 +1542,12 @@ impl Cpu {
         }
         if let Some(fm) = self.fm.as_deref_mut() {
             // A window serves EL0 when the MMU is on and the guest's user
-            // range is at most the window's (T0SZ >= 64 - WIN_BITS).
+            // range fits the window, or is the fast-memory kernel's 36-bit
+            // one, which keeps processes below a small mmap window (see
+            // `fastmem::guest_va_ok`).
             let t0sz = (self.state.mmu.tcr_el1 & 0x3f) as u32;
-            fm.va_ok = t0sz >= 64 - crate::fastmem::WIN_BITS;
+            fm.va_ok =
+                crate::fastmem::guest_va_ok(t0sz, on, mmu::ttbr0_page_shift(&self.state.mmu));
             self.state.fm_base = fm.switch(on.then_some(key));
         }
     }
@@ -1888,8 +1940,8 @@ impl Cpu {
             // Translated code may look blocks up in it (`jc_lookup`); the
             // dispatcher does not touch it meanwhile.
             self.cache_ptr = &mut *cache;
-            if self.fm.is_some() {
-                crate::fastmem::set_current(self);
+            if self.fm.is_some() && !crate::fastmem::set_current(self) {
+                self.fastmem_unavailable();
             }
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             self.state.settle_kick();
@@ -4909,6 +4961,12 @@ mod fastmem_tests {
     }
 
     fn machine() -> (Machine, Tables, Tables) {
+        machine_with(12)
+    }
+
+    /// The test machine, its windows made of host pages of 2^`hshift`
+    /// bytes (14: iOS's 16 KiB pages, emulated on a 4 KiB host).
+    fn machine_with(hshift: u32) -> (Machine, Tables, Tables) {
         let ram = crate_host::ram::MemfdRam::new(0x100_0000).unwrap();
         let block: Arc<dyn RamBlock> = Arc::new(ram);
         let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
@@ -4991,7 +5049,7 @@ mod fastmem_tests {
         t1.block(BLOCK, RAM + 0x40_0000, RW);
         t2.page(D1, RAM + 0x30_0000, RW);
         let mut cpu = Cpu::new(mem.clone());
-        cpu.fm = crate::fastmem::Fastmem::create(&mem);
+        cpu.fm = crate::fastmem::Fastmem::create_with(&mem, hshift);
         // Every address space at once.
         let fm = cpu.fm.as_deref_mut().unwrap();
         fm.after = 0;
@@ -5007,6 +5065,86 @@ mod fastmem_tests {
         let mut m = Machine { cpu, cache, mem };
         m.switch(&t1, 1);
         (m, t1, t2)
+    }
+
+    const Q: u64 = 0x50_0000;
+
+    /// 16 KiB host pages, 4 KiB guest pages: four guest pages that are one
+    /// physically contiguous run become one host mapping; once one of them
+    /// moves (TLBI), the host page is gone and never comes back as a whole.
+    #[test]
+    fn a_16k_host_page_maps_four_contiguous_guest_pages_at_once() {
+        let (mut m, mut t1, _t2) = machine_with(14);
+        for i in 0..4u64 {
+            t1.page(Q + i * 0x1000, RAM + 0x60_0000 + i * 0x1000, RW);
+            m.mem
+                .write_u64(RAM + 0x60_0000 + i * 0x1000, 0x100 + i)
+                .unwrap();
+        }
+        assert_eq!(m.run(0x000, Q, 0), (Stop::Brk(1), 0x100));
+        let first = m.stats();
+        assert_eq!(first.fault_maps, 1, "{first:?}");
+        for i in 1..4u64 {
+            assert_eq!(m.run(0x000, Q + i * 0x1000, 0), (Stop::Brk(1), 0x100 + i));
+        }
+        assert_eq!(
+            m.stats().faults,
+            first.faults,
+            "one host page: no more faults"
+        );
+        assert_eq!(m.run(0x010, Q + 0x2000, 0x77), (Stop::Brk(2), 0x77));
+        assert_eq!(m.mem.read_u64(RAM + 0x60_2008).unwrap(), 0x77);
+        // One piece moves elsewhere: the host page goes, and the run is no
+        // longer contiguous, so every piece takes the slow path, right.
+        t1.page(Q + 0x3000, RAM + 0x70_0000, RW);
+        m.mem.write_u64(RAM + 0x70_0000, 0xabc).unwrap();
+        m.cpu.flush_va(Q + 0x3000, Some(1));
+        assert_eq!(m.run(0x000, Q + 0x3000, 0), (Stop::Brk(1), 0xabc));
+        assert_eq!(m.run(0x000, Q, 0), (Stop::Brk(1), 0x100));
+        let s = m.stats();
+        assert!(s.unmappable >= 1, "{s:?}");
+        assert_eq!(s.fault_maps, first.fault_maps, "never mapped again: {s:?}");
+    }
+
+    /// 16 KiB host pages: scattered guest pages are never one mapping, and a
+    /// run with one read-only page maps read-only for all four; every access
+    /// still sees its own guest page, and the read-only one stays so.
+    #[test]
+    fn a_16k_host_page_of_scattered_or_mixed_guest_pages_is_never_mapped_wrongly() {
+        let (mut m, mut t1, _t2) = machine_with(14);
+        let s0 = Q + 0x1_0000;
+        for (i, p) in [0x3000u64, 0x1000, 0x2000, 0x0000].into_iter().enumerate() {
+            t1.page(s0 + i as u64 * 0x1000, RAM + 0x61_0000 + p, RW);
+            m.mem
+                .write_u64(RAM + 0x61_0000 + p, 0x200 + i as u64)
+                .unwrap();
+        }
+        for i in 0..4u64 {
+            assert_eq!(m.run(0x000, s0 + i * 0x1000, 0), (Stop::Brk(1), 0x200 + i));
+        }
+        let s = m.stats();
+        assert_eq!(s.fault_maps, 0, "{s:?}");
+        assert!(s.unmappable >= 4, "{s:?}");
+        // Mixed: contiguous, the third page read-only.
+        let x0 = Q + 0x2_0000;
+        for i in 0..4u64 {
+            let ap = if i == 2 { RO } else { RW };
+            t1.page(x0 + i * 0x1000, RAM + 0x62_0000 + i * 0x1000, ap);
+            m.mem
+                .write_u64(RAM + 0x62_0000 + i * 0x1000, 0x300 + i)
+                .unwrap();
+        }
+        for i in 0..4u64 {
+            assert_eq!(m.run(0x000, x0 + i * 0x1000, 0), (Stop::Brk(1), 0x300 + i));
+        }
+        assert_eq!(m.stats().fault_maps, 1, "mapped read-only once");
+        // A store to a writable piece: through the slow path, and seen.
+        assert_eq!(m.run(0x0a0, x0, 0x55).0, Stop::Brk(9));
+        assert_eq!(m.mem.read_u64(RAM + 0x62_0000).unwrap(), 0x55);
+        assert_eq!(m.run(0x000, x0, 0), (Stop::Brk(1), 0x55));
+        // The read-only piece: the guest's permission fault, nothing written.
+        assert_eq!(m.run(0x0a0, x0 + 0x2000, 0x66).0, Stop::Exception);
+        assert_eq!(m.mem.read_u64(RAM + 0x62_2000).unwrap(), 0x302);
     }
 
     #[test]

@@ -56,6 +56,12 @@ pub unsafe trait RamBlock: Send + Sync {
     fn map_fd(&self) -> Option<(i32, u64)> {
         None
     }
+    /// A Mach memory entry (a send right naming a memory object, Apple
+    /// systems) whose bytes from the returned offset are this block's, for
+    /// the same use as `map_fd`; `None` for a block that is plain memory.
+    fn mach_entry(&self) -> Option<(u32, u64)> {
+        None
+    }
     /// Writes `data` at `offset` the block's own way, if it has a better one
     /// than a copy through its mapping (a file block writes its file, which
     /// takes no page fault per page). Returns false to have the caller copy.
@@ -151,6 +157,10 @@ impl MemoryRegion {
     /// See `RamBlock::map_fd`.
     pub fn map_fd(&self) -> Option<(i32, u64)> {
         self.block.map_fd()
+    }
+    /// See `RamBlock::mach_entry`.
+    pub fn mach_entry(&self) -> Option<(u32, u64)> {
+        self.block.mach_entry()
     }
     fn contains(&self, addr: u64, len: u64) -> bool {
         addr.wrapping_sub(self.guest_base) < self.len

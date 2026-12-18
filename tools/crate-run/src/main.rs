@@ -443,6 +443,14 @@ fn run(args: Args) -> Result<StopReason> {
         server
     });
 
+    // Fastmem (`CRATE_JIT_FASTMEM=1`, JIT only): set up before the RAM and
+    // CPUs exist, as the app does through crate_config_set_jit_fastmem.
+    let fastmem = matches!(args.backend, Backend::Jit)
+        && crate_jit::fastmem_configure(
+            std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1"),
+            args.cpus,
+            args.memory_mib << 20,
+        );
     let machine = Arc::new(VirtMachine::new(VirtConfig {
         cpus: args.cpus,
         memory: args.memory_mib << 20,
@@ -456,6 +464,7 @@ fn run(args: Args) -> Result<StopReason> {
         displays,
         audio: None,
         balloon: args.balloon,
+        fastmem,
         input: InputConfig {
             keyboard: args.display.is_some(),
             tablet: args.display.is_some(),

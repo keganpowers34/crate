@@ -289,9 +289,123 @@ unsafe impl RamBlock for MemfdRam {
     }
 }
 
+/// Guest RAM as a named Mach memory entry (Apple systems), mapped once here
+/// and, by the JIT's fastmem, a host page at a time into its windows
+/// (`vm_map` of the same object: every mapping shares its pages). Measured
+/// on macOS 15 (x86_64): the object's touched pages count in the task's
+/// footprint like anonymous memory, and `MADV_FREE_REUSABLE` on this mapping
+/// takes them out of it (a window that maps a discarded page reads its old
+/// bytes or zeros, both guest RAM).
+#[cfg(target_vendor = "apple")]
+pub struct MachRam {
+    ptr: *mut u8,
+    len: usize,
+    page: usize,
+    entry: crate_mach::MemEntry,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_vendor = "apple")]
+// SAFETY: as for AnonymousRam.
+unsafe impl Send for MachRam {}
+#[cfg(target_vendor = "apple")]
+// SAFETY: as for AnonymousRam.
+unsafe impl Sync for MachRam {}
+
+#[cfg(target_vendor = "apple")]
+impl MachRam {
+    pub fn new(len: usize) -> Result<Self> {
+        let page = crate_mach::page_size() as usize;
+        let len = len.div_ceil(page) * page;
+        let entry = crate_mach::MemEntry::new(len as u64).map_err(|kr| {
+            Error::NoMemory(format!(
+                "a memory entry for {} MiB of guest RAM: kern_return {kr:#x}",
+                len >> 20
+            ))
+        })?;
+        let at = crate_mach::map_entry(entry.port, 0, len as u64, None, true).map_err(|kr| {
+            Error::NoMemory(format!(
+                "mapping {} MiB of guest RAM (memory entry): kern_return {kr:#x}",
+                len >> 20
+            ))
+        })?;
+        Ok(MachRam {
+            ptr: at as *mut u8,
+            len,
+            page,
+            entry,
+            warned: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for MachRam {
+    fn drop(&mut self) {
+        // The entry's own right goes with `entry`.
+        crate_mach::release(self.ptr as u64, self.len as u64);
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+// SAFETY: the mapping never moves, spans `len` bytes and is page-aligned.
+unsafe impl RamBlock for MachRam {
+    fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn discard_granule(&self) -> usize {
+        self.page
+    }
+    fn discard(&self, offset: usize, len: usize) -> bool {
+        if offset % self.page != 0
+            || len % self.page != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // As AnonymousRam: out of the footprint at once.
+        // SAFETY: page-aligned, inside our own mapping, which stays mapped.
+        let rc =
+            unsafe { libc::madvise(self.ptr.add(offset).cast(), len, libc::MADV_FREE_REUSABLE) };
+        if rc != 0 {
+            if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate_core::warn!(
+                    "giving {len:#x} bytes of guest RAM back failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            return false;
+        }
+        true
+    }
+    fn mach_entry(&self) -> Option<(u32, u64)> {
+        Some((self.entry.port, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn mach_ram_maps_twice_and_discards() {
+        let ram = MachRam::new(1 << 20).unwrap();
+        let (port, off) = ram.mach_entry().unwrap();
+        assert_eq!(off, 0);
+        let page = ram.discard_granule() as u64;
+        let w = crate_mach::map_entry(port, page, page, None, true).unwrap();
+        // SAFETY: both mapped, writable.
+        unsafe {
+            std::ptr::write_volatile(ram.as_ptr().add(page as usize + 8).cast::<u64>(), 77);
+            assert_eq!(std::ptr::read_volatile((w + 8) as *const u64), 77);
+        }
+        assert!(ram.discard(page as usize, page as usize));
+        crate_mach::release(w, page);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

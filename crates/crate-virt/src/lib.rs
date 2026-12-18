@@ -121,6 +121,11 @@ pub struct VirtConfig {
     /// A virtio balloon with free page reporting, so the host gets back
     /// RAM the guest frees (see `VirtMachine::balloon`).
     pub balloon: bool,
+    /// Guest RAM that can be mapped a second time (the JIT's fastmem, once
+    /// `crate_jit::fastmem_configure` turned it on): a memfd on Linux, a Mach
+    /// memory entry on Apple systems. Should that fail, plain RAM (and the
+    /// JIT then runs without fastmem).
+    pub fastmem: bool,
 }
 
 enum ConsoleHandle {
@@ -223,15 +228,34 @@ impl VirtMachine {
             initrd.as_ref().map(|i| i.len() as u64),
         )?;
 
-        // The JIT's fastmem (Linux, `CRATE_JIT_FASTMEM=1`) maps guest pages a
-        // second time, from a file.
+        // The JIT's fastmem maps guest pages a second time: from a file on
+        // Linux (also `CRATE_JIT_FASTMEM=1` there), from a Mach memory entry
+        // on Apple systems.
         #[cfg(target_os = "linux")]
-        let ram: Arc<dyn RamBlock> = if std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1") {
-            Arc::new(crate_host::ram::MemfdRam::new(config.memory as usize)?)
+        let ram: Arc<dyn RamBlock> =
+            if config.fastmem || std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1") {
+                Arc::new(crate_host::ram::MemfdRam::new(config.memory as usize)?)
+            } else {
+                Arc::new(AnonymousRam::new(config.memory as usize)?)
+            };
+        #[cfg(target_vendor = "apple")]
+        let ram: Arc<dyn RamBlock> = if config.fastmem {
+            match crate_host::ram::MachRam::new(config.memory as usize) {
+                Ok(r) => {
+                    crate_core::info!("fastmem: guest RAM is a Mach memory entry");
+                    Arc::new(r)
+                }
+                Err(e) => {
+                    crate_core::warn!(
+                        "fastmem: guest RAM as a memory entry failed ({e}); plain RAM, fastmem stays off"
+                    );
+                    Arc::new(AnonymousRam::new(config.memory as usize)?)
+                }
+            }
         } else {
             Arc::new(AnonymousRam::new(config.memory as usize)?)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let ram: Arc<dyn RamBlock> = Arc::new(AnonymousRam::new(config.memory as usize)?);
         let window = (venus == 1)
             .then(|| HostWindow::new(GPU_WINDOW_BASE, GPU_WINDOW_SIZE))
@@ -722,6 +746,7 @@ mod tests {
             input: InputConfig::default(),
             audio: None,
             balloon: false,
+            fastmem: false,
         };
         assert!(matches!(
             VirtMachine::new(config(0, 1 << 30)),

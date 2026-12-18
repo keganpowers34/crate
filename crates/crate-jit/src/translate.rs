@@ -1770,7 +1770,8 @@ impl Block {
             if !mask {
                 let fail = self.asm.label();
                 // No TST: the host flags may hold the guest's NZCV.
-                self.asm.emit(lsr_imm(b, anchor, crate::fastmem::WIN_BITS));
+                self.asm
+                    .emit(lsr_imm(b, anchor, crate::fastmem::win_bits()));
                 self.asm.cbnz(true, b, fail);
                 self.group_fail = Some((fail, self.cache));
             }
@@ -1782,7 +1783,7 @@ impl Block {
             };
             if mask {
                 self.asm
-                    .emit(and_imm(true, b, anchor, crate::fastmem::WIN_MASK));
+                    .emit(and_imm(true, b, anchor, crate::fastmem::win_mask()));
                 self.asm.emit(add_reg(true, hb, wb, b, LSL, 0));
             } else {
                 self.asm.emit(add_reg(true, hb, wb, anchor, LSL, 0));
@@ -1894,7 +1895,7 @@ impl Block {
     fn emit_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> (Reg, Reg) {
         let mask = crate::fastmem::mask_mode();
         if !mask {
-            self.asm.emit(lsr_imm(c, va, crate::fastmem::WIN_BITS));
+            self.asm.emit(lsr_imm(c, va, crate::fastmem::win_bits()));
             self.asm.cbnz(true, c, slow);
         }
         let base = if crate::fastmem::x18() {
@@ -1905,7 +1906,7 @@ impl Block {
         };
         if mask {
             self.asm
-                .emit(and_imm(true, c, va, crate::fastmem::WIN_MASK));
+                .emit(and_imm(true, c, va, crate::fastmem::win_mask()));
             (base, c)
         } else {
             (base, va)

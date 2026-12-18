@@ -16,5 +16,8 @@ crate-host.workspace = true
 [dev-dependencies]
 crate-devices.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+crate-mach.workspace = true
+
 [lints]
 workspace = true

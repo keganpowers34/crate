@@ -19,5 +19,8 @@ slirp = []
 crate-core.workspace = true
 libc.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+crate-mach.workspace = true
+
 [lints]
 workspace = true

@@ -43,6 +43,7 @@ name = "crate-host"
 version = "0.2.0"
 dependencies = [
  "crate-core",
+ "crate-mach",
  "libc",
 ]
 
@@ -61,6 +62,14 @@ dependencies = [
  "crate-core",
  "crate-devices",
  "crate-host",
+ "crate-mach",
+ "libc",
+]
+
+[[package]]
+name = "crate-mach"
+version = "0.2.0"
+dependencies = [
  "libc",
 ]
 

@@ -479,6 +479,8 @@ fn fingerprint() -> [u8; 32] {
     h.update(env!("CRATE_JIT_SRC_HASH").as_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(std::env::consts::ARCH.as_bytes());
+    // Fastmem code tests addresses against the window size of its run.
+    h.update(crate::fastmem::fingerprint().as_bytes());
     let mut vars: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
         .filter(|(k, _)| {

@@ -123,8 +123,9 @@ fn reason_code(reason: &StopReason) -> c_int {
     }
 }
 
-/// The CPU backend the config asks for, as this process can have it.
-fn backend(config: &Config) -> Result<Box<dyn CpuBackend + Send>, Status> {
+/// The CPU backend the config asks for, as this process can have it, and
+/// whether its fastmem is on (the machine's RAM must then be mappable twice).
+fn backend(config: &Config) -> Result<(Box<dyn CpuBackend + Send>, bool), Status> {
     let hvf = match config.backend {
         Backend::Jit => false,
         Backend::Hvf | Backend::Auto => {
@@ -147,7 +148,7 @@ fn backend(config: &Config) -> Result<Box<dyn CpuBackend + Send>, Status> {
     };
     #[cfg(target_os = "macos")]
     if hvf {
-        return Ok(Box::new(crate_hvf::Hvf::new()));
+        return Ok((Box::new(crate_hvf::Hvf::new()), false));
     }
     let _ = hvf;
     let region = match config.jit_region {
@@ -165,14 +166,20 @@ fn backend(config: &Config) -> Result<Box<dyn CpuBackend + Send>, Status> {
             JitRegion::shared(size).map_err(fail_with)?
         }
     };
+    // Before the RAM and the CPUs exist: it decides what they are made of.
+    // Off (and logged why) whenever anything it needs is missing.
+    let fastmem = crate_jit::fastmem_configure(config.jit_fastmem, config.cpus, config.memory);
     let jit = Jit::new().in_region(region);
-    Ok(Box::new(match &config.jit_cache {
-        Some((path, key)) => jit.with_translation_cache(path, key.as_deref()),
-        None => jit,
-    }))
+    Ok((
+        Box::new(match &config.jit_cache {
+            Some((path, key)) => jit.with_translation_cache(path, key.as_deref()),
+            None => jit,
+        }),
+        fastmem,
+    ))
 }
 
-fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status> {
+fn build(config: &Config, fastmem: bool) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status> {
     let kernel = config
         .kernel
         .clone()
@@ -238,6 +245,7 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
         displays,
         audio: config.audio.clone(),
         balloon: config.balloon,
+        fastmem,
         input: InputConfig {
             keyboard: config.input & display::INPUT_KEYBOARD != 0,
             tablet: config.input & display::INPUT_TABLET != 0,
@@ -270,7 +278,8 @@ pub unsafe extern "C" fn crate_machine_create(
             return fail(Status::State, "a machine already exists in this process");
         }
         install_panic_hook();
-        let made = backend(config).and_then(|backend| Ok((backend, build(config)?)));
+        let made =
+            backend(config).and_then(|(backend, fastmem)| Ok((backend, build(config, fastmem)?)));
         let (backend, (virt, displays)) = match made {
             Ok(made) => made,
             Err(status) => {

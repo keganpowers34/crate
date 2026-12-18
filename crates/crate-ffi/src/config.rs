@@ -96,6 +96,10 @@ pub struct Config {
     pub(crate) jit_size: Option<usize>,
     /// `crate_config_set_jit_cache`: the file and its key (None: a key file).
     pub(crate) jit_cache: Option<(PathBuf, Option<Vec<u8>>)>,
+    /// `crate_config_set_jit_fastmem`: guest loads and stores checked by the
+    /// host's MMU (off unless asked for; it turns itself off if the host
+    /// lacks anything it needs).
+    pub(crate) jit_fastmem: bool,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
     pub(crate) cmdline: String,
@@ -193,6 +197,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         jit_region: None,
         jit_size: None,
         jit_cache: None,
+        jit_fastmem: false,
         kernel: None,
         initrd: None,
         cmdline: String::new(),
@@ -408,6 +413,42 @@ pub unsafe extern "C" fn crate_config_set_jit_cache(
             Status::Ok
         })
     }
+}
+
+/// `crate_config_set_jit_fastmem`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_jit_fastmem(config: *mut Config, on: bool) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            c.jit_fastmem = on;
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_jit_fastmem_status`.
+///
+/// # Safety
+///
+/// `buf` is NULL (with `len` 0) or points to `len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_jit_fastmem_status(buf: *mut c_char, len: usize) -> usize {
+    let s = crate_jit::fastmem_status();
+    let bytes = s.as_bytes();
+    if !buf.is_null() && len > 0 {
+        let n = bytes.len().min(len - 1);
+        // SAFETY: the caller's contract: `len` writable bytes at `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
+    }
+    bytes.len()
 }
 
 /// `crate_config_set_kernel`.
@@ -783,6 +824,25 @@ mod tests {
     fn new() -> *mut Config {
         // SAFETY: a literal C string.
         unsafe { crate_config_new(c"virt".as_ptr()) }
+    }
+
+    #[test]
+    fn fastmem_is_off_unless_asked_for() {
+        // SAFETY: the config lives through all calls; a local buffer.
+        unsafe {
+            let config = new();
+            assert!(!(*config).jit_fastmem);
+            assert_eq!(crate_config_set_jit_fastmem(config, true), Status::Ok);
+            assert!((*config).jit_fastmem);
+            assert_eq!(crate_config_set_jit_fastmem(config, false), Status::Ok);
+            assert!(!(*config).jit_fastmem);
+            crate_config_free(config);
+            let mut buf = [0x55 as c_char; 8];
+            let n = crate_jit_fastmem_status(buf.as_mut_ptr(), buf.len());
+            assert!(n >= 3, "a status line");
+            assert_eq!(buf[n.min(7)], 0, "NUL-terminated within the buffer");
+            assert_eq!(crate_jit_fastmem_status(std::ptr::null_mut(), 0), n);
+        }
     }
 
     #[test]

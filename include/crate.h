@@ -150,6 +150,28 @@ crate_status crate_config_set_jit_size(crate_config *config, size_t bytes);
 crate_status crate_config_set_jit_cache(crate_config *config, const char *path,
                                         const uint8_t *key, size_t key_len);
 
+/* Fast memory (experimental, off by default): guest programs' loads and
+ * stores are checked by the host's MMU instead of a software TLB, through
+ * windows of host address space that map guest RAM a page at a time; on iOS
+ * guest RAM is then a Mach memory entry and window faults are caught by a
+ * Mach exception port of each vCPU thread (ahead of an attached debugger).
+ * It pays off for long-running compute (gzip, python loops) with a guest
+ * kernel whose user address space is 39 bits or less (or the 36-bit
+ * fast-memory kernel); with others it stays idle.
+ *
+ * Whatever is asked here, crate turns it off at crate_machine_create when
+ * the host lacks something it needs (address space for the windows, fault
+ * delivery, a mappable RAM object) and the machine runs as it would without:
+ * the reason is logged and crate_jit_fastmem_status() says it. The
+ * environment variable CRATE_JIT_FASTMEM=1 turns it on for crate-run. */
+crate_status crate_config_set_jit_fastmem(crate_config *config, bool on);
+
+/* What fast memory did for the last machine created: a line starting "on:"
+ * (window size, fault delivery, the guest kernel once it booted) or "off:"
+ * and why. Writes at most `len` bytes, NUL included, to `buf` (NULL with
+ * `len` 0: nothing) and returns the full line's length without the NUL. */
+size_t crate_jit_fastmem_status(char *buf, size_t len);
+
 /* Linux's boot protocol: an arm64 Image (raw or gzip-compressed), an optional
    initial ramdisk, and the kernel command line. The machine writes the device
    tree itself. */
