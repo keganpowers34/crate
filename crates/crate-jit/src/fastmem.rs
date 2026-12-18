@@ -163,15 +163,20 @@ pub(crate) struct FmStats {
     pub selects: u64,
     /// Address spaces that ran long enough to get a window.
     pub promotions: u64,
+    /// After a TLBI of the running address space: pages kept as they were,
+    /// and pages made read-only, by `revalidate`.
+    pub kept: u64,
+    pub downgrades: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
-type FastMap = HashMap<u64, bool, BuildHasherDefault<FastHasher>>;
+type FastMap = HashMap<u64, (u64, bool), BuildHasherDefault<FastHasher>>;
 
 #[derive(Default)]
 struct Win {
     key: Option<(u16, u64)>,
-    /// Guest page numbers (VA >> 12) mapped, and whether writable.
+    /// Guest page numbers (VA >> 12) mapped: the physical page, and whether
+    /// writable.
     pages: FastMap,
     /// Blocks (log2 size << 56 | VA >> size) pages were mapped from.
     blocks: FastSet,
@@ -430,8 +435,8 @@ impl Fastmem {
             return false;
         };
         let vpn = va >> 12;
-        if let Some(&w) = self.wins[i].pages.get(&vpn) {
-            if w || !writable {
+        if let Some(&(p, w)) = self.wins[i].pages.get(&vpn) {
+            if p == pa && (w || !writable) {
                 return true; // already there, as writable as it needs
             }
         }
@@ -473,7 +478,7 @@ impl Fastmem {
             return false;
         }
         let w = &mut self.wins[i];
-        if w.pages.insert(vpn, writable).is_none() {
+        if w.pages.insert(vpn, (pa, writable)).is_none() {
             MAPPED.fetch_add(1, Ordering::Relaxed);
         }
         if size_shift > 12 && size_shift < 64 {
@@ -522,6 +527,73 @@ impl Fastmem {
                     self.stats.unmaps += (before - self.wins[i].pages.len()) as u64;
                     reserve(self.win_base(i) + start, end - start);
                 }
+            }
+        }
+    }
+
+    /// The running window's pages (VA, physical page, writable), if it
+    /// belongs to `asid` and holds no more than `max` pages and no block.
+    pub fn running_pages(&self, asid: u16, max: usize) -> Option<Vec<(u64, u64, bool)>> {
+        let w = self.wins.get(self.current)?;
+        if w.key.is_none_or(|(a, _)| a != asid) || w.pages.len() > max || !w.blocks.is_empty() {
+            return None;
+        }
+        Some(
+            w.pages
+                .iter()
+                .map(|(&vpn, &(pa, wr))| (vpn << 12, pa, wr))
+                .collect(),
+        )
+    }
+
+    /// A TLBI of `asid` for the running window, done as an immediate refill
+    /// from the guest's tables (which a TLB may do at any time): `still`
+    /// says for each page whether the tables still map it to the same
+    /// physical page, and if so whether writable. Pages that changed go,
+    /// pages that became read-only are made so; the rest stay.
+    pub fn revalidate(&mut self, mut still: impl FnMut(u64) -> Option<(u64, bool)>) {
+        let i = self.current;
+        let base = self.win_base(i);
+        let pages: Vec<(u64, (u64, bool))> =
+            self.wins[i].pages.iter().map(|(&v, &e)| (v, e)).collect();
+        for (vpn, (pa, wr)) in pages {
+            let va = vpn << 12;
+            match still(va) {
+                Some((p, w)) if p == pa => {
+                    if wr && !w {
+                        // SAFETY: one page of our own window, mapped.
+                        let ok = unsafe {
+                            libc::mprotect(
+                                (base + va) as *mut libc::c_void,
+                                PAGE as usize,
+                                libc::PROT_READ,
+                            )
+                        } == 0;
+                        if ok {
+                            self.wins[i].pages.insert(vpn, (pa, false));
+                            self.stats.downgrades += 1;
+                            continue;
+                        }
+                    } else {
+                        self.stats.kept += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            self.wins[i].pages.remove(&vpn);
+            MAPPED.fetch_sub(1, Ordering::Relaxed);
+            self.stats.unmaps += 1;
+            reserve(base + va, PAGE);
+        }
+    }
+
+    /// A TLBI of every non-global translation of `asid` but in the running
+    /// window (which `revalidate` does).
+    pub fn invalidate_asid_others(&mut self, asid: u16) {
+        for i in 0..self.nwin {
+            if i != self.current && self.wins[i].key.is_some_and(|(a, _)| a == asid) {
+                self.clear(i);
             }
         }
     }
