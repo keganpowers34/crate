@@ -94,6 +94,8 @@ pub struct Config {
     pub(crate) memory: u64,
     pub(crate) jit_region: Option<AppRegion>,
     pub(crate) jit_size: Option<usize>,
+    /// `crate_config_set_jit_cache`: the file and its key (None: a key file).
+    pub(crate) jit_cache: Option<(PathBuf, Option<Vec<u8>>)>,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
     pub(crate) cmdline: String,
@@ -190,6 +192,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         memory: 1 << 30,
         jit_region: None,
         jit_size: None,
+        jit_cache: None,
         kernel: None,
         initrd: None,
         cmdline: String::new(),
@@ -357,6 +360,51 @@ pub unsafe extern "C" fn crate_config_set_jit_size(config: *mut Config, bytes: u
                 return fail(Status::InvalidArgument, "no executable memory asked for");
             }
             c.jit_size = Some(bytes);
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_config_set_jit_cache`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`; `path` is NULL or a NUL-terminated string;
+/// `key` is NULL or points to `key_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_jit_cache(
+    config: *mut Config,
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            if path.is_null() {
+                c.jit_cache = None;
+                return Status::Ok;
+            }
+            let p = match path_arg(path, "translation cache path") {
+                Ok(p) => p,
+                Err(status) => return status,
+            };
+            let key = if key.is_null() {
+                if key_len != 0 {
+                    return fail(Status::InvalidArgument, "a key length without a key");
+                }
+                None
+            } else {
+                if !(16..=64).contains(&key_len) {
+                    return fail(
+                        Status::InvalidArgument,
+                        "the translation cache key must be 16 to 64 bytes",
+                    );
+                }
+                // SAFETY: the caller's contract.
+                Some(std::slice::from_raw_parts(key, key_len).to_vec())
+            };
+            c.jit_cache = Some((p, key));
             Status::Ok
         })
     }
@@ -735,6 +783,48 @@ mod tests {
     fn new() -> *mut Config {
         // SAFETY: a literal C string.
         unsafe { crate_config_new(c"virt".as_ptr()) }
+    }
+
+    #[test]
+    fn the_translation_cache_is_off_unless_given_a_path() {
+        // SAFETY: the config lives through all calls; literal strings and a
+        // local key.
+        unsafe {
+            let config = new();
+            assert!((*config).jit_cache.is_none());
+            let key = [9u8; 32];
+            assert_eq!(
+                crate_config_set_jit_cache(config, c"/tmp/x".as_ptr(), key.as_ptr(), 8),
+                Status::InvalidArgument
+            );
+            assert_eq!(
+                crate_config_set_jit_cache(config, c"/tmp/x".as_ptr(), std::ptr::null(), 4),
+                Status::InvalidArgument
+            );
+            assert_eq!(
+                crate_config_set_jit_cache(config, c"".as_ptr(), std::ptr::null(), 0),
+                Status::InvalidArgument
+            );
+            assert!((*config).jit_cache.is_none());
+            assert_eq!(
+                crate_config_set_jit_cache(config, c"/tmp/x".as_ptr(), key.as_ptr(), 32),
+                Status::Ok
+            );
+            let (p, k) = (*config).jit_cache.clone().unwrap();
+            assert_eq!(p, PathBuf::from("/tmp/x"));
+            assert_eq!(k.as_deref(), Some(&key[..]));
+            assert_eq!(
+                crate_config_set_jit_cache(config, c"/tmp/y".as_ptr(), std::ptr::null(), 0),
+                Status::Ok
+            );
+            assert_eq!((*config).jit_cache.clone().unwrap().1, None);
+            assert_eq!(
+                crate_config_set_jit_cache(config, std::ptr::null(), std::ptr::null(), 0),
+                Status::Ok
+            );
+            assert!((*config).jit_cache.is_none());
+            crate_config_free(config);
+        }
     }
 
     #[test]

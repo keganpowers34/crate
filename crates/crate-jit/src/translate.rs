@@ -600,6 +600,10 @@ pub struct Block {
     pub per_cpu: bool,
     /// Guard-table slots the block's guarded chains took (`Ctx::guard_slots`).
     pub guard_count: u32,
+    /// Where each guard slot is named, in the order taken: its ADD and LDR
+    /// (section, offset) and its literal, for moving a copy of the block to
+    /// other slots (`slot_places`).
+    pub slot_sites: Vec<((bool, u32), (bool, u32), Label)>,
     slow: Vec<SlowSite>,
     /// The slow-path literals (the instruction word, and its offset in the
     /// page), placed after the code of the section that uses them.
@@ -730,6 +734,17 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
     t
 }
 
+/// `Block::slot_places` of a block's `slot_sites` and finished `asm`.
+pub fn slot_places(
+    sites: &[((bool, u32), (bool, u32), Label)],
+    asm: &Asm,
+) -> Vec<[(bool, u32); 3]> {
+    sites
+        .iter()
+        .map(|&(add, ldr, lit)| [add, ldr, asm.place_of(lit)])
+        .collect()
+}
+
 /// A block that only raises the instruction abort for a fetch at `pc` that
 /// faulted with status `fsc`.
 pub fn fetch_fault(ctx: Ctx, pc: u64, fsc: u8, spare: Spare) -> Block {
@@ -757,6 +772,7 @@ impl Block {
             fetch_faulted: false,
             per_cpu: false,
             guard_count: 0,
+            slot_sites: Vec::new(),
             slow: spare.slow,
             literals: spare.literals,
             cache: RegCache::default(),
@@ -782,6 +798,13 @@ impl Block {
     /// the same words at the same PC (in the same context) translate the same.
     pub fn guest_len(&self) -> usize {
         self.ops.len()
+    }
+
+    /// After the code is laid out: for each guard slot taken, in order, the
+    /// (section is cold, byte offset) of its ADD, its LDR and its literal's
+    /// value.
+    pub fn slot_places(&self) -> Vec<[(bool, u32); 3]> {
+        slot_places(&self.slot_sites, &self.asm)
     }
 
     /// The block's memory, emptied, for the next translation.
@@ -2155,10 +2178,13 @@ impl Block {
                 let at = slot * 8;
                 assert!(at < 1 << 24, "guard slot {slot} out of reach");
                 self.asm.emit(ldr_imm(3, 15, SP, offsets::GUARD_TABLE));
-                if at >> 12 != 0 {
-                    self.asm.emit(add_imm(true, 15, 15, at >> 12, true));
-                }
+                // The ADD even for the first slots, so a copy of the block
+                // can be given any slots (`slot_places`).
+                let add = (self.asm.is_cold(), self.asm.here());
+                self.asm.emit(add_imm(true, 15, 15, at >> 12, true));
+                let ldr = (self.asm.is_cold(), self.asm.here());
                 self.asm.emit(ldr_imm(3, 15, 15, at & 0xfff));
+                self.slot_sites.push((add, ldr, literal));
             }
         }
         self.asm.emit(emit::sub_reg(true, 17, 17, 15));

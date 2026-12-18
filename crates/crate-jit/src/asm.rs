@@ -580,6 +580,58 @@ impl Fixup {
     pub fn redo(self, word: u32, delta: i64) -> u32 {
         Asm::patch(word & !self.mask(), self, delta)
     }
+
+    /// Whether a field of this kind can hold `delta` bytes (`redo` panics
+    /// otherwise).
+    pub fn fits(self, delta: i64) -> bool {
+        let within = |v: i64, bits: u32| (-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&v);
+        match self {
+            Fixup::Branch26 => delta & 3 == 0 && within(delta / 4, 26),
+            Fixup::Branch19 => delta & 3 == 0 && within(delta / 4, 19),
+            Fixup::Branch14 => delta & 3 == 0 && within(delta / 4, 14),
+            Fixup::Adr => within(delta, 21),
+        }
+    }
+
+    /// A number for the kind, for keeping it in a file.
+    pub fn number(self) -> u32 {
+        match self {
+            Fixup::Branch26 => 0,
+            Fixup::Branch19 => 1,
+            Fixup::Branch14 => 2,
+            Fixup::Adr => 3,
+        }
+    }
+
+    pub fn from_number(n: u32) -> Option<Fixup> {
+        Some(match n {
+            0 => Fixup::Branch26,
+            1 => Fixup::Branch19,
+            2 => Fixup::Branch14,
+            3 => Fixup::Adr,
+            _ => return None,
+        })
+    }
+}
+
+impl RelocTo {
+    /// A number for it, for keeping it in a file.
+    pub fn number(self) -> u32 {
+        match self {
+            RelocTo::Code => 0,
+            RelocTo::Cold => 1,
+            RelocTo::Region => 2,
+        }
+    }
+
+    pub fn from_number(n: u32) -> Option<RelocTo> {
+        Some(match n {
+            0 => RelocTo::Code,
+            1 => RelocTo::Cold,
+            2 => RelocTo::Region,
+            _ => return None,
+        })
+    }
 }
 
 enum Literal {
@@ -691,6 +743,11 @@ impl Asm {
     }
 
     /// A label's offset in the code section.
+    /// The section (cold or not) and offset of a bound label.
+    pub fn place_of(&self, label: Label) -> (bool, u32) {
+        self.labels[label.0 as usize].expect("label not bound")
+    }
+
     pub fn offset_of(&self, label: Label) -> u32 {
         match self.labels[label.0 as usize].expect("label not bound") {
             (false, off) => off,

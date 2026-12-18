@@ -2475,6 +2475,9 @@ const MIN_CPU_REGION: usize = 1 << 20;
 pub struct Jit {
     memory: CodeMemory,
     fast: bool,
+    /// The file translations are kept in between runs, and its key
+    /// (`pcache`; None: the key file beside it).
+    pcache: Option<(std::path::PathBuf, Option<Vec<u8>>)>,
 }
 
 impl Jit {
@@ -2482,6 +2485,45 @@ impl Jit {
         Jit {
             memory: CodeMemory::PerCpu(crate::cache::MAX_REGION),
             fast: !slow_from_env(),
+            pcache: None,
+        }
+    }
+
+    /// Keeps translations in the file at `path` from one run to the next
+    /// (see `pcache`), authenticated with `key` (at least 16 bytes; None:
+    /// a random key kept in `path.key`, which guards against a damaged
+    /// file but not against someone who can write both). Without it,
+    /// `CRATE_JIT_PCACHE_PATH` names the file; `CRATE_JIT_PCACHE=0` turns
+    /// it off.
+    pub fn with_translation_cache(
+        self,
+        path: impl Into<std::path::PathBuf>,
+        key: Option<&[u8]>,
+    ) -> Self {
+        Jit {
+            pcache: Some((path.into(), key.map(<[u8]>::to_vec))),
+            ..self
+        }
+    }
+
+    /// The persistent store for this run, if there is one.
+    fn open_pcache(&self) -> Option<Arc<crate::pcache::PCache>> {
+        if crate::pcache::disabled() {
+            return None;
+        }
+        let (path, key) = match &self.pcache {
+            Some((p, k)) => (p.clone(), k.clone()),
+            None => (
+                std::path::PathBuf::from(std::env::var_os("CRATE_JIT_PCACHE_PATH")?),
+                None,
+            ),
+        };
+        match crate::pcache::PCache::open_in_background(&path, key.as_deref()) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                crate_core::warn!("translation cache {}: {e}", path.display());
+                None
+            }
         }
     }
 
@@ -2665,6 +2707,16 @@ impl crate_core::board::CpuBackend for Jit {
                 cache.share(templates.clone());
             }
         }
+        // Translations kept from earlier runs (`pcache`).
+        let pcache = if self.fast { self.open_pcache() } else { None };
+        if let Some(store) = &pcache {
+            for cache in &mut caches {
+                cache.persist(store.clone());
+            }
+            if let Some(code) = caches.first().and_then(|c| c.shared_code()) {
+                code.persist(store.clone());
+            }
+        }
         for (c, cpu) in cpus.iter_mut().enumerate() {
             smp.attach(c, &mut *cpu.state);
         }
@@ -2723,6 +2775,19 @@ impl crate_core::board::CpuBackend for Jit {
         }
         if let Some(msg) = spawn_error {
             return Err(crate_core::Error::NoMemory(msg));
+        }
+        if let Some(store) = pcache {
+            let saved = store.save();
+            if std::env::var_os("CRATE_JIT_STATS").is_some() {
+                eprintln!(
+                    "crate: pcache {} saved={}",
+                    store.stats(),
+                    saved.as_ref().map_or(0, |s| s.0)
+                );
+            }
+            if let Err(e) = saved {
+                crate_core::warn!("translation cache: {e}");
+            }
         }
         Ok(board.run.reason().unwrap_or(StopReason::Killed))
     }

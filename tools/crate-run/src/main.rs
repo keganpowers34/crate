@@ -57,6 +57,8 @@ usage: crate-run --kernel IMAGE [options]
   --balloon-stats SECS     print the balloon's counters every SECS seconds
   --dump-dtb PATH          write the device tree to PATH and exit (as text if
                            PATH ends in .dts)
+  --jit-cache PATH         keep translations in PATH from one run to the next
+                           (jit; key in PATH.key; CRATE_JIT_PCACHE=0 turns it off)
   --log LEVEL              error, warn, info (default) or debug
 
 The serial console (ttyAMA0) is this terminal. Ctrl-A x quits.";
@@ -78,6 +80,7 @@ struct Args {
     dump_dtb: Option<PathBuf>,
     log: Level,
     raw: bool,
+    jit_cache: Option<PathBuf>,
     backend: Backend,
     balloon: bool,
     /// (MiB, seconds after start)
@@ -165,6 +168,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
         dump_dtb: None,
         log: Level::Info,
         raw: false,
+        jit_cache: None,
         balloon: false,
         balloon_targets: Vec::new(),
         balloon_stats: None,
@@ -219,6 +223,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
                 args.balloon = true;
             }
             "--raw" => args.raw = true,
+            "--jit-cache" => args.jit_cache = Some(value()?.into()),
             "--backend" => {
                 args.backend = match value()?.as_str() {
                     "hvf" => Backend::Hvf,
@@ -507,7 +512,13 @@ fn run(args: Args) -> Result<StopReason> {
             drop(machine);
             return Err(Error::Unsupported("hvf is macOS only".into()));
         }
-        Backend::Jit => Box::new(crate_jit::backend::Jit::new()),
+        Backend::Jit => {
+            let jit = crate_jit::backend::Jit::new();
+            Box::new(match &args.jit_cache {
+                Some(p) => jit.with_translation_cache(p, None),
+                None => jit,
+            })
+        }
     };
     crate_core::info!(
         "{} CPUs, {} MiB, on {}",

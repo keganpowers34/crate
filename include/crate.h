@@ -131,6 +131,25 @@ crate_status crate_config_set_jit_region(crate_config *config, void *executable,
    iOS), for the whole machine: by default 128 MiB per CPU. */
 crate_status crate_config_set_jit_size(crate_config *config, size_t bytes);
 
+/* A file where the translator keeps the code it made, so the next run of a
+ * machine (its boot, the programs it starts) takes it from there instead of
+ * translating the same guest code again. Off unless a path is given (NULL
+ * turns it off again); the environment variable CRATE_JIT_PCACHE=0 turns it
+ * off whatever is set here. On iOS, a file in the app's Caches directory.
+ *
+ * The file is read when the machine starts and written (replaced) when it
+ * stops; a missing, damaged or out-of-date file is ignored and made afresh.
+ * A kept translation is used only if the guest's code is still word for word
+ * what it was made from. It can grow to 64 MiB.
+ *
+ * The file is authenticated with HMAC-SHA-256 under `key` (16 to 64 bytes,
+ * copied): keep a random key in the Keychain, so a file someone else wrote is
+ * refused rather than run. With key NULL (and key_len 0) crate keeps a
+ * random key in a file beside it, `path` + ".key": that catches a damaged
+ * file, not one written by someone who can write both. */
+crate_status crate_config_set_jit_cache(crate_config *config, const char *path,
+                                        const uint8_t *key, size_t key_len);
+
 /* Linux's boot protocol: an arm64 Image (raw or gzip-compressed), an optional
    initial ramdisk, and the kernel command line. The machine writes the device
    tree itself. */

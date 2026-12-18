@@ -14,6 +14,8 @@ pub mod decode;
 pub mod emit;
 mod mem;
 pub mod mmu;
+pub mod pcache;
+pub mod sha256;
 pub mod smp;
 pub mod state;
 pub mod translate;
