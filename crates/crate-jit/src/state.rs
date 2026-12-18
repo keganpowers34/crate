@@ -32,7 +32,7 @@
 //! pair of Q registers reaches them (within 1008), and every table on a page
 //! boundary of the block.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The software TLB granule: every TLB entry covers 4 KiB, whatever the
 /// guest's page size, so one entry never claims more than one host page and a
@@ -122,6 +122,25 @@ impl JcEntry {
     pub fn index(pc: u64) -> usize {
         (((pc ^ (pc >> JC_FOLD)) >> 2) as usize) & (JC_ENTRIES - 1)
     }
+
+    /// The index of `tag` in the jump cache of `el`: with `el0_spread`, an
+    /// EL0 tag's own bits 2..17 (its key spreads the context number there
+    /// already), one instruction less per lookup than the fold.
+    pub fn index_el(el: usize, tag: u64) -> usize {
+        if el == 0 && el0_spread() {
+            ((tag >> 2) as usize) & (JC_ENTRIES - 1)
+        } else {
+            Self::index(tag)
+        }
+    }
+}
+
+/// Whether the EL0 jump-cache key spreads its context number over bits
+/// 2..17, which index the cache unfolded (`CRATE_JIT_JC_SPREAD=0`: over bits
+/// 18..33, folded onto 2..17 by each lookup).
+pub fn el0_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_JC_SPREAD").map_or(true, |v| v != "0"))
 }
 
 #[repr(C, align(4096))]
@@ -429,9 +448,81 @@ impl CpuState {
     }
 
     /// Asks the CPU to come back to its dispatcher.
+    ///
+    /// With `kick_key()` on, the request also spoils the EL0 jump-cache key
+    /// (`KICK_KEY`): EL0 code tests no exit request at its jump-cache
+    /// lookups and guarded chains, which then all miss, and the miss path
+    /// tests it. The request is stored before the key is spoiled, with a
+    /// full fence between, so a dispatcher that writes the key, fences and
+    /// then finds no request (`settle_kick`, `set_el0_key`) can only have
+    /// written it before this spoils it.
     pub fn kick(&self) {
-        self.exit_request().store(1, Ordering::Release);
+        self.exit_request().store(1, Ordering::SeqCst);
+        if kick_key() {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.el0_key_atomic().fetch_or(KICK_KEY, Ordering::SeqCst);
+        }
     }
+
+    fn el0_key_atomic(&self) -> &AtomicU64 {
+        // SAFETY: an aligned u64 that lives as long as the state; translated
+        // code only reads it, and Rust writes it only through this.
+        unsafe { AtomicU64::from_ptr(&self.jc_key[0] as *const u64 as *mut u64) }
+    }
+
+    /// The EL0 jump-cache key without the spoiling a kick adds.
+    pub fn el0_key(&self) -> u64 {
+        self.el0_key_atomic().load(Ordering::Relaxed) & !KICK_KEY
+    }
+
+    /// The key of `el` (EL0's without the kick's spoiling).
+    pub fn jc_key_of(&self, el: usize) -> u64 {
+        if el == 0 {
+            self.el0_key()
+        } else {
+            self.jc_key[1]
+        }
+    }
+
+    /// Sets the EL0 key, keeping it spoiled while an exit is requested.
+    pub fn set_el0_key(&self, key: u64) {
+        self.el0_key_atomic().store(key, Ordering::SeqCst);
+        self.settle_kick_after_store();
+    }
+
+    /// Before translated code runs: the EL0 key spoiled exactly when an exit
+    /// is requested (a request handled since leaves it spoiled otherwise,
+    /// and every lookup would miss).
+    pub fn settle_kick(&self) {
+        if !kick_key() {
+            return;
+        }
+        self.el0_key_atomic().fetch_and(!KICK_KEY, Ordering::SeqCst);
+        self.settle_kick_after_store();
+    }
+
+    fn settle_kick_after_store(&self) {
+        if !kick_key() {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.exit_request().load(Ordering::SeqCst) != 0 {
+            self.el0_key_atomic().fetch_or(KICK_KEY, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What a kick XORs into the EL0 jump-cache key: a context number's top bit,
+/// which no context number has (`backend::CONTEXTS`). A canonical PC's top
+/// 16 bits are all zeros or all ones, so no canonical PC's spoiled key equals
+/// any (PC, context) tag, nor any guarded chain's key.
+pub const KICK_KEY: u64 = 0x4000 << 48;
+
+/// Whether an exit request spoils the EL0 jump-cache key instead of EL0
+/// code testing it at each lookup (`CRATE_JIT_KICK_KEY=0`: test it).
+pub fn kick_key() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_KICK_KEY").map_or(true, |v| v != "0"))
 }
 
 // Pair loads and stores of Q registers need `v` 16-byte aligned.
@@ -537,6 +628,29 @@ pub mod offsets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kick_spoils_the_el0_key_until_the_request_is_gone() {
+        if !kick_key() {
+            return;
+        }
+        let s = CpuState::new();
+        let k = 0x1234u64 << 48 | 0x40;
+        s.set_el0_key(k);
+        assert_eq!(s.jc_key[0], k);
+        s.kick();
+        assert_eq!(s.jc_key[0], k | KICK_KEY);
+        assert_eq!(s.el0_key(), k);
+        // Still requested: stays spoiled, through a new key too.
+        s.settle_kick();
+        assert_eq!(s.jc_key[0], k | KICK_KEY);
+        s.set_el0_key(k + 0x100);
+        assert_eq!(s.jc_key[0], (k + 0x100) | KICK_KEY);
+        // Handled: clean again before code runs.
+        s.exit_request().store(0, Ordering::SeqCst);
+        s.settle_kick();
+        assert_eq!(s.jc_key[0], k + 0x100);
+    }
 
     #[test]
     fn offsets_are_reachable_by_the_emitted_forms() {

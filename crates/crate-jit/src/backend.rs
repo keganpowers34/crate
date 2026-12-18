@@ -455,21 +455,24 @@ const FETCH_GLOBAL: u32 = 1 << 8;
 
 /// The EL0 jump-cache key of context number `ctx`: the number in the top 16
 /// bits, which alone make every (PC, context) pair's tag unique (see
-/// `CONTEXTS`), and a spread of it in bits 18..33, which the lookup's index
-/// folds onto bits 2..17. So two processes running the same code at the same
+/// `CONTEXTS`), and a spread of it in bits 2..17, which index the cache
+/// (with `CRATE_JIT_JC_SPREAD=0` in bits 18..33, which the lookup's index
+/// folds onto bits 2..17). So two processes running the same code at the same
 /// addresses (a parent and its forked child) use different entries rather
 /// than each evicting the other's at every switch. Bits 0..1 stay clear: a
 /// key is never `translate::NEVER_KEY`.
 fn el0_jc_key(ctx: u16) -> u64 {
     let spread = (ctx as u64).wrapping_mul(0x9e37) & 0xffff;
-    (ctx as u64) << 48 | spread << 18
+    let at = if crate::state::el0_spread() { 2 } else { 18 };
+    (ctx as u64) << 48 | spread << at
 }
 
 /// How many context numbers there are. The number goes in an EL0 jump-cache
 /// tag's top 16 bits, which a PC's own are all zeros or all ones; two numbers
 /// below 0x8000 never differ by all ones, so no two (PC, context) pairs make
-/// the same tag.
-const CONTEXTS: u16 = 0x8000;
+/// the same tag. Below 0x4000, so that the bit a kick spoils the key with
+/// (`state::KICK_KEY`) is in none, and no spoiled key matches any tag.
+const CONTEXTS: u16 = 0x4000;
 
 impl FetchTlb {
     fn new() -> Self {
@@ -808,6 +811,7 @@ impl Cpu {
             }
             // SAFETY: the state is a stable heap box; the enter trampoline runs
             // the block at `target` and returns the exit code.
+            self.state.settle_kick();
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
             let missed = self.take_pending_chain(cache, epoch);
             match Exit::from_u32(code) {
@@ -977,7 +981,7 @@ impl Cpu {
             // A guarded chain, for the key of the jump-cache entry made next.
             Some((site, epoch)) if cached => {
                 self.counters.guarded_chains += 1;
-                cache.chain_guarded(site & !1, epoch, entry, pc ^ self.state.jc_key[el_i]);
+                cache.chain_guarded(site & !1, epoch, entry, pc ^ self.state.jc_key_of(el_i));
             }
             _ => {}
         }
@@ -993,11 +997,11 @@ impl Cpu {
     fn jc_remember(&mut self, el_i: usize, pc: u64, entry: u64, size_shift: u32, global: bool) {
         {
             let tag = if el_i == 0 {
-                pc ^ self.state.jc_key[0]
+                pc ^ self.state.el0_key()
             } else {
                 pc
             };
-            let i = JcEntry::index(tag);
+            let i = JcEntry::index_el(el_i, tag);
             self.state.jc[el_i].entries[i] = JcEntry { tag, host: entry };
             self.jc.filled[el_i].push(i);
             self.jc.pages[el_i].insert(pc >> 12);
@@ -1101,7 +1105,7 @@ impl Cpu {
             self.state.pending_site = 0;
             // A guarded chain's lookup missed: patch it to what was found,
             // with its guard's key (as `find_block` does).
-            let key = pc ^ self.state.jc_key[el_i];
+            let key = pc ^ self.state.jc_key_of(el_i);
             self.counters.guarded_chains += 1;
             cache.chain_guarded(site, epoch, entry, key);
             cache.sync();
@@ -1304,7 +1308,7 @@ impl Cpu {
                 c
             }
         };
-        self.state.jc_key[0] = el0_jc_key(ctx);
+        self.state.set_el0_key(el0_jc_key(ctx));
     }
 
     /// Retires the context numbers of address space `asid` (every one with
@@ -1652,6 +1656,7 @@ impl Cpu {
             // dispatcher does not touch it meanwhile.
             self.cache_ptr = &mut *cache;
             // SAFETY: the state is a stable heap box for the whole dispatch run.
+            self.state.settle_kick();
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
             self.cache_ptr = std::ptr::null_mut();
             smp.leave(self.cpu);
@@ -2881,14 +2886,14 @@ impl Cpu {
         if self.jc.forget_chains {
             // A translation register's write retired every context number:
             // the dispatcher forgets the chains' keys before more code runs.
-            self.state.exit_request().store(1, Ordering::Release);
+            self.state.kick();
         }
         // What the dispatcher would look at before the next block: an
         // interrupt this access unmasked, raised or uncovered is taken there.
         if self.interrupt_may_be_taken() && self.poll_interrupts(board).is_some() {
             self.counters.sysreg_call_exits += 1;
             self.state.irq_hint().store(1, Ordering::Relaxed);
-            self.state.exit_request().store(1, Ordering::Release);
+            self.state.kick();
         }
         0
     }
@@ -3021,7 +3026,7 @@ impl Cpu {
             (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
             (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid), op2 == 5), // VA(L)E1
             (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None, op2 == 7), // VAA(L)E1
-            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
+            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid),                 // ASIDE1
             _ => Remote::FlushAll, // range forms and the rest: everything
         };
         (op, broadcast)
@@ -3073,7 +3078,7 @@ impl Cpu {
             }
         }
         if self.jc.forget_chains {
-            self.state.exit_request().store(1, Ordering::Release);
+            self.state.kick();
         }
         0
     }
@@ -3585,17 +3590,25 @@ mod tests {
         // the context, where PCs' own bits are all zeros or all ones.
         let pcs = [0x0000_aaaa_bbbb_c000u64, 0xffff_8000_0001_0000, 0x40_0000];
         let mut tags = std::collections::HashSet::new();
-        for ctx in [1u16, 2, 3, 0x7fff] {
+        let ctxs = [1u16, 2, 3, CONTEXTS - 1];
+        for ctx in ctxs {
             assert_eq!(el0_jc_key(ctx) & 3, 0, "never NEVER_KEY");
+            assert_eq!(el0_jc_key(ctx) & crate::state::KICK_KEY, 0);
             for pc in pcs {
                 assert!(tags.insert(pc ^ el0_jc_key(ctx)));
+            }
+        }
+        // A key a kick spoiled finds no tag of any canonical PC.
+        for ctx in ctxs {
+            for pc in pcs {
+                assert!(!tags.contains(&(pc ^ el0_jc_key(ctx) ^ crate::state::KICK_KEY)));
             }
         }
         // The same PC in two address spaces lands on different entries.
         let pc = pcs[0];
         assert_ne!(
-            JcEntry::index(pc ^ el0_jc_key(1)),
-            JcEntry::index(pc ^ el0_jc_key(2))
+            JcEntry::index_el(0, pc ^ el0_jc_key(1)),
+            JcEntry::index_el(0, pc ^ el0_jc_key(2))
         );
     }
 
@@ -3751,9 +3764,16 @@ mod tests {
             cpu.state.banked.sp_el0 = 0x7000;
             cpu.state.sp = 0x9000;
             assert_eq!(cpu.run(&mut cache), Stop::Brk(9));
-            assert_eq!(cpu.state.x[1], 0x15 << 26 | 1 << 25 | 5, "ESR: SVC64, IL, imm");
+            assert_eq!(
+                cpu.state.x[1],
+                0x15 << 26 | 1 << 25 | 5,
+                "ESR: SVC64, IL, imm"
+            );
             assert_eq!(cpu.state.x[2], RAM + 0x40c, "ELR: after the SVC");
-            assert_eq!(cpu.state.x[3], 0x6000_0000, "SPSR: Z and C (equal), EL0t, DAIF clear");
+            assert_eq!(
+                cpu.state.x[3], 0x6000_0000,
+                "SPSR: Z and C (equal), EL0t, DAIF clear"
+            );
             assert_eq!(cpu.state.x[5], 0x9000, "SP_EL1 again");
             assert_eq!(cpu.state.banked.sp_el0, 0x7000);
             assert_eq!(cpu.state.pstate & 0x3cf, 0x3c5, "EL1h, DAIF masked");
