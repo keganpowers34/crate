@@ -1,0 +1,99 @@
+name: arm-bench
+# Native arm64 tests + benchmarks for the kegan optimisation branches (GitHub's free ARM runners).
+# gh workflow run arm-bench.yml -R keganpowers34/crate -f refs=kegan8,kegan-branch -f suite=mp
+on:
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: "comma-separated branches/commits to compare (first = baseline)"
+        default: "kegan8"
+      suite:
+        description: "boot | mp | pcache | exc | custom"
+        default: "mp"
+      initrd:
+        description: "custom suite: initrd file (bench-initrd.cpio, mp-initrd.cpio, exc-initrd.cpio, pcache-initrd.cpio)"
+        default: "bench-initrd.cpio"
+      workloads:
+        description: "custom suite: comma-separated wl= values (each is one boot)"
+        default: "boot"
+      n:
+        description: "runs per workload and ref"
+        default: "5"
+      cpus:
+        description: "guest vCPUs"
+        default: "1"
+      env:
+        description: "extra env, space-separated TAG=VAR=VALUE (TAG = ref name)"
+        default: ""
+      tests:
+        description: "also run the test suite on each ref (true/false)"
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libslirp-dev pkg-config zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq libslirp-dev pkg-config zstd
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build each ref
+        run: |
+          mkdir -p bins
+          IFS=, read -ra R <<< "${{ inputs.refs }}"
+          for ref in "${R[@]}"; do
+            rm -rf src && git clone -q https://github.com/${{ github.repository }} src && git -C src checkout -q "$ref"
+            echo "$ref = $(git -C src rev-parse --short HEAD) $(git -C src log -1 --format=%s | cut -c1-80)" | tee -a bins/REFS.txt
+            (cd src && cargo build -q --release -p crate-run) && cp src/target/release/crate-run "bins/crate-run-${ref//\//_}"
+            if [ "${{ inputs.tests }}" = "true" ]; then
+              (cd src && cargo test --release --no-fail-fast --workspace --exclude crate-hvf --lib --bins -- --skip answers_arp_for_the_host 2>&1 | tail -40 > ../bins/test-lib-${ref//\//_}.txt; echo "lib EXIT ${PIPESTATUS[0]}" >> ../bins/test-lib-${ref//\//_}.txt) || true
+              (cd src && ITERS=2000 cargo test --release --no-fail-fast -p crate-jit --test smoke --test translate_speed --test shared_code --test el0_random 2>&1 | tail -40 > ../bins/test-jit-${ref//\//_}.txt; echo "jit EXIT ${PIPESTATUS[0]}" >> ../bins/test-jit-${ref//\//_}.txt) || true
+              grep -h "EXIT\|test result" bins/test-*-${ref//\//_}.txt | sed "s|^|$ref: |" | tee -a $GITHUB_STEP_SUMMARY
+            fi
+            rm -rf src
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: bins }
+
+  bench:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - uses: actions/download-artifact@v4
+        with: { name: bins, path: bins }
+      - name: deps + assets
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libslirp0 zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq libslirp0 zstd
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          chmod +x bins/crate-run-*
+          mkdir assets && cd assets
+          base=https://github.com/${{ github.repository }}/releases/download/bench-assets
+          curl -sSfLO $base/vmlinuz -O $base/SHA256SUMS
+          for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
+          sha256sum -c SHA256SUMS
+          for f in *.zst; do zstd -q -d --rm "$f"; done
+          nproc; lscpu | grep -i -E "model name|vendor"
+      - name: bench
+        run: |
+          cat bins/REFS.txt | tee -a $GITHUB_STEP_SUMMARY
+          B=""; IFS=, read -ra R <<< "${{ inputs.refs }}"
+          for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
+          E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
+          N=${{ inputs.n }}; C=${{ inputs.cpus }}
+          export ASSETS=assets
+          case "${{ inputs.suite }}" in
+            boot)   python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd bench-initrd.cpio --wl boot --out r-boot.json ;;
+            mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
+            pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
+            exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
+            custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
+                    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results, path: "r-*.json" }

@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Native arm64 crate benchmark (GitHub ARM runner). Same guest workloads as the rico qemu harness
+(bench/crate_bench.py, bench/mp/mp_bench.py, bench/pcache), but crate-run runs natively and is measured
+with `perf stat` (instructions:u, cycles:u, task-clock) when the runner exposes a PMU, wall time always.
+
+Usage: native_bench.py --bin TAG=PATH [--bin ..] --initrd NAME --wl boot --wl gz1 --wl gz2 -n 5
+       [--cpus 1] [--mem 1024] [--env TAG=VAR=VALUE] [--out results.json]
+Runs are interleaved (round-robin over bins) so drift hits every binary alike; one at a time."""
+import argparse, json, os, re, shutil, statistics, subprocess, time
+
+A = os.environ.get("ASSETS", "assets")
+
+
+def perf_ok():
+    if not shutil.which("perf"):
+        return False
+    r = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u", "true"], capture_output=True, text=True)
+    return r.returncode == 0 and "not supported" not in r.stderr and "<not counted>" not in r.stderr
+
+
+def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
+    argv = [binpath, "--backend", "jit", "--kernel", f"{A}/vmlinuz", "--initrd", f"{A}/{initrd}",
+            "--cmdline", f"console=ttyAMA0 rdinit=/init quiet wl={wl}", "--cpus", str(cpus), "--memory", str(mem)]
+    pfile = "perf.tmp"
+    if use_perf:
+        argv = ["perf", "stat", "-x,", "-o", pfile, "-e", "instructions:u,cycles:u,task-clock"] + argv
+    e = dict(os.environ, **env)
+    t = time.time()
+    r = subprocess.run(argv, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
+    wall = time.time() - t
+    out = r.stdout.decode("utf-8", "replace")
+    res = {"wall": round(wall, 3), "rc": r.returncode}
+    if use_perf and os.path.exists(pfile):
+        for line in open(pfile):
+            f = line.strip().split(",")
+            if len(f) > 2 and f[0].replace(".", "").isdigit():
+                ev = f[2].split(":")[0]
+                res[{"instructions": "insns", "cycles": "cycles", "task-clock": "cpu_ms"}.get(ev, ev)] = float(f[0])
+        os.unlink(pfile)
+    benches = re.findall(r"BENCH (\S+) hash=(\S+) t0=(\S+) t1=(\S+)", out)
+    end = re.search(r"BENCH-END up=(\S+)", out)
+    res["hashes"] = {b[0]: b[1] for b in benches}
+    res["gsecs"] = {b[0]: round(float(b[3]) - float(b[2]), 3) for b in benches}
+    res["uptime_end"] = float(end.group(1)) if end else None
+    res["ok"] = r.returncode == 0 and end is not None
+    if not res["ok"]:
+        res["tail"] = out[-600:] + r.stderr.decode("utf-8", "replace")[-600:]
+    return res
+
+
+def med(xs):
+    xs = [x for x in xs if x is not None]
+    return (statistics.median(xs), min(xs), max(xs)) if xs else (None, None, None)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", action="append", required=True)
+    ap.add_argument("--initrd", default="bench-initrd.cpio")
+    ap.add_argument("--wl", action="append", required=True)
+    ap.add_argument("-n", type=int, default=5)
+    ap.add_argument("--cpus", type=int, default=1)
+    ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--out", default="results.json")
+    a = ap.parse_args()
+    bins = dict(b.split("=", 1) for b in a.bin)
+    envs = {t: {} for t in bins}
+    for s in a.env:
+        tag, kv = s.split("=", 1)
+        k, v = kv.split("=", 1)
+        envs.setdefault(tag, {})[k] = v
+    use_perf = perf_ok()
+    print(f"perf counters: {'yes' if use_perf else 'NO (wall/cpu time only)'}", flush=True)
+    rows = []
+    for i in range(a.n):
+        for wl in a.wl:
+            for tag, path in bins.items():
+                env = dict({"CRATE_JIT_SINGLE_MAP": "1"}, **envs.get(tag, {}))
+                r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf)
+                r.update(tag=tag, wl=wl, i=i, cpus=a.cpus, initrd=a.initrd)
+                rows.append(r)
+                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cpu_ms", "gsecs")}), flush=True)
+    json.dump({"perf": use_perf, "rows": rows}, open(a.out, "w"), indent=1)
+
+    key = "insns" if use_perf else "wall"
+    lines = [f"### {a.initrd}, {a.cpus} vCPU, n={a.n}, metric: {'instructions (G)' if use_perf else 'wall s'} "
+             f"+ wall s + guest s", "", "| workload | " + " | ".join(bins) + " |", "|---|" + "---|" * len(bins)]
+    for wl in a.wl:
+        cells = []
+        for tag in bins:
+            rs = [r for r in rows if r["tag"] == tag and r["wl"] == wl]
+            bad = sum(not r["ok"] for r in rs)
+            m, lo, hi = med([r.get(key) for r in rs if r["ok"]])
+            w = med([r["wall"] for r in rs if r["ok"]])[0]
+            g = med([sum(r["gsecs"].values()) for r in rs if r["ok"] and r["gsecs"]])[0]
+            hs = {json.dumps(r["hashes"], sort_keys=True) for r in rs if r["ok"]}
+            if m is None:
+                cells.append(f"FAILED {bad}/{len(rs)}")
+                continue
+            sc = 1e9 if use_perf else 1
+            c = f"{m/sc:.3f} ({lo/sc:.3f}-{hi/sc:.3f}) wall {w:.2f}"
+            if g:
+                c += f" guest {g:.2f}"
+            if len(hs) > 1:
+                c += f" HASHES {len(hs)}"
+            if bad:
+                c += f" fail {bad}"
+            cells.append(c)
+        lines.append(f"| {wl} | " + " | ".join(cells) + " |")
+    s = "\n".join(lines) + "\n"
+    print(s)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(s + "\n")
+
+
+if __name__ == "__main__":
+    main()
