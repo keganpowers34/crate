@@ -45,7 +45,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::cache::FastHasher;
 use crate_core::memory::GuestMemory;
@@ -253,9 +253,35 @@ pub(crate) struct Fastmem {
 // only while no translated code of it runs.
 unsafe impl Send for Fastmem {}
 
+/// Host time spent (ns, with `CRATE_JIT_STATS`) re-reserving window pages
+/// (unmaps), mapping pages, and in the fault handler as a whole.
+pub(crate) static UNMAP_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAP_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FAULT_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Runs `f`, adding its host time to `to` when timing.
+pub(crate) fn timed<T>(to: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    if !timing() {
+        return f();
+    }
+    let t = std::time::Instant::now();
+    let r = f();
+    to.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    r
+}
+
 /// Reserves `len` bytes at `at` (or anywhere) with no access, or aborts: a
 /// window must never be left unreserved, where another mapping could land.
 fn reserve(at: u64, len: u64) -> u64 {
+    timed(&UNMAP_NS, || reserve_now(at, len))
+}
+
+fn reserve_now(at: u64, len: u64) -> u64 {
     let fixed = if at != 0 { libc::MAP_FIXED } else { 0 };
     // SAFETY: a private, inaccessible anonymous mapping, at `at` only within
     // our own reservation.
@@ -535,7 +561,7 @@ impl Fastmem {
         let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         // SAFETY: one page inside our own window (va < WIN_SIZE), replaced by
         // a page of the guest RAM file inside a RAM region.
-        let p = unsafe {
+        let p = timed(&MAP_NS, || unsafe {
             libc::mmap(
                 at as *mut libc::c_void,
                 PAGE as usize,
@@ -546,7 +572,7 @@ impl Fastmem {
                 fd,
                 (foff + (pa - gbase)) as libc::off_t,
             )
-        };
+        });
         if p == libc::MAP_FAILED {
             // Whatever the kernel left there, it is reserved again.
             reserve(at, PAGE);
@@ -812,7 +838,9 @@ mod handler {
                 let uc = &mut *(uc as *mut libc::ucontext_t);
                 let addr = (*info).si_addr() as u64;
                 let pc = uc.uc_mcontext.pc;
-                if let Some(to) = (*cpu).fastmem_fault(pc, addr) {
+                if let Some(to) = crate::fastmem::timed(&crate::fastmem::FAULT_NS, || {
+                    (*cpu).fastmem_fault(pc, addr)
+                }) {
                     uc.uc_mcontext.pc = to;
                     return;
                 }

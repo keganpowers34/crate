@@ -3103,10 +3103,13 @@ impl Cpu {
                 });
                 if let Some(fm) = self.fm.as_deref() {
                     eprintln!(
-                        "crate: cpu{} fastmem {:?} mapped={}",
+                        "crate: cpu{} fastmem {:?} mapped={} (all cpus: fault_ms={} map_ms={} unmap_ms={})",
                         self.cpu,
                         fm.stats,
-                        fm.mapped()
+                        fm.mapped(),
+                        crate::fastmem::FAULT_NS.load(Ordering::Relaxed) / 1_000_000,
+                        crate::fastmem::MAP_NS.load(Ordering::Relaxed) / 1_000_000,
+                        crate::fastmem::UNMAP_NS.load(Ordering::Relaxed) / 1_000_000,
                     );
                 }
                 eprintln!(
