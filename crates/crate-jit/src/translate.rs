@@ -572,6 +572,10 @@ pub struct Block {
     pub per_cpu: bool,
     /// Guard-table slots the block's guarded chains took (`Ctx::guard_slots`).
     pub guard_count: u32,
+    /// Where each guard slot is named, in the order taken: its ADD and LDR
+    /// (section, offset) and its literal, for moving a copy of the block to
+    /// other slots (`slot_places`).
+    pub slot_sites: Vec<((bool, u32), (bool, u32), Label)>,
     slow: Vec<SlowSite>,
     /// The slow-path literals (the instruction word, and its offset in the
     /// page), placed after the code of the section that uses them.
@@ -693,6 +697,17 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
     t
 }
 
+/// `Block::slot_places` of a block's `slot_sites` and finished `asm`.
+pub fn slot_places(
+    sites: &[((bool, u32), (bool, u32), Label)],
+    asm: &Asm,
+) -> Vec<[(bool, u32); 3]> {
+    sites
+        .iter()
+        .map(|&(add, ldr, lit)| [add, ldr, asm.place_of(lit)])
+        .collect()
+}
+
 /// A block that only raises the instruction abort for a fetch at `pc` that
 /// faulted with status `fsc`.
 pub fn fetch_fault(ctx: Ctx, pc: u64, fsc: u8, spare: Spare) -> Block {
@@ -720,6 +735,7 @@ impl Block {
             fetch_faulted: false,
             per_cpu: false,
             guard_count: 0,
+            slot_sites: Vec::new(),
             slow: spare.slow,
             literals: spare.literals,
             cache: RegCache::default(),
@@ -743,6 +759,13 @@ impl Block {
     /// the same words at the same PC (in the same context) translate the same.
     pub fn guest_len(&self) -> usize {
         self.ops.len()
+    }
+
+    /// After the code is laid out: for each guard slot taken, in order, the
+    /// (section is cold, byte offset) of its ADD, its LDR and its literal's
+    /// value.
+    pub fn slot_places(&self) -> Vec<[(bool, u32); 3]> {
+        slot_places(&self.slot_sites, &self.asm)
     }
 
     /// The block's memory, emptied, for the next translation.
@@ -2110,10 +2133,13 @@ impl Block {
                 let at = slot * 8;
                 assert!(at < 1 << 24, "guard slot {slot} out of reach");
                 self.asm.emit(ldr_imm(3, 15, SP, offsets::GUARD_TABLE));
-                if at >> 12 != 0 {
-                    self.asm.emit(add_imm(true, 15, 15, at >> 12, true));
-                }
+                // The ADD even for the first slots, so a copy of the block
+                // can be given any slots (`slot_places`).
+                let add = (self.asm.is_cold(), self.asm.here());
+                self.asm.emit(add_imm(true, 15, 15, at >> 12, true));
+                let ldr = (self.asm.is_cold(), self.asm.here());
                 self.asm.emit(ldr_imm(3, 15, 15, at & 0xfff));
+                self.slot_sites.push((add, ldr, literal));
             }
         }
         self.asm.emit(emit::sub_reg(true, 17, 17, 15));
@@ -2518,15 +2544,18 @@ impl Block {
         self.asm.emit(orr_reg(false, 15, 15, 16, LSL, 0));
         self.asm.cbnz(false, 15, slow);
         self.asm.mov_imm(15, (0x15 << 26) | (1 << 25) | imm as u64);
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, esr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, esr_el1))));
         emit::guest_va(&mut self.asm, 15, pc.wrapping_add(4), self.page << 12, 16);
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, elr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, elr_el1))));
         // SPSR: the flags and PSTATE, whose only bits are SPSel, EL (0
         // here), DAIF and SS, where the SPSR has them.
         self.asm.emit(mrs(15, NZCV));
         self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
         self.asm.emit(orr_reg(true, 15, 15, 16, LSL, 0));
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
         // EL1h, D, A, I and F masked, SS clear.
         self.asm.emit(and_imm(true, 16, 16, !PSTATE_SS_BIT));
         self.asm.emit(orr_imm(true, 16, 16, 0x3c0));
@@ -2535,14 +2564,22 @@ impl Block {
         self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
         // SP_EL0 = SP; SP = SP_EL1.
         self.asm.emit(ldr_imm(3, 15, SP, offsets::SP));
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, sp_el0))));
-        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm
+            .emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, sp_el1))));
         self.asm.emit(str_imm(3, 15, SP, offsets::SP));
         self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
         // The vector: VBAR, lower EL using AArch64, synchronous.
-        self.asm.emit(ldr_imm(3, JUMP_REG, SP, banked(offset_of!(Banked, vbar_el1))));
+        self.asm.emit(ldr_imm(
+            3,
+            JUMP_REG,
+            SP,
+            banked(offset_of!(Banked, vbar_el1)),
+        ));
         self.asm.emit(and_imm(true, JUMP_REG, JUMP_REG, !0x7ff));
-        self.asm.emit(add_imm(true, JUMP_REG, JUMP_REG, 0x400, false));
+        self.asm
+            .emit(add_imm(true, JUMP_REG, JUMP_REG, 0x400, false));
         self.asm.b_abs(self.ctx.stubs.jc_for(1, pc));
         self.asm.set_cold(true);
         self.asm.bind(slow);
@@ -2573,7 +2610,8 @@ impl Block {
         let slow = self.asm.label();
         let el1 = self.asm.label();
         let to_el1 = self.asm.label();
-        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        self.asm
+            .emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
         self.asm.emit(and_imm(true, 16, 15, 0b11000)); // M[4:3]: AArch32, EL2, EL3
         self.asm.cbnz(true, 16, slow);
         // (TBNZ reaches only 32 KiB, not the cold section.)
@@ -2587,14 +2625,17 @@ impl Block {
         self.asm.emit(ldr_imm(2, 17, SP, offsets::EXC_SLOW));
         self.asm.emit(orr_reg(false, 16, 16, 17, LSL, 0));
         self.asm.cbnz(false, 16, slow);
-        self.asm.emit(ldr_imm(3, 17, SP, banked(offset_of!(Banked, elr_el1))));
+        self.asm
+            .emit(ldr_imm(3, 17, SP, banked(offset_of!(Banked, elr_el1))));
         self.asm.emit(and_imm(true, 16, 17, 3));
         self.asm.cbnz(true, 16, slow);
         // Returning to EL0: SP_EL1 = SP; SP = SP_EL0.
         self.asm.tbnz(15, 2, to_el1);
         self.asm.emit(ldr_imm(3, 16, SP, offsets::SP));
-        self.asm.emit(str_imm(3, 16, SP, banked(offset_of!(Banked, sp_el1))));
-        self.asm.emit(ldr_imm(3, 16, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm
+            .emit(str_imm(3, 16, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm
+            .emit(ldr_imm(3, 16, SP, banked(offset_of!(Banked, sp_el0))));
         self.asm.emit(str_imm(3, 16, SP, offsets::SP));
         self.asm.bind(to_el1);
         self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));

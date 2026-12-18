@@ -12,7 +12,12 @@ It may be through the translator, a device, or how the C API hands the
 guest's output to the app.
 
 What the app passes through the C API is trusted: a bad configuration is the
-app's bug. A guest that hangs or stops only its own machine is not a security
+app's bug. The translation cache file (`crate_config_set_jit_cache`) is not:
+crate runs code from it only if it is authenticated with the app's key
+(HMAC-SHA-256), made by the same translator and settings, passes checks of
+every length, offset and relocation, and the guest's code still matches it
+word for word; anything else is ignored and translated afresh. Without a key
+from the app, the random key file beside the cache only catches damage. A guest that hangs or stops only its own machine is not a security
 issue either.
 
 ## Reporting

@@ -165,7 +165,11 @@ fn backend(config: &Config) -> Result<Box<dyn CpuBackend + Send>, Status> {
             JitRegion::shared(size).map_err(fail_with)?
         }
     };
-    Ok(Box::new(Jit::new().in_region(region)))
+    let jit = Jit::new().in_region(region);
+    Ok(Box::new(match &config.jit_cache {
+        Some((path, key)) => jit.with_translation_cache(path, key.as_deref()),
+        None => jit,
+    }))
 }
 
 fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status> {

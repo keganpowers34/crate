@@ -46,6 +46,7 @@ use crate_host::jit::JitRegion;
 
 use crate::asm::*;
 use crate::emit::{self, Stubs};
+use crate::pcache::{self, PCache};
 use crate::translate::{self, Ctx};
 
 /// Identifies a translation.
@@ -78,7 +79,7 @@ impl Hasher for FastHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// How many guest instructions a block may hold before it is cut off.
 const MAX_BLOCK: usize = 512;
@@ -162,6 +163,8 @@ pub struct CodeCache {
     sepoch: u64,
     /// Shared blocks this CPU looked up (statistics).
     pub shared_views: u64,
+    /// Translations kept from earlier runs, and for later ones (`pcache`).
+    pcache: Option<Arc<PCache>>,
 }
 
 /// The code all of a machine's CPUs run: kernel (EL1) blocks, translated
@@ -401,23 +404,65 @@ impl SharedCode {
             mpidr: 0,
             ..ctx
         };
-        let spare = std::mem::take(&mut inner.cache.spare);
-        let block = translate::translate(ctx, pc, words, MAX_BLOCK, spare);
-        if block.per_cpu || block.fetch_faulted {
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            inner.cache.spare = block.into_spare();
-            return None;
-        }
-        let slots = block.guard_count;
         let page = key.pa >> 12;
-        if verify_templates() {
-            let n = block.guest_len().min(words.len());
-            inner.guest.insert(key, words[..n].to_vec());
-        }
         let before = inner.cache.cursor;
-        let Ok(entry) = inner.cache.install(key, block, None) else {
-            self.retire(inner);
-            return None;
+        // Kept from an earlier run (or another page), given this block's
+        // slots.
+        let kept = inner.cache.pcache.clone();
+        let pmode = key.mode | (ctx.fast as u32) << 8 | pcache::SHARED;
+        let mut placed = None;
+        if let Some(store) = &kept {
+            if let Some(blob) = store.lookup(pmode, pc, words, &inner.cache.layout()) {
+                match pcache::Entry::parse(blob.words()) {
+                    Some(e) => match inner.cache.install_persisted(key, &e, ctx.guard_slots) {
+                        Ok(entry) => {
+                            if store.verify {
+                                inner
+                                    .cache
+                                    .verify_persisted(entry, &e, ctx, words, MAX_BLOCK);
+                            }
+                            if verify_templates() {
+                                inner.guest.insert(key, e.guest.to_vec());
+                            }
+                            placed = Some((entry, e.guard_count()));
+                        }
+                        Err(Placing::Full) => {
+                            self.retire(inner);
+                            return None;
+                        }
+                        Err(Placing::Bad) => store.refuse(),
+                    },
+                    None => store.refuse(),
+                }
+            }
+        }
+        let (entry, slots) = match placed {
+            Some(p) => p,
+            None => {
+                let spare = std::mem::take(&mut inner.cache.spare);
+                let block = translate::translate(ctx, pc, words, MAX_BLOCK, spare);
+                if block.per_cpu || block.fetch_faulted {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    inner.cache.spare = block.into_spare();
+                    return None;
+                }
+                let slots = block.guard_count;
+                if verify_templates() {
+                    let n = block.guest_len().min(words.len());
+                    inner.guest.insert(key, words[..n].to_vec());
+                }
+                let persist = kept.as_deref().map(|store| Persist {
+                    store,
+                    mode: pmode,
+                    pc,
+                    words,
+                });
+                let Ok(entry) = inner.cache.install_kept(key, block, None, persist) else {
+                    self.retire(inner);
+                    return None;
+                };
+                (entry, slots)
+            }
         };
         self.made.fetch_add(1, Ordering::Relaxed);
         inner.next_slot += slots;
@@ -599,6 +644,11 @@ impl SharedCode {
         inner.cache.invalidate_page(pa);
     }
 
+    /// Takes kept translations from `store` and leaves new ones there.
+    pub fn persist(&self, store: Arc<PCache>) {
+        self.inner.lock().unwrap().cache.persist(store);
+    }
+
     /// Drops every shared block.
     pub fn invalidate_all(&self) {
         let mut inner = self.inner.lock().unwrap();
@@ -702,6 +752,22 @@ struct Keep<'a> {
     key: TemplateKey,
     guest: &'a [u32],
     layout: [u64; 12],
+}
+
+/// What a translation is to leave in the persistent store.
+struct Persist<'a> {
+    store: &'a PCache,
+    mode: u32,
+    pc: u64,
+    words: &'a [u32],
+}
+
+/// Why a kept block was not placed.
+enum Placing {
+    /// No room: after emptying the cache it may be.
+    Full,
+    /// A branch would not reach where it goes: translate it instead.
+    Bad,
 }
 
 impl Template {
@@ -885,6 +951,7 @@ impl CodeCache {
             sepoch: 0,
             shared_views: 0,
             own_chains,
+            pcache: None,
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -894,6 +961,12 @@ impl CodeCache {
     /// Shares translations with the other caches given the same templates.
     pub fn share(&mut self, templates: Arc<Templates>) {
         self.shared = Some(templates);
+    }
+
+    /// Takes translations from `store` instead of translating where it has
+    /// them, and leaves its own there.
+    pub fn persist(&mut self, store: Arc<PCache>) {
+        self.pcache = Some(store);
     }
 
     /// Runs the kernel (EL1) code from `code`, which the other CPUs given it
@@ -1105,6 +1178,17 @@ impl CodeCache {
                 return entry;
             }
         }
+        // Kept from an earlier run, or from another page in this one.
+        let store = self
+            .pcache
+            .clone()
+            .filter(|_| !ctx.debug && ctx.guard_slots.is_none());
+        let pmode = key.mode | (ctx.fast as u32) << 8;
+        if let Some(store) = &store {
+            if let Some(entry) = self.from_store(store, key, pmode, pc, words, ctx, limit) {
+                return entry;
+            }
+        }
         let keep = |s: &Self| {
             shared.as_deref().map(|templates| Keep {
                 templates,
@@ -1116,7 +1200,13 @@ impl CodeCache {
         let spare = std::mem::take(&mut self.spare);
         let block = translate::translate(ctx, pc, words, limit, spare);
         let k = keep(self);
-        self.install(key, block, k).unwrap_or_else(|_| {
+        let p = store.as_deref().map(|store| Persist {
+            store,
+            mode: pmode,
+            pc,
+            words,
+        });
+        self.install_kept(key, block, k, p).unwrap_or_else(|_| {
             self.reset();
             let block = translate::translate(
                 Ctx {
@@ -1129,9 +1219,177 @@ impl CodeCache {
                 translate::Spare::default(),
             );
             let k = keep(self);
-            self.install(key, block, k)
+            let p = store.as_deref().map(|store| Persist {
+                store,
+                mode: pmode,
+                pc,
+                words,
+            });
+            self.install_kept(key, block, k, p)
                 .expect("a block in an empty cache")
         })
+    }
+
+    /// Places the block for `key` from `store` if it has it, for the words
+    /// at `pc`; None to translate it.
+    #[allow(clippy::too_many_arguments)]
+    fn from_store(
+        &mut self,
+        store: &PCache,
+        key: BlockKey,
+        mode: u32,
+        pc: u64,
+        words: &[u32],
+        ctx: Ctx,
+        limit: usize,
+    ) -> Option<u64> {
+        let blob = store.lookup(mode, pc, words, &self.layout())?;
+        let Some(e) = pcache::Entry::parse(blob.words()) else {
+            store.refuse();
+            return None;
+        };
+        let entry = match self.install_persisted(key, &e, None) {
+            Ok(entry) => entry,
+            Err(Placing::Full) => {
+                self.reset();
+                match self.install_persisted(key, &e, None) {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        store.refuse();
+                        return None;
+                    }
+                }
+            }
+            Err(Placing::Bad) => {
+                store.refuse();
+                return None;
+            }
+        };
+        if store.verify {
+            self.verify_persisted(entry, &e, ctx, words, limit);
+        }
+        Some(entry)
+    }
+
+    /// Checks that the kept block placed at `entry` is word for word what
+    /// translating it here would have made at the PC it was made for
+    /// (`CRATE_JIT_PCACHE_VERIFY`).
+    fn verify_persisted(
+        &mut self,
+        entry: u64,
+        e: &pcache::Entry,
+        ctx: Ctx,
+        words: &[u32],
+        limit: usize,
+    ) {
+        let mut block = translate::translate(
+            Ctx {
+                stubs: self.stubs,
+                ..ctx
+            },
+            e.pc,
+            words,
+            limit,
+            translate::Spare::default(),
+        );
+        let off = (entry - self.exec(0)) as usize;
+        let cold = self.cold;
+        let room = (block.asm.size_bound() + 16, block.asm.cold_size());
+        block.asm.finish_split(entry, self.exec(cold));
+        let read = |at: usize, n: usize| -> Vec<u32> {
+            // SAFETY: inside the region, just written.
+            unsafe {
+                std::slice::from_raw_parts(self.region.exec_base().add(at).cast::<u32>(), n)
+                    .to_vec()
+            }
+        };
+        let cold_words = block.asm.cold_words();
+        let ok = room == e.room
+            && block.guest_len() == e.guest.len()
+            && read(off, block.asm.words.len()) == block.asm.words
+            && e.code.len() == block.asm.words.len()
+            && e.cold.len() == cold_words.len()
+            && (cold_words.is_empty() || read(cold, cold_words.len()) == cold_words);
+        if !ok {
+            panic!(
+                "a kept block placed at {entry:#x} for guest pc {:#x} differs from its translation",
+                e.pc
+            );
+        }
+        VERIFIED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Places a kept block here: its words, with those that depend on where
+    /// the code is moved along with it. Refuses (`Placing::Bad`) one whose
+    /// relocated branches would not reach, before writing anything.
+    fn install_persisted(
+        &mut self,
+        key: BlockKey,
+        e: &pcache::Entry,
+        first_slot: Option<u32>,
+    ) -> Result<u64, Placing> {
+        let (off, cold) = self
+            .reserve(e.room.0, e.room.1)
+            .map_err(|_| Placing::Full)?;
+        let (code_at, cold_at, base) = (self.exec(off), self.exec(cold), self.exec(0));
+        let moved = |to: RelocTo| match to {
+            RelocTo::Code => code_at.wrapping_sub(e.code_at),
+            RelocTo::Cold => cold_at.wrapping_sub(e.cold_at),
+            RelocTo::Region => base.wrapping_sub(e.base),
+        };
+        let mut code = std::mem::take(&mut self.scratch);
+        code.clear();
+        code.extend_from_slice(e.code);
+        let mut cold_words = std::mem::take(&mut self.scratch_cold);
+        cold_words.clear();
+        cold_words.extend_from_slice(e.cold);
+        let mut ok = true;
+        for r in e.relocs() {
+            let (words, site_moved) = if r.cold {
+                (&mut cold_words, cold_at.wrapping_sub(e.cold_at))
+            } else {
+                (&mut code, code_at.wrapping_sub(e.code_at))
+            };
+            let i = r.at as usize / 4;
+            if r.address {
+                let v = (words[i] as u64 | (words[i + 1] as u64) << 32).wrapping_add(moved(r.to));
+                words[i] = v as u32;
+                words[i + 1] = (v >> 32) as u32;
+            } else {
+                let delta = r
+                    .kind
+                    .delta(words[i])
+                    .wrapping_add(moved(r.to).wrapping_sub(site_moved) as i64);
+                if !r.kind.fits(delta) {
+                    ok = false;
+                    break;
+                }
+                words[i] = r.kind.redo(words[i], delta);
+            }
+        }
+        if e.guard_count() > 0 {
+            match first_slot {
+                Some(first) => e.give_slots(first, &mut code, &mut cold_words),
+                None => ok = false,
+            }
+        }
+        if ok {
+            if !cold_words.is_empty() {
+                let mut w = self.region.writer();
+                w.write_words(cold, &cold_words);
+                drop(w);
+                self.dirty.push((cold, cold_words.len() * 4));
+                self.cold = cold;
+            }
+            self.put(&code);
+        }
+        self.scratch = code;
+        self.scratch_cold = cold_words;
+        if !ok {
+            return Err(Placing::Bad);
+        }
+        self.add_entries(key, off, e.entries());
+        Ok(self.exec(off))
     }
 
     /// A block that only raises an instruction abort; run once, never cached.
@@ -1244,15 +1502,27 @@ impl CodeCache {
     fn install(
         &mut self,
         key: BlockKey,
+        block: translate::Block,
+        keep: Option<Keep>,
+    ) -> Result<u64, TranslateError> {
+        self.install_kept(key, block, keep, None)
+    }
+
+    /// `install`, leaving a template for the other CPUs (`keep`) and an entry
+    /// in the persistent store (`persist`) where the block may be copied.
+    fn install_kept(
+        &mut self,
+        key: BlockKey,
         mut block: translate::Block,
         keep: Option<Keep>,
+        persist: Option<Persist>,
     ) -> Result<u64, TranslateError> {
         // Before resolving the block's branches: one to the stubs from past
         // the end of the capacity would not reach them.
         let guest_len = block.guest_len();
         let asm = &mut block.asm;
         // A template needs to know which words depend on where the code is.
-        asm.keep_relocs = keep.is_some();
+        asm.keep_relocs = keep.is_some() || persist.is_some();
         let room = (asm.size_bound() + 16, asm.cold_size());
         let (off, cold) = self.reserve(room.0, room.1)?;
         let (code_at, cold_at) = (self.exec(off), self.exec(cold));
@@ -1275,7 +1545,28 @@ impl CodeCache {
                 .iter()
                 .map(|&(pc, label)| (pc.wrapping_sub(start), asm.offset_of(label) as usize));
             let (base, end) = (self.exec(0), self.exec(self.capacity));
-            if let Some(k) = keep.filter(|_| !block.per_cpu && asm.externals_within(base, end)) {
+            let copyable = !block.per_cpu && asm.externals_within(base, end);
+            if let Some(p) = persist.filter(|_| copyable) {
+                let entries: Vec<(u64, usize)> = entries.clone().collect();
+                let slots = translate::slot_places(&block.slot_sites, asm);
+                p.store.record(&pcache::Made {
+                    mode: p.mode,
+                    pc: p.pc,
+                    words: p.words,
+                    guest_len,
+                    code: &asm.words,
+                    cold: cold_words,
+                    relocs: asm.relocs(),
+                    entries: &entries,
+                    slots: &slots,
+                    code_at,
+                    cold_at,
+                    base,
+                    room,
+                    layout: self.layout(),
+                });
+            }
+            if let Some(k) = keep.filter(|_| copyable) {
                 let n = guest_len.min(k.guest.len());
                 k.templates.made.fetch_add(1, Ordering::Relaxed);
                 k.templates.put(
@@ -1741,6 +2032,71 @@ mod tests {
     ];
 
     #[test]
+    fn a_kept_block_is_placed_in_a_later_run_as_its_translation_would_be() {
+        let path = std::env::temp_dir().join(format!("crate-pcache-cache-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let key = [5u8; 32];
+        let new_cache =
+            || CodeCache::with_region(JitRegion::new_dual(1 << 20).unwrap(), 0x1000, true);
+        let k = |pa| BlockKey { pa, mode: 1 };
+        let pc = 0xffff_8000_0000_1040;
+        // An unrelated block first, so the next is placed elsewhere.
+        let other = [0x9100_0400u32, 0x9100_0400, 0xd65f_03c0];
+        {
+            let store = PCache::open(&path, Some(&key)).unwrap();
+            let mut first = new_cache();
+            first.persist(store.clone());
+            tr(&mut first, k(0x4000_1040), pc, &CODE, 0);
+            assert_eq!(store.made.load(Ordering::Relaxed), 1);
+            store.save().unwrap();
+        }
+        let store = PCache::open(&path, Some(&key)).unwrap();
+        assert_eq!(store.loaded, 1, "{:?}", store.refused);
+        let mut later = new_cache();
+        later.persist(store.clone());
+        let mut alone = new_cache();
+        for c in [&mut later, &mut alone] {
+            tr(c, k(0x5000_0000), 0x1_0000, &other, 0);
+        }
+        // Another physical page, another virtual address, the same offset.
+        let at = tr(&mut later, k(0x7000_2040), 0x40_0000_3040, &CODE, 0);
+        assert_eq!(store.hits.load(Ordering::Relaxed), 1);
+        let mine = tr(&mut alone, k(0x7000_2040), pc, &CODE, 0);
+        assert_eq!(
+            at - later.exec(0),
+            mine - alone.exec(0),
+            "laid out the same"
+        );
+        assert_eq!(later.cursor, alone.cursor);
+        assert_eq!(later.cold, alone.cold);
+        assert_eq!(code(&later, at, 64), code(&alone, mine, 64));
+        // Its further entry (the call's return point) came with it.
+        assert!(later.lookup(&k(0x7000_204c)).is_some());
+        // Other words: translated.
+        let mut changed = CODE;
+        changed[3] = 0x9100_0c00;
+        tr(&mut later, k(0x7000_3040), pc, &changed, 0);
+        assert_eq!(store.hits.load(Ordering::Relaxed), 1);
+        assert_eq!(store.made.load(Ordering::Relaxed), 2);
+        // Single-step blocks are neither taken nor kept.
+        let ctx = Ctx {
+            debug: true,
+            ..el1_ctx(&later, 0)
+        };
+        later.translate(
+            BlockKey {
+                pa: 0x7000_4040,
+                mode: 5,
+            },
+            pc,
+            &CODE,
+            ctx,
+        );
+        assert_eq!(store.made.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn another_cpu_places_the_same_code_without_translating() {
         let (templates, mut caches) = sharing(3);
         // A cache of its own, translating everything itself.
@@ -1963,6 +2319,53 @@ mod tests {
     fn in_region(c: &CodeCache, e: u64) -> bool {
         let base = c.region.exec_base() as u64;
         (base..base + c.capacity as u64).contains(&e)
+    }
+
+    #[test]
+    fn kept_kernel_code_is_given_its_own_guard_slots() {
+        let path = std::env::temp_dir().join(format!("crate-pcache-slots-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let secret = [6u8; 32];
+        let k = |pa| BlockKey { pa, mode: 1 };
+        let pc = 0xffff_8000_0000_1000;
+        // b +0x1000 (a guarded chain to the next page), and add; b +0x1000.
+        let far = [0x1400_0400u32];
+        let two = [0x9100_0400u32, 0x1400_0400];
+        {
+            let store = PCache::open(&path, Some(&secret)).unwrap();
+            let (code, mut caches) = shared_pair(1 << 20);
+            code.persist(store.clone());
+            tr(&mut caches[0], k(0x4000_1000), pc, &far, 0);
+            assert_eq!(code.slots.load(Ordering::Relaxed), 1);
+            assert_eq!(store.made.load(Ordering::Relaxed), 1);
+            store.save().unwrap();
+        }
+        let store = PCache::open(&path, Some(&secret)).unwrap();
+        assert_eq!(store.loaded, 1, "{:?}", store.refused);
+        let (code, mut caches) = shared_pair(1 << 20);
+        code.persist(store.clone());
+        let (fresh, mut fcaches) = shared_pair(1 << 20);
+        // Slot 0 taken first, so the kept block's chain goes to slot 1.
+        for c in [&mut caches[0], &mut fcaches[0]] {
+            tr(c, k(0x5000_2000), 0x3000, &two, 0);
+        }
+        let a = tr(&mut caches[0], k(0x6000_3000), pc + 0x2000, &far, 0);
+        let b = tr(&mut fcaches[0], k(0x6000_3000), pc, &far, 0);
+        assert_eq!(store.hits.load(Ordering::Relaxed), 1);
+        assert!(code.contains(a) && fresh.contains(b));
+        assert_eq!(code.slots.load(Ordering::Relaxed), 2);
+        let (x, y) = (code.inner.lock().unwrap(), fresh.inner.lock().unwrap());
+        let (cx, cy) = (&x.cache, &y.cache);
+        assert_eq!((cx.cursor, cx.cold), (cy.cursor, cy.cold));
+        let words = |c: &CodeCache, at: usize, n: usize| super::tests::code(c, c.exec(at), n / 4);
+        assert_eq!(words(cx, 0, cx.cursor), words(cy, 0, cy.cursor));
+        let end = cx.segment;
+        assert_eq!(
+            words(cx, cx.cold, end - cx.cold),
+            words(cy, cy.cold, end - cy.cold)
+        );
+        drop((x, y));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

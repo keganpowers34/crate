@@ -446,6 +446,29 @@ shared blocks (the others drop their own lookups of them as they apply it),
 and a block translated from words read before such a drop is not shared, so
 an old translation cannot become everyone's.
 
+**Translations kept between runs** (`pcache`; `crate_config_set_jit_cache`,
+`crate-run --jit-cache`, off without a path or with `CRATE_JIT_PCACHE=0`).
+A block's translation depends only on its mode (EL, fast paths, private or
+shared code), the offset of its PC in the page, the guest words it was
+decoded from and the translator: `translate` takes no physical address, and
+the code is already run at every virtual address its page is mapped at. So
+blocks are kept, with the relocations templates use (and, for shared kernel
+code, where each guarded chain names its guard slot, which a copy is given
+afresh), under a hash of (mode, PC offset, the first guest words), and a
+copy is placed instead of translating only when the guest words now at the
+PC are word for word the ones it was made from. Identical code met again at
+another physical page in the same run is placed from the in-memory entries
+too. The file is untrusted input: it is authenticated with HMAC-SHA-256
+(key from the app, or a random key in `PATH.key`), must carry the same
+translator source hash, `CRATE_JIT_*` settings and stub layout, and every
+length, offset, relocation target and slot site of an entry is checked
+before use; a relocated branch that would not reach is refused and the block
+translated. The file is read at start and rewritten at stop when at least a
+32nd of it is new (`CRATE_JIT_PCACHE_SAVE=1`: always), keeping entries used
+or made in the run and others for up to 8 rewrites, within
+`CRATE_JIT_PCACHE_MB` (64). `CRATE_JIT_PCACHE_VERIFY=1` translates every
+placed block again and panics if it differs.
+
 **Maintenance across CPUs.** A CPU that invalidates something for the inner
 shareable domain applies it to itself and posts it to the others' queues,
 which each applies in its dispatcher before it runs guest code again. A TLB
