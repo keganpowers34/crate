@@ -56,10 +56,10 @@ use crate::cache::FastHasher;
 use crate::sha256;
 
 const MAGIC: [u32; 2] = [u32::from_le_bytes(*b"CRAT"), u32::from_le_bytes(*b"EPC1")];
-const VERSION: u32 = 2;
-/// Words before the index: magic, version, count, fingerprint (8), layout
-/// (24), data words, reserved.
-const HEADER: usize = 38;
+const VERSION: u32 = 3;
+/// Words before the index: magic, version, count, fingerprint (8), the
+/// layouts of private and shared code (2 x 24), data words, reserved.
+const HEADER: usize = 62;
 /// Words of an entry before its code.
 const ENTRY_HEADER: usize = 19;
 /// Runs an entry may go unused before it is dropped.
@@ -80,12 +80,14 @@ pub struct PCache {
     key: Vec<u8>,
     budget: usize,
     fingerprint: [u8; 32],
-    file: Option<FileStore>,
+    /// Set once the file is read and checked (`open_in_background`).
+    file: std::sync::OnceLock<Option<FileStore>>,
+    loading: Mutex<Option<std::thread::JoinHandle<()>>>,
     new: Mutex<NewStore>,
     /// The layout of the caches recording (the first one's).
-    layout: Mutex<Option<Layout>>,
+    layout: Mutex<[Option<Layout>; 2]>,
     pub verify: bool,
-    pub loaded: u64,
+    pub loaded: AtomicU64,
     /// Blocks placed from the file, and from this run's entries.
     pub hits: AtomicU64,
     pub new_hits: AtomicU64,
@@ -97,7 +99,7 @@ pub struct PCache {
     /// Entries made.
     pub made: AtomicU64,
     /// Why the file was not used, if it was not.
-    pub refused: Option<String>,
+    pub refused: Mutex<Option<String>>,
 }
 
 struct FileStore {
@@ -106,8 +108,13 @@ struct FileStore {
     data: std::ops::Range<usize>,
     /// (hash, offset in `data`, words), sorted by hash.
     index: Vec<(u64, u32, u32)>,
+    /// Where the hashes with each value of their top `bits` bits start in
+    /// `index` (one more at the end).
+    starts: Vec<u32>,
+    bits: u32,
     used: Vec<AtomicU8>,
-    layout: Layout,
+    /// Of private and shared code (`kind`); zero: none kept.
+    layout: [Layout; 2],
 }
 
 #[derive(Default)]
@@ -380,6 +387,11 @@ impl<'a> Entry<'a> {
     }
 }
 
+/// Which layout an entry of `mode` was made for: 0 private, 1 shared code.
+fn kind(mode: u32) -> usize {
+    (mode & SHARED != 0) as usize
+}
+
 /// Whether two stub layouts are the same (a loop: the C library's `memcmp`
 /// may go a byte at a time).
 fn same_layout(a: &Layout, b: &Layout) -> bool {
@@ -485,6 +497,24 @@ impl FileStore {
         &self.words[at..at + len as usize]
     }
 
+    /// Whether the file holds an entry for the same block as `w` (`hash`).
+    fn has(&self, hash: u64, w: &[u32]) -> bool {
+        let Some(e) = Entry::parse_parts(w) else {
+            return false;
+        };
+        let b = (hash >> (64 - self.bits)) as usize;
+        self.index[self.starts[b] as usize..self.starts[b + 1] as usize]
+            .iter()
+            .filter(|&&(h, _, _)| h == hash)
+            .filter_map(|&(_, off, len)| Entry::parse_parts(self.entry(off, len)))
+            .any(|f| {
+                f.mode == e.mode
+                    && f.pc & 0xfff == e.pc & 0xfff
+                    && f.avail == e.avail
+                    && f.guest == e.guest
+            })
+    }
+
     fn data_bytes(&self) -> usize {
         self.data.len() * 4
     }
@@ -513,6 +543,28 @@ impl PCache {
     /// translator's or fails any check gives an empty store (`refused` says
     /// why), to be written afresh.
     pub fn open(path: &Path, key: Option<&[u8]>) -> std::io::Result<Arc<PCache>> {
+        let store = Self::new(path, key)?;
+        store.read_file();
+        Ok(store)
+    }
+
+    /// `open`, reading and checking the file on a thread of its own, so the
+    /// machine starts at once: until the file is ready, blocks are translated
+    /// (and kept, for the file to have them if it is missing them).
+    pub fn open_in_background(path: &Path, key: Option<&[u8]>) -> std::io::Result<Arc<PCache>> {
+        let store = Self::new(path, key)?;
+        let s = store.clone();
+        let handle = std::thread::Builder::new()
+            .name("crate-pcache".into())
+            .spawn(move || s.read_file());
+        match handle {
+            Ok(h) => *store.loading.lock().unwrap() = Some(h),
+            Err(_) => store.read_file(),
+        }
+        Ok(store)
+    }
+
+    fn new(path: &Path, key: Option<&[u8]>) -> std::io::Result<Arc<PCache>> {
         let key = match key {
             Some(k) => k.to_vec(),
             None => key_file(path)?,
@@ -521,9 +573,31 @@ impl PCache {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(DEFAULT_BUDGET, |mb| mb << 20);
-        let fingerprint = fingerprint();
-        let (file, refused) = match read_words(path, budget) {
-            Ok(Some(words)) => match Self::load(words, &key, &fingerprint) {
+        Ok(Arc::new(PCache {
+            path: path.to_owned(),
+            key,
+            budget,
+            fingerprint: fingerprint(),
+            file: std::sync::OnceLock::new(),
+            loading: Mutex::new(None),
+            new: Mutex::new(NewStore::default()),
+            layout: Mutex::new([None; 2]),
+            verify: std::env::var_os("CRATE_JIT_PCACHE_VERIFY").is_some_and(|v| v != "0"),
+            loaded: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            new_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            bad: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            refused: Mutex::new(None),
+        }))
+    }
+
+    /// Reads and checks the file, and makes it the store's.
+    fn read_file(&self) {
+        let (file, refused) = match read_words(&self.path, self.budget) {
+            Ok(Some(words)) => match Self::load(words, &self.key, &self.fingerprint) {
                 Ok(f) => (Some(f), None),
                 Err(why) => (None, Some(why.to_string())),
             },
@@ -534,25 +608,25 @@ impl PCache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some("no file".into())),
             Err(e) => (None, Some(e.to_string())),
         };
-        let loaded = file.as_ref().map_or(0, |f| f.index.len() as u64);
-        Ok(Arc::new(PCache {
-            path: path.to_owned(),
-            key,
-            budget,
-            fingerprint,
-            file,
-            new: Mutex::new(NewStore::default()),
-            layout: Mutex::new(None),
-            verify: std::env::var_os("CRATE_JIT_PCACHE_VERIFY").is_some_and(|v| v != "0"),
-            loaded,
-            hits: AtomicU64::new(0),
-            new_hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            stale: AtomicU64::new(0),
-            bad: AtomicU64::new(0),
-            made: AtomicU64::new(0),
-            refused,
-        }))
+        self.loaded.store(
+            file.as_ref().map_or(0, |f| f.index.len() as u64),
+            Ordering::Relaxed,
+        );
+        *self.refused.lock().unwrap() = refused;
+        let _ = self.file.set(file);
+    }
+
+    /// The file's entries, once they are ready.
+    fn file(&self) -> Option<&FileStore> {
+        self.file.get().and_then(Option::as_ref)
+    }
+
+    /// Waits for the file to be read.
+    pub fn wait(&self) {
+        let h = self.loading.lock().unwrap().take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
     }
 
     /// Checks and indexes a file's words.
@@ -572,14 +646,16 @@ impl PCache {
             return Err("another translator or other settings");
         }
         let count = w[3] as usize;
-        let data_words = w[36] as usize;
+        let data_words = w[60] as usize;
         let data_at = HEADER + count * 4;
         if data_at.checked_add(data_words) != Some(w.len()) {
             return Err("bad size");
         }
-        let mut layout = [0u64; 12];
-        for (i, l) in layout.iter_mut().enumerate() {
-            *l = u64_at(w, 12 + 2 * i);
+        let mut layout = [[0u64; 12]; 2];
+        for (k, lk) in layout.iter_mut().enumerate() {
+            for (i, l) in lk.iter_mut().enumerate() {
+                *l = u64_at(w, 12 + 24 * k + 2 * i);
+            }
         }
         let mut index = Vec::with_capacity(count);
         for i in 0..count {
@@ -597,10 +673,20 @@ impl PCache {
         }
         let data = data_at..data_at + data_words;
         let used = (0..count).map(|_| AtomicU8::new(0)).collect();
+        let bits = (usize::BITS - count.leading_zeros()).max(1);
+        let mut starts = Vec::with_capacity((1 << bits) + 1);
+        for (i, &(h, _, _)) in index.iter().enumerate() {
+            while starts.len() <= (h >> (64 - bits)) as usize {
+                starts.push(i as u32);
+            }
+        }
+        starts.resize((1 << bits) + 1, count as u32);
         Ok(FileStore {
             words: file,
             data,
             index,
+            starts,
+            bits,
             used,
             layout,
         })
@@ -612,14 +698,14 @@ impl PCache {
         let hash = key_hash(mode, pc, words);
         let mut stale = false;
         if let Some(f) = self
-            .file
-            .as_ref()
-            .filter(|f| same_layout(&f.layout, layout))
+            .file()
+            .filter(|f| same_layout(&f.layout[kind(mode)], layout))
         {
-            let first = f.index.partition_point(|&(h, _, _)| h < hash);
-            for (i, &(h, off, len)) in f.index[first..].iter().enumerate() {
+            let b = (hash >> (64 - f.bits)) as usize;
+            let (first, end) = (f.starts[b] as usize, f.starts[b + 1] as usize);
+            for (i, &(h, off, len)) in f.index[first..end].iter().enumerate() {
                 if h != hash {
-                    break;
+                    continue;
                 }
                 let w = f.entry(off, len);
                 match Entry::parse_parts(w) {
@@ -709,8 +795,8 @@ impl PCache {
         debug_assert!(Entry::parse(&v).is_some());
         {
             let mut l = self.layout.lock().unwrap();
-            match &*l {
-                None => *l = Some(m.layout),
+            match &l[kind(m.mode)] {
+                None => l[kind(m.mode)] = Some(m.layout),
                 Some(l) if !same_layout(l, &m.layout) => return,
                 Some(_) => {}
             }
@@ -733,20 +819,28 @@ impl PCache {
     /// little new to be worth rewriting it (`CRATE_JIT_PCACHE_SAVE=1`
     /// rewrites it whatever).
     pub fn save(&self) -> std::io::Result<(usize, usize)> {
-        let layout = match (*self.layout.lock().unwrap(), &self.file) {
-            (Some(l), _) => l,
-            (None, Some(f)) => f.layout,
-            (None, None) => return Ok((0, 0)),
-        };
+        self.wait();
+        let mine = *self.layout.lock().unwrap();
+        let file = self.file();
+        if mine == [None; 2] && file.is_none() {
+            return Ok((0, 0));
+        }
+        // Each kind's layout: this run's, else the file's.
+        let layout: [Layout; 2] = std::array::from_fn(|k| {
+            mine[k].unwrap_or_else(|| file.map_or([0; 12], |f| f.layout[k]))
+        });
         let new = self.new.lock().unwrap();
-        let file = self
-            .file
-            .as_ref()
-            .filter(|f| same_layout(&f.layout, &layout));
+        // Made while the file was being read: some it has already.
+        let fresh: Vec<&(u64, Arc<[u32]>)> = new
+            .entries
+            .iter()
+            .filter(|(h, w)| file.is_none_or(|f| !f.has(*h, w)))
+            .collect();
+        let fresh_bytes: usize = fresh.iter().map(|(_, w)| w.len() * 4).sum();
         let always = std::env::var_os("CRATE_JIT_PCACHE_SAVE").is_some_and(|v| v != "0");
         if let Some(f) = file {
             // A few blocks more are not worth writing every entry again.
-            if !always && new.bytes < f.data_bytes() / 32 {
+            if !always && fresh_bytes < f.data_bytes() / 32 {
                 return Ok((0, 0));
             }
         }
@@ -756,6 +850,9 @@ impl PCache {
             for (i, &(h, off, len)) in f.index.iter().enumerate() {
                 // At least a header long (`load`).
                 let w = f.entry(off, len);
+                if !same_layout(&f.layout[kind(w[0])], &layout[kind(w[0])]) {
+                    continue;
+                }
                 let age = if f.used[i].load(Ordering::Relaxed) != 0 {
                     0
                 } else {
@@ -766,7 +863,7 @@ impl PCache {
                 }
             }
         }
-        for (h, w) in &new.entries {
+        for (h, w) in fresh {
             keep.push((0, *h, w));
         }
         keep.sort_by_key(|k| k.0);
@@ -786,8 +883,8 @@ impl PCache {
         for c in self.fingerprint.chunks_exact(4) {
             head.push(u32::from_le_bytes(c.try_into().unwrap()));
         }
-        for l in layout {
-            push_u64(&mut head, l);
+        for l in layout.iter().flatten() {
+            push_u64(&mut head, *l);
         }
         head.push(data_words as u32);
         head.push(0);
@@ -823,16 +920,18 @@ impl PCache {
 
     /// One line of statistics.
     pub fn stats(&self) -> String {
+        self.wait();
+        let refused = self.refused.lock().unwrap().clone();
         format!(
             "loaded={} hits={} newhits={} miss={} stale={} bad={} made={}{}",
-            self.loaded,
+            self.loaded.load(Ordering::Relaxed),
             self.hits.load(Ordering::Relaxed),
             self.new_hits.load(Ordering::Relaxed),
             self.misses.load(Ordering::Relaxed),
             self.stale.load(Ordering::Relaxed),
             self.bad.load(Ordering::Relaxed),
             self.made.load(Ordering::Relaxed),
-            self.refused
+            refused
                 .as_ref()
                 .map_or(String::new(), |r| format!(" (file not used: {r})")),
         )
@@ -917,7 +1016,12 @@ mod tests {
         assert_eq!(store.save().unwrap().0, 1);
 
         let again = PCache::open(&path, Some(&key)).unwrap();
-        assert_eq!(again.loaded, 1, "{:?}", again.refused);
+        assert_eq!(
+            again.loaded.load(Ordering::Relaxed),
+            1,
+            "{:?}",
+            again.refused.lock().unwrap()
+        );
         let b = again.lookup(1, pc, &guest, &layout).expect("kept");
         let e = Entry::parse(b.words()).unwrap();
         assert_eq!(e.code, &code[..]);
@@ -936,10 +1040,33 @@ mod tests {
         assert!(again.lookup(1, pc, &guest, &[4u64; 12]).is_none());
 
         // Another key, or any byte changed: the file is not used.
+        let bg = PCache::open_in_background(&path, Some(&key)).unwrap();
+        bg.wait();
+        assert_eq!(bg.loaded.load(Ordering::Relaxed), 1);
+        // A block made again while the file was read is not new: no rewrite.
+        bg.record(&Made {
+            mode: 1,
+            pc,
+            words: &guest,
+            guest_len: 5,
+            code: &code,
+            cold: &cold,
+            relocs: &relocs,
+            entries: &[(8, 4)],
+            slots: &[],
+            code_at: 0x1_0000_1000,
+            cold_at: 0x1_0000_1800,
+            base: 0x1_0000_0000,
+            room: (32, 16),
+            layout,
+        });
+        assert_eq!(bg.save().unwrap(), (0, 0));
         assert!(
             PCache::open(&path, Some(&[8u8; 32]))
                 .unwrap()
                 .refused
+                .lock()
+                .unwrap()
                 .is_some()
         );
         let bytes = std::fs::read(&path).unwrap();
@@ -948,11 +1075,18 @@ mod tests {
             b[at] ^= 0x10;
             std::fs::write(&path, &b).unwrap();
             let s = PCache::open(&path, Some(&key)).unwrap();
-            assert_eq!(s.loaded, 0);
-            assert!(s.refused.is_some());
+            assert_eq!(s.loaded.load(Ordering::Relaxed), 0);
+            assert!(s.refused.lock().unwrap().is_some());
         }
         std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap();
-        assert!(PCache::open(&path, Some(&key)).unwrap().refused.is_some());
+        assert!(
+            PCache::open(&path, Some(&key))
+                .unwrap()
+                .refused
+                .lock()
+                .unwrap()
+                .is_some()
+        );
         let _ = std::fs::remove_file(&path);
     }
 

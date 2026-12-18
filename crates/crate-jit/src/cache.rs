@@ -2051,7 +2051,12 @@ mod tests {
             store.save().unwrap();
         }
         let store = PCache::open(&path, Some(&key)).unwrap();
-        assert_eq!(store.loaded, 1, "{:?}", store.refused);
+        assert_eq!(
+            store.loaded.load(Ordering::Relaxed),
+            1,
+            "{:?}",
+            store.refused.lock().unwrap()
+        );
         let mut later = new_cache();
         later.persist(store.clone());
         let mut alone = new_cache();
@@ -2338,10 +2343,32 @@ mod tests {
             tr(&mut caches[0], k(0x4000_1000), pc, &far, 0);
             assert_eq!(code.slots.load(Ordering::Relaxed), 1);
             assert_eq!(store.made.load(Ordering::Relaxed), 1);
+            // A CPU's own (EL0) block is kept beside the shared ones,
+            // though its stubs are laid out otherwise.
+            caches[0].persist(store.clone());
+            let el0 = Ctx {
+                el: 0,
+                ..el1_ctx(&caches[0], 0)
+            };
+            caches[0].translate(
+                BlockKey {
+                    pa: 0x4400_0000,
+                    mode: 0,
+                },
+                0x40_0000,
+                &CODE,
+                el0,
+            );
+            assert_eq!(store.made.load(Ordering::Relaxed), 2);
             store.save().unwrap();
         }
         let store = PCache::open(&path, Some(&secret)).unwrap();
-        assert_eq!(store.loaded, 1, "{:?}", store.refused);
+        assert_eq!(
+            store.loaded.load(Ordering::Relaxed),
+            2,
+            "{:?}",
+            store.refused.lock().unwrap()
+        );
         let (code, mut caches) = shared_pair(1 << 20);
         code.persist(store.clone());
         let (fresh, mut fcaches) = shared_pair(1 << 20);

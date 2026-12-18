@@ -2513,11 +2513,8 @@ impl Jit {
                 None,
             ),
         };
-        match crate::pcache::PCache::open(&path, key.as_deref()) {
-            Ok(store) => {
-                crate_core::debug!("translation cache {}: {}", path.display(), store.stats());
-                Some(store)
-            }
+        match crate::pcache::PCache::open_in_background(&path, key.as_deref()) {
+            Ok(store) => Some(store),
             Err(e) => {
                 crate_core::warn!("translation cache {}: {e}", path.display());
                 None
