@@ -252,6 +252,16 @@ fn walk(
     // The top bit picks the translation regime. VA bits above the input size
     // must be all zero (TTBR0) or all one (TTBR1), else a translation fault.
     let top = va >> 55 & 1;
+    // Top Byte Ignore (TCR_EL1.TBI0/TBI1; TBID0/TBID1 keep it off for
+    // instruction addresses): the top byte of a data address is a tag the
+    // translation does not see. Linux sets TBI0, so a user pointer may carry
+    // one.
+    let (tbi, tbid) = if top == 0 { (37, 51) } else { (38, 52) };
+    let va = if tcr >> tbi & 1 != 0 && !(access == Access::Execute && tcr >> tbid & 1 != 0) {
+        untag(va)
+    } else {
+        va
+    };
     let (ttbr, tnsz, page_shift, disabled) = if top == 0 {
         (regs.ttbr0_el1, t0sz, tg0_page_shift(tcr), epd0)
     } else {
@@ -364,6 +374,19 @@ fn walk(
     }
 }
 
+/// `va` with its top byte replaced by copies of bit 55, the address a
+/// translation sees with Top Byte Ignore.
+pub fn untag(va: u64) -> u64 {
+    (((va << 8) as i64) >> 8) as u64
+}
+
+/// Whether `va`'s top byte is a tag (not copies of bit 55): such an address
+/// is never put in a software TLB, whose entries a TLBI (which names VA
+/// bits 55..12) could not find.
+pub fn tagged(va: u64) -> bool {
+    untag(va) != va
+}
+
 /// Read/write/execute permission at the current EL from AP and the execute-
 /// never bits. The architecture forces no execute on a region writable at EL0
 /// when seen from EL1, and SCTLR.WXN turns any writable region execute-never.
@@ -465,6 +488,42 @@ mod tests {
             tcr_el1: tcr,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn top_byte_ignore_untags_data_addresses() {
+        let (mem, base) = memory();
+        let va = 0x4008_0000;
+        let (tcr, ttbr0) = identity_map(&mem, base + 0x10_0000, 12, va, 0b01);
+        let tagged = va | 0xa5 << 56;
+        let r = regs(tcr, ttbr0);
+        assert!(
+            translate(&mem, &r, 0, tagged, Access::Read).is_err(),
+            "TBI0 clear"
+        );
+        let r = regs(tcr | 1 << 37, ttbr0);
+        for el in [0, 1] {
+            let t = translate(&mem, &r, el, tagged + 8, Access::Read).unwrap();
+            assert_eq!(t.pa, va + 8);
+            assert!(translate(&mem, &r, el, tagged, Access::Write).is_ok());
+        }
+        // Bits 55..48 are not the tag: still a fault.
+        assert!(translate(&mem, &r, 0, va | 1 << 50, Access::Read).is_err());
+        // TBID0: instruction addresses keep their top byte (the page is
+        // EL0-writable, so EL1 may not execute it anyway: a permission fault
+        // if the walk got there, a translation fault at level 0 if not).
+        let fetch = |r: &MmuRegs| {
+            translate(&mem, r, 1, tagged, Access::Execute)
+                .unwrap_err()
+                .fsc
+        };
+        assert_eq!(fetch(&r) & 0x3c, Fault::PERMISSION);
+        let r = regs(tcr | 1 << 37 | 1 << 51, ttbr0);
+        assert_eq!(fetch(&r), Fault::TRANSLATION);
+        assert!(translate(&mem, &r, 1, tagged, Access::Read).is_ok());
+        assert_eq!(untag(0x5a00_0000_1234_5000), 0x1234_5000);
+        assert_eq!(untag(0x5aff_ffff_1234_5000), 0xffff_ffff_1234_5000);
+        assert!(super::tagged(0x0100_0000_0000_0000) && !super::tagged(0xffff_0000_0000_0000));
     }
 
     #[test]

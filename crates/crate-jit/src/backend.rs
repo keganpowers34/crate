@@ -4509,4 +4509,49 @@ mod tests {
         cpu.flush_va(va + 0x123, None);
         assert_eq!(cpu.state.tlb[0].entries[i].tag, TLB_INVALID);
     }
+
+    /// TCR_EL1.TBI0 (Linux sets it for user space): a load through a tagged
+    /// pointer reads the page of the untagged one, and keeps doing so after
+    /// a remap and a TLBI of the page (no software-TLB entry under the
+    /// tagged address that the TLBI could miss). Without TBI0 it faults.
+    #[test]
+    fn a_tagged_pointer_loads_with_tbi0_and_sees_a_remap_after_a_tlbi() {
+        let (mut cpu, va, pa_a, pa_b) = two_page_cpu();
+        cpu.mem.write_u64(pa_a + 8, 0xa).unwrap();
+        cpu.mem.write_u64(pa_b + 8, 0xb).unwrap();
+        let tagged = va | 0x5a << 56;
+        cpu.state.x[1] = tagged;
+        // LDR x5, [x1, #8], no TBI0: bits 63..48 must be clear.
+        let fault = cpu.memory_access(0xf940_0425, 0).unwrap_err();
+        assert_eq!(fault.fsc & 0x3c, 0x04, "a translation fault");
+        cpu.state.mmu.tcr_el1 |= 1 << 37; // TBI0
+        cpu.flush_all();
+        for _ in 0..2 {
+            cpu.memory_access(0xf940_0425, 0).unwrap();
+            assert_eq!(cpu.state.x[5], 0xa);
+        }
+        for t in 0..4 {
+            assert!(
+                cpu.state.tlb[t]
+                    .entries
+                    .iter()
+                    .all(|e| e.tag == TLB_INVALID || e.tag != tagged >> 12),
+                "no entry under the tagged page"
+            );
+        }
+        // Point the page at the other frame and invalidate it by its VA.
+        let l3 = 0x4000_0000 + 0x10_3000u64;
+        cpu.mem
+            .write_u64(l3 + ((va >> 12) & 0x1ff) * 8, pa_b | 3 | (1 << 10))
+            .unwrap();
+        cpu.flush_va(va, None);
+        cpu.memory_access(0xf940_0425, 0).unwrap();
+        assert_eq!(cpu.state.x[5], 0xb, "the remapped page through the tag");
+        // The untagged pointer fills the TLB as before.
+        cpu.state.x[1] = va;
+        cpu.memory_access(0xf940_0425, 0).unwrap();
+        assert_eq!(cpu.state.x[5], 0xb);
+        let i = TlbEntry::index(0, va);
+        assert_eq!(cpu.state.tlb[0].entries[i].tag, va >> 12);
+    }
 }
