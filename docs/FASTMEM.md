@@ -260,6 +260,56 @@ twice as much.
    So mixing kinds in one address space (fastmem blocks reached through stale return addresses or chains after a
    rest, software-TLB blocks after a promotion) costs speed at worst, never isolation.
 
+### Apple systems (kegan11-fm: iOS, macOS; `crates/crate-mach`)
+
+The argument above holds with these substitutions; each point says what changed and why it still holds.
+
+6. **Window size is a runtime value, fixed before any fastmem code exists.** `fastmem::configure` (called from
+   `crate_machine_create` before the RAM and CPUs exist) picks the layout (2^39 … 2^32 bytes per window, 8 … 1 per
+   CPU) from what the host's address space can hold with the machine's RAM + 6 GiB still free (iOS: the 64 GiB
+   "jumbo" map at most). Translated code tests `lsr #win_bits`; `win_bits` is stored once and `BITS_FIXED` forbids
+   any later machine in the process from changing it (it may only reuse that size, or run without fastmem). The
+   pcache fingerprint includes `win_bits` and the host page, so no translation made for another size is reused. Point 2
+   then reads `[W, W + 2^win_bits + 64 KiB)`, still inside the window and its 2 MiB guard.
+7. **Reservations and mappings (Mach VM).** Windows are `vm_map`s of no object with current and max protection
+   `VM_PROT_NONE` (`crate_mach::reserve`: nothing can ever make them accessible in place). Pages
+   in a window are only ever `vm_map(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` of the guest RAM's named memory entry
+   (`mach_make_memory_entry_64(MAP_MEM_NAMED_CREATE)`, the same object the machine's RAM mapping is), at an offset
+   inside a RAM region, or `VM_PROT_NONE` again by another `VM_FLAGS_OVERWRITE` reservation. Overwrite replaces in one
+   step under the map lock, like `MAP_FIXED`, so nothing else can be placed in a window; a failed re-reservation
+   aborts the process rather than leave a hole. The memory entry is created with max protection read/write only
+   (never execute); the window never maps anything but this object. `MADV_FREE_REUSABLE` on the RAM mapping (balloon,
+   discard) leaves window mappings of the same pages reading old bytes or zeros — guest RAM either way.
+8. **16 KiB host pages, 4 KiB guest pages.** One window mapping is one host page = four guest pages. It is made only
+   by `fastmem::group`: all four 4 KiB pieces walked at EL0 (the faulting piece for the faulting access, the others
+   for reads), each non-global, user-readable, and together one physically contiguous run starting at a 16 KiB-aligned
+   PA inside one RAM region; writable only if all four are writable. A host page holding any piece the guest may not
+   access (kernel, unmapped, global, elsewhere in PA, or less permissive) is never mapped: those accesses take the slow
+   path for the whole host page. TLB maintenance of any piece (`invalidate_va` rounds to host pages, `revalidate`
+   re-walks every piece and keeps the page only if all four map to the same place) removes or downgrades the whole host
+   page. With a 16 KiB-granule guest (the fast-memory kernel) guest and host pages coincide and point 4 applies as is.
+   Unit tests with 16 KiB host pages emulated on Linux (`CRATE_JIT_FASTMEM_HOST_PAGE`, `machine_with(14)`) cover
+   contiguous, scattered, mixed-permission and remapped runs.
+9. **The fault handler is a Mach exception port of the vCPU thread.** Under a debugger (StikJIT keeps one attached for
+   JIT), a fault becomes `EXC_BAD_ACCESS` and goes to the thread's exception port first, the task's (the debugger's)
+   next; a signal handler would not run. Each vCPU thread gets its own receive right with
+   `EXCEPTION_STATE | MACH_EXCEPTION_CODES` for `EXC_MASK_BAD_ACCESS` only; a handler thread receives the message
+   while the faulting thread is suspended in the kernel. It applies point 3's tests unchanged (the PC is a fastmem
+   site of this CPU's cache, the address is in this CPU's windows) on the state the kernel sent, and replies:
+   - `KERN_SUCCESS` with the same state (page mapped: the instruction runs again) or the PC moved to the site's slow
+     path (only `__pc` changes; that is all xnu accepts for hardened exceptions anyway);
+   - `KERN_FAILURE` for anything else, so the exception goes on to the task port / debugger / crash report as if we
+     were not there: a host bug still stops the app.
+   Races: the faulting thread is stopped until the reply, and it is the only thread that runs this CPU's translated
+   code, so the handler has the CPU to itself, as the signal handler did on the thread itself. Other CPUs' changes to
+   this CPU's windows are posted and applied by this CPU (point 4), never by the handler thread of another CPU. A
+   reply for a thread that died is dropped by the kernel. A CPU whose thread cannot get a port runs without fastmem
+   (`fastmem_unavailable`), before any fastmem code of it ran.
+10. **Fail-safe.** `configure` proves fault delivery first (`crate_mach::self_test`: a fault in a test window must be
+    both redirected and mapped through a fresh exception port; without a debugger, signals are the fallback) and
+    reserves the windows; any failure turns fastmem off for the machine (status "off: why"), which then is kegan10:
+    plain RAM, no windows, no ports, no fastmem translations. X18 is never used on Apple systems.
+
 ## Knobs
 
 | variable | effect |
