@@ -119,7 +119,10 @@ struct FileStore {
 
 #[derive(Default)]
 struct NewStore {
-    entries: Vec<(u64, Arc<[u32]>)>,
+    /// The entries' words, in chunks of `CHUNK` (one allocation per chunk,
+    /// not per block), and each entry's (hash, chunk, offset, length).
+    chunks: Vec<Vec<u32>>,
+    entries: Vec<(u64, u32, u32, u32)>,
     by_hash: crate::cache::FastMap<u64, Vec<u32>>,
     bytes: usize,
 }
@@ -127,7 +130,7 @@ struct NewStore {
 /// An entry's words: in the file, or made in this run.
 pub enum Blob<'a> {
     File(&'a [u32]),
-    New(Arc<[u32]>),
+    New(Vec<u32>),
 }
 
 impl Blob<'_> {
@@ -178,6 +181,16 @@ pub struct Made<'a> {
     pub base: u64,
     pub room: (usize, usize),
     pub layout: Layout,
+}
+
+/// Words in a chunk of new entries.
+const CHUNK: usize = 1 << 18;
+
+impl NewStore {
+    fn entry(&self, i: usize) -> &[u32] {
+        let (_, c, off, len) = self.entries[i];
+        &self.chunks[c as usize][off as usize..(off + len) as usize]
+    }
 }
 
 fn u64_at(w: &[u32], i: usize) -> u64 {
@@ -724,10 +737,10 @@ impl PCache {
         let new = self.new.lock().unwrap();
         if let Some(list) = new.by_hash.get(&hash) {
             for &i in list {
-                let w = &new.entries[i as usize].1;
+                let w = new.entry(i as usize);
                 if Entry::parse_parts(w).is_some_and(|e| e.fits(mode, pc, words)) {
                     self.new_hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(Blob::New(w.clone()));
+                    return Some(Blob::New(w.to_vec()));
                 }
                 stale = true;
             }
@@ -747,17 +760,38 @@ impl PCache {
     /// Keeps a block just translated.
     pub fn record(&self, m: &Made) {
         let guest = &m.words[..m.guest_len.min(m.words.len())];
-        let mut v = Vec::with_capacity(
-            ENTRY_HEADER
-                + m.code.len()
-                + m.cold.len()
-                + guest.len()
-                + 2 * m.relocs.len()
-                + 2 * m.entries.len()
-                + 3 * m.slots.len(),
-        );
+        let len = ENTRY_HEADER
+            + m.code.len()
+            + m.cold.len()
+            + guest.len()
+            + 2 * m.relocs.len()
+            + 2 * m.entries.len()
+            + 3 * m.slots.len();
+        {
+            let mut l = self.layout.lock().unwrap();
+            match &l[kind(m.mode)] {
+                None => l[kind(m.mode)] = Some(m.layout),
+                Some(l) if !same_layout(l, &m.layout) => return,
+                Some(_) => {}
+            }
+        }
+        let hash = key_hash(m.mode, m.pc, m.words);
+        let mut new = self.new.lock().unwrap();
+        if new.bytes + len * 4 > self.budget {
+            return;
+        }
+        if new
+            .chunks
+            .last()
+            .is_none_or(|c| c.capacity() - c.len() < len)
+        {
+            new.chunks.push(Vec::with_capacity(CHUNK.max(len)));
+        }
+        let c = new.chunks.len() - 1;
+        let v = &mut new.chunks[c];
+        let off = v.len();
         v.push(m.mode);
-        push_u64(&mut v, m.pc);
+        push_u64(v, m.pc);
         for n in [
             m.code.len(),
             m.cold.len(),
@@ -769,9 +803,9 @@ impl PCache {
         ] {
             v.push(n as u32);
         }
-        push_u64(&mut v, m.code_at);
-        push_u64(&mut v, m.cold_at);
-        push_u64(&mut v, m.base);
+        push_u64(v, m.code_at);
+        push_u64(v, m.cold_at);
+        push_u64(v, m.base);
         v.push(m.words.len() as u32);
         v.push(0);
         v.push(m.slots.len() as u32);
@@ -792,23 +826,11 @@ impl PCache {
         }
         // What it would not take back is not kept (checked in tests: it
         // is this translator's own output).
-        debug_assert!(Entry::parse(&v).is_some());
-        {
-            let mut l = self.layout.lock().unwrap();
-            match &l[kind(m.mode)] {
-                None => l[kind(m.mode)] = Some(m.layout),
-                Some(l) if !same_layout(l, &m.layout) => return,
-                Some(_) => {}
-            }
-        }
-        let hash = key_hash(m.mode, m.pc, m.words);
-        let mut new = self.new.lock().unwrap();
-        if new.bytes + v.len() * 4 > self.budget {
-            return;
-        }
+        debug_assert!(Entry::parse(&v[off..]).is_some());
+        debug_assert_eq!(v.len() - off, len);
         let i = new.entries.len() as u32;
-        new.bytes += v.len() * 4;
-        new.entries.push((hash, v.into()));
+        new.bytes += len * 4;
+        new.entries.push((hash, c as u32, off as u32, len as u32));
         new.by_hash.entry(hash).or_default().push(i);
         self.made.fetch_add(1, Ordering::Relaxed);
     }
@@ -831,10 +853,9 @@ impl PCache {
         });
         let new = self.new.lock().unwrap();
         // Made while the file was being read: some it has already.
-        let fresh: Vec<&(u64, Arc<[u32]>)> = new
-            .entries
-            .iter()
-            .filter(|(h, w)| file.is_none_or(|f| !f.has(*h, w)))
+        let fresh: Vec<(u64, &[u32])> = (0..new.entries.len())
+            .map(|i| (new.entries[i].0, new.entry(i)))
+            .filter(|&(h, w)| file.is_none_or(|f| !f.has(h, w)))
             .collect();
         let fresh_bytes: usize = fresh.iter().map(|(_, w)| w.len() * 4).sum();
         let always = std::env::var_os("CRATE_JIT_PCACHE_SAVE").is_some_and(|v| v != "0");
@@ -864,7 +885,7 @@ impl PCache {
             }
         }
         for (h, w) in fresh {
-            keep.push((0, *h, w));
+            keep.push((0, h, w));
         }
         keep.sort_by_key(|k| k.0);
         let mut bytes = (HEADER + 8) * 4;
