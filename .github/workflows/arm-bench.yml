@@ -31,6 +31,9 @@ on:
       kernel:
         description: "guest kernel: vmlinuz (bench-assets) or the name of an asset of the fastmem-assets release (e.g. vmlinuz-va39)"
         default: "vmlinuz"
+      shmem_thp:
+        description: "runner's /sys/kernel/mm/transparent_hugepage/shmem_enabled for the bench (empty: as is, e.g. advise)"
+        default: ""
 
 jobs:
   build:
@@ -78,6 +81,8 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
           sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          if [ -n "${{ inputs.shmem_thp }}" ]; then echo "${{ inputs.shmem_thp }}" | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled; fi
+          grep . /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/shmem_enabled | tee -a $GITHUB_STEP_SUMMARY || true
           chmod +x bins/crate-run-*
           mkdir assets && cd assets
           base=https://github.com/${{ github.repository }}/releases/download/bench-assets
