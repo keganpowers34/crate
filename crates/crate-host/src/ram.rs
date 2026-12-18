@@ -131,56 +131,6 @@ pub struct MemfdRam {
     /// are then copied in through it (2 MiB faults), not written to the
     /// file (4 KiB pages).
     huge: bool,
-    /// The populating thread (`populate_in_background`), stopped and
-    /// joined before the mapping goes.
-    populate: Option<(
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-        std::thread::JoinHandle<()>,
-    )>,
-}
-
-/// `CRATE_RAM_POPULATE_MB=N` (experiment): a thread populates the top N MiB
-/// of guest RAM (`MADV_POPULATE_WRITE`, 2 MiB at a time, from the top: the
-/// guest's early allocations come from there) while the guest boots, so
-/// its first touches of those pages take no shared-memory fault on the vCPU
-/// thread. The pages count as used from then on.
-#[cfg(target_os = "linux")]
-fn populate_in_background(
-    ptr: usize,
-    len: usize,
-) -> Option<(
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::thread::JoinHandle<()>,
-)> {
-    let mb: usize = std::env::var("CRATE_RAM_POPULATE_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let n = (mb << 20).min(len) & !((2 << 20) - 1);
-    if n == 0 {
-        return None;
-    }
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = stop.clone();
-    let h = std::thread::Builder::new()
-        .name("crate-ram-populate".into())
-        .spawn(move || {
-            const MADV_POPULATE_WRITE: i32 = 23;
-            let mut at = ptr + len;
-            while at > ptr + len - n && !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                at -= 2 << 20;
-                // SAFETY: inside our own mapping, which lives as long as
-                // the machine; populating changes no contents (zero pages,
-                // or the guest's own data, untouched).
-                if unsafe { libc::madvise(at as *mut libc::c_void, 2 << 20, MADV_POPULATE_WRITE) }
-                    != 0
-                {
-                    break;
-                }
-            }
-        })
-        .ok()?;
-    Some((stop, h))
 }
 
 /// Whether shared memory may get transparent huge pages where asked for
@@ -254,14 +204,12 @@ impl MemfdRam {
         // cost). The fastmem windows map 4 KiB pieces of the file as before.
         // SAFETY: our own mapping.
         let huge = shmem_thp() && unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) } == 0;
-        let populate = populate_in_background(ptr as usize, len);
         Ok(MemfdRam {
             ptr: ptr.cast(),
             len,
             page,
             fd,
             huge,
-            populate,
         })
     }
 }
@@ -269,10 +217,6 @@ impl MemfdRam {
 #[cfg(target_os = "linux")]
 impl Drop for MemfdRam {
     fn drop(&mut self) {
-        if let Some((stop, h)) = self.populate.take() {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = h.join();
-        }
         // SAFETY: mapped and opened in `new`.
         unsafe {
             libc::munmap(self.ptr.cast(), self.len);
@@ -316,9 +260,8 @@ unsafe impl RamBlock for MemfdRam {
         Some((self.fd, 0))
     }
     fn load(&self, offset: usize, data: &[u8]) -> bool {
-        let pwrite = std::env::var("CRATE_RAM_PWRITE").ok();
-        if pwrite.as_deref() == Some("0") || (self.huge && pwrite.as_deref() != Some("1")) {
-            return false; // copied through the mapping
+        if self.huge && !std::env::var("CRATE_RAM_PWRITE").is_ok_and(|v| v == "1") {
+            return false; // copied through the (huge) mapping
         }
         if offset
             .checked_add(data.len())
