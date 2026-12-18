@@ -85,6 +85,10 @@ jobs:
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
+          I="${{ inputs.initrd }}"
+          if [ "${{ inputs.suite }}" = custom ] && [ ! -e "$I" ]; then
+            curl -sSfL https://github.com/${{ github.repository }}/releases/download/fastmem-assets/$I.zst -o $I.zst && zstd -q -d --rm $I.zst
+          fi
           K="${{ inputs.kernel }}"
           if [ "$K" != "vmlinuz" ]; then
             curl -sSfL https://github.com/${{ github.repository }}/releases/download/fastmem-assets/$K.zst -o $K.zst && zstd -q -d --rm $K.zst
