@@ -1,0 +1,594 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Fastmem (prototype, Linux, `CRATE_JIT_FASTMEM=1`): the host's MMU checks
+//! EL0 loads and stores instead of the software TLB.
+//!
+//! Each CPU reserves a few windows of host address space, `WIN_SIZE` bytes
+//! (the guest's whole 39-bit user range) each, followed by a guard, all
+//! `PROT_NONE`. A window belongs to one guest address space (ASID and TTBR0,
+//! as the jump cache's contexts); the running one's base is in
+//! `CpuState::fm_base`. EL0 code translated with fastmem accesses guest VA
+//! `va` at `fm_base + (va & WIN_MASK)`: an `AND` and the access, where the
+//! software TLB took a lookup of five or six instructions.
+//!
+//! A window maps guest pages only: a page of guest RAM (a page of the memfd
+//! that backs it, see `crate_host::ram::MemfdRam`) is mapped at its guest
+//! VA's offset in the window once a walk of the guest's tables at EL0 found
+//! it, read-only unless the guest's entry lets EL0 write it. Everything else
+//! in a window is `PROT_NONE`: an access there faults, and the `SIGSEGV`
+//! handler either maps the page (the walk allows the access: the host
+//! instruction runs again) or sends the code to the access's slow path, the
+//! same out-of-line call a software-TLB miss makes, which does the access or
+//! raises the guest's exception.
+//!
+//! The windows follow the guest's TLB maintenance as the software TLBs do:
+//! a TLBI of a VA unmaps that page (or the block that holds it) in the
+//! windows of its ASID, a TLBI of an ASID empties that ASID's windows, and
+//! VMALLE1 or an MMU change empties all. A context switch only changes
+//! `fm_base`. So a window may hold a translation the guest changed without a
+//! TLBI yet, exactly as a TLB may.
+//!
+//! Isolation (SECURITY.md): the only host pages ever mapped into the
+//! reservation are pages of the guest RAM file, at offsets inside a RAM
+//! region; the mask keeps every address translated code forms within
+//! `fm_base .. fm_base + WIN_SIZE + span` (span < 64 KiB), inside the window
+//! and its guard; a window is never unmapped, only re-reserved with
+//! `PROT_NONE` (`MAP_FIXED` replaces atomically), so no other host mapping can
+//! land in it. See bench/fastmem/RESULTS.md for the whole argument.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::cache::FastHasher;
+use crate_core::memory::GuestMemory;
+
+/// log2 of a window's size: the guest's EL0 range with TCR_EL1.T0SZ = 25
+/// (CONFIG_ARM64_VA_BITS_39).
+pub(crate) const WIN_BITS: u32 = 39;
+pub(crate) const WIN_SIZE: u64 = 1 << WIN_BITS;
+pub(crate) const WIN_MASK: u64 = WIN_SIZE - 1;
+/// The bits of an EL0 address that must be clear for it to be in the window
+/// (bits 56..63 are the top byte, which TBI ignores).
+pub(crate) const BAD_BITS: u64 = 0x00ff_ff80_0000_0000;
+/// After each window: more than any access or group of accesses reaches past
+/// its (masked) address.
+const GUARD: u64 = 1 << 21;
+const STRIDE: u64 = WIN_SIZE + GUARD;
+const PAGE: u64 = 4096;
+
+/// Whether fastmem is on (`CRATE_JIT_FASTMEM=1`, Linux, 4 KiB host pages).
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1");
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        asked && cfg!(target_os = "linux") && page == PAGE
+    })
+}
+
+/// `CRATE_JIT_FASTMEM_STRICT=1`: translated code also tests that the address
+/// is inside the window (bits 39..55 clear) and takes the slow path if not,
+/// so such an address faults as the guest's MMU says rather than reaching
+/// the page its low bits name in the same window.
+pub(crate) fn strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_STRICT").is_ok_and(|v| v == "1"))
+}
+
+/// `CRATE_JIT_FASTMEM_X18=1` (Linux): the running window's base lives in host
+/// X18 (reloaded on every way back from Rust into translated code), so an
+/// access needs no load of it. iOS reserves X18; there a port would give up
+/// one of X15..X17 instead.
+pub(crate) fn x18() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        enabled()
+            && cfg!(target_os = "linux")
+            && std::env::var("CRATE_JIT_FASTMEM_X18").is_ok_and(|v| v == "1")
+    })
+}
+
+/// Host pages mapped into windows, over every CPU, and the most there may be
+/// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn budget() -> usize {
+    static B: OnceLock<usize> = OnceLock::new();
+    *B.get_or_init(|| {
+        if let Some(n) = std::env::var("CRATE_JIT_FASTMEM_PAGES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return n;
+        }
+        let max = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(65530);
+        max.saturating_sub(16384).max(4096)
+    })
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct FmStats {
+    /// Faults in a window, pages mapped by the handler, faults sent to the
+    /// slow path, pages mapped by a slow-path fill.
+    pub faults: u64,
+    pub fault_maps: u64,
+    pub redirects: u64,
+    pub fill_maps: u64,
+    /// Pages unmapped by TLBIs, windows emptied, windows taken from another
+    /// address space, context switches.
+    pub unmaps: u64,
+    pub clears: u64,
+    pub evictions: u64,
+    pub selects: u64,
+}
+
+type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
+type FastMap = HashMap<u64, bool, BuildHasherDefault<FastHasher>>;
+
+#[derive(Default)]
+struct Win {
+    key: Option<(u16, u64)>,
+    /// Guest page numbers (VA >> 12) mapped, and whether writable.
+    pages: FastMap,
+    /// Blocks (log2 size << 56 | VA >> size) pages were mapped from.
+    blocks: FastSet,
+    block_shifts: u64,
+    stamp: u64,
+}
+
+/// One CPU's windows.
+pub(crate) struct Fastmem {
+    base: u64,
+    len: u64,
+    nwin: usize,
+    wins: Vec<Win>,
+    /// The window in use (`nwin`: the dead one, never mapped).
+    current: usize,
+    clock: u64,
+    /// RAM regions: guest base, size, file, offset in the file.
+    regions: Vec<(u64, u64, i32, u64)>,
+    /// The guest's EL0 range fits a window (T0SZ >= 25).
+    pub va_ok: bool,
+    pub stats: FmStats,
+    /// The last fault the handler mapped a page for, so one that repeats
+    /// (the mapping did not help) goes to the slow path.
+    pub last_fault: (u64, u64),
+}
+
+// SAFETY: the reservation is this value's own; a Cpu moves between threads
+// only while no translated code of it runs.
+unsafe impl Send for Fastmem {}
+
+/// Reserves `len` bytes at `at` (or anywhere) with no access, or aborts: a
+/// window must never be left unreserved, where another mapping could land.
+fn reserve(at: u64, len: u64) -> u64 {
+    let fixed = if at != 0 { libc::MAP_FIXED } else { 0 };
+    // SAFETY: a private, inaccessible anonymous mapping, at `at` only within
+    // our own reservation.
+    let p = unsafe {
+        libc::mmap(
+            at as *mut libc::c_void,
+            len as usize,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        if at != 0 {
+            crate_core::error!(
+                "fastmem: re-reserving {len:#x} bytes at {at:#x} failed ({}): stopping",
+                std::io::Error::last_os_error()
+            );
+            std::process::abort();
+        }
+        return 0;
+    }
+    p as u64
+}
+
+impl Fastmem {
+    /// The windows for one CPU, if fastmem is on and guest RAM can be mapped.
+    pub fn new(mem: &GuestMemory) -> Option<Box<Self>> {
+        if !enabled() {
+            return None;
+        }
+        Self::create(mem)
+    }
+
+    /// The windows, whatever the environment says (tests).
+    pub fn create(mem: &GuestMemory) -> Option<Box<Self>> {
+        let regions: Vec<_> = mem
+            .regions()
+            .iter()
+            .filter_map(|r| {
+                r.map_fd()
+                    .map(|(fd, off)| (r.guest_base(), r.size(), fd, off))
+            })
+            .collect();
+        if regions.is_empty() {
+            crate_core::warn!("fastmem: guest RAM is not a file; off");
+            return None;
+        }
+        let nwin = std::env::var("CRATE_JIT_FASTMEM_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8usize)
+            .clamp(1, 64);
+        let len = (nwin as u64 + 1) * STRIDE;
+        let base = reserve(0, len);
+        if base == 0 {
+            crate_core::warn!(
+                "fastmem: reserving {} GiB failed ({}); off",
+                len >> 30,
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        install_handler();
+        let mut wins = Vec::with_capacity(nwin);
+        wins.resize_with(nwin, Win::default);
+        Some(Box::new(Fastmem {
+            base,
+            len,
+            nwin,
+            wins,
+            current: nwin,
+            clock: 0,
+            regions,
+            va_ok: false,
+            stats: FmStats::default(),
+            last_fault: (0, 0),
+        }))
+    }
+
+    fn win_base(&self, i: usize) -> u64 {
+        self.base + i as u64 * STRIDE
+    }
+
+    /// The base translated code uses while the address space `key` runs
+    /// (`None`: no window serves, the MMU is off).
+    pub fn select(&mut self, key: Option<(u16, u64)>) -> u64 {
+        self.stats.selects += 1;
+        let Some(key) = key.filter(|_| self.va_ok) else {
+            self.current = self.nwin;
+            return self.win_base(self.nwin);
+        };
+        self.clock += 1;
+        let i = match self.wins.iter().position(|w| w.key == Some(key)) {
+            Some(i) => i,
+            None => {
+                let i = self
+                    .wins
+                    .iter()
+                    .position(|w| w.key.is_none())
+                    .unwrap_or_else(|| (0..self.nwin).min_by_key(|&i| self.wins[i].stamp).unwrap());
+                if self.wins[i].key.is_some() {
+                    self.stats.evictions += 1;
+                }
+                self.clear(i);
+                self.wins[i].key = Some(key);
+                i
+            }
+        };
+        self.wins[i].stamp = self.clock;
+        self.current = i;
+        self.win_base(i)
+    }
+
+    /// Whether `addr` is anywhere in this CPU's windows or guards.
+    pub fn owns(&self, addr: u64) -> bool {
+        addr.wrapping_sub(self.base) < self.len
+    }
+
+    /// The guest VA a fault at host `addr` is for, if it is inside the
+    /// running window (not its guard, not another window).
+    pub fn va_of(&self, addr: u64) -> Option<u64> {
+        if self.current >= self.nwin {
+            return None;
+        }
+        let off = addr.wrapping_sub(self.win_base(self.current));
+        (off < WIN_SIZE).then_some(off)
+    }
+
+    /// Maps the 4 KiB guest page at `va` (the running window), physical
+    /// `pa`, from a mapping of 2^`size_shift` bytes. Returns whether it is
+    /// mapped (`false`: not RAM, or no room).
+    pub fn map(&mut self, va: u64, pa: u64, writable: bool, size_shift: u32) -> bool {
+        let i = self.current;
+        if i >= self.nwin || va >= WIN_SIZE {
+            return false;
+        }
+        let (va, pa) = (va & !(PAGE - 1), pa & !(PAGE - 1));
+        let Some(&(gbase, _, fd, foff)) = self
+            .regions
+            .iter()
+            .find(|&&(b, s, _, _)| pa >= b && pa + PAGE <= b + s)
+        else {
+            return false;
+        };
+        let vpn = va >> 12;
+        if let Some(&w) = self.wins[i].pages.get(&vpn) {
+            if w || !writable {
+                return true; // already there, as writable as it needs
+            }
+        }
+        if !self.wins[i].pages.contains_key(&vpn) && MAPPED.load(Ordering::Relaxed) >= budget() {
+            // Room: empty the least recently used other window that has any.
+            let victim = (0..self.nwin)
+                .filter(|&j| j != i && !self.wins[j].pages.is_empty())
+                .min_by_key(|&j| self.wins[j].stamp);
+            match victim {
+                Some(j) => self.clear(j),
+                None => self.clear(i),
+            }
+            if MAPPED.load(Ordering::Relaxed) >= budget() {
+                return false;
+            }
+        }
+        let at = self.win_base(i) + va;
+        let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+        // SAFETY: one page inside our own window (va < WIN_SIZE), replaced by
+        // a page of the guest RAM file inside a RAM region.
+        let p = unsafe {
+            libc::mmap(
+                at as *mut libc::c_void,
+                PAGE as usize,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                (foff + (pa - gbase)) as libc::off_t,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            // Whatever the kernel left there, it is reserved again.
+            reserve(at, PAGE);
+            if self.wins[i].pages.remove(&vpn).is_some() {
+                MAPPED.fetch_sub(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        let w = &mut self.wins[i];
+        if w.pages.insert(vpn, writable).is_none() {
+            MAPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        if size_shift > 12 && size_shift < 64 {
+            w.blocks
+                .insert((size_shift as u64) << 56 | va >> size_shift);
+            w.block_shifts |= 1 << size_shift;
+        }
+        true
+    }
+
+    /// A TLBI of `va` (its whole guest page of 2^`page_shift` bytes) for
+    /// `asid` (`None`: every address space).
+    pub fn invalidate_va(&mut self, va: u64, asid: Option<u16>, page_shift: u32) {
+        if va >> 55 & 1 != 0 || va >= WIN_SIZE {
+            return;
+        }
+        let first = va >> page_shift << page_shift;
+        for i in 0..self.nwin {
+            let Some((a, _)) = self.wins[i].key else {
+                continue;
+            };
+            if asid.is_some_and(|x| x != a) || self.wins[i].pages.is_empty() {
+                continue;
+            }
+            for piece in (first..first + (1 << page_shift)).step_by(PAGE as usize) {
+                if self.wins[i].pages.remove(&(piece >> 12)).is_some() {
+                    MAPPED.fetch_sub(1, Ordering::Relaxed);
+                    self.stats.unmaps += 1;
+                    reserve(self.win_base(i) + piece, PAGE);
+                }
+            }
+            let mut shifts = self.wins[i].block_shifts;
+            while shifts != 0 {
+                let shift = shifts.trailing_zeros();
+                shifts &= shifts - 1;
+                if self.wins[i]
+                    .blocks
+                    .remove(&((shift as u64) << 56 | va >> shift))
+                {
+                    let start = va >> shift << shift;
+                    let end = (start + (1 << shift)).min(WIN_SIZE);
+                    let w = &mut self.wins[i];
+                    let before = w.pages.len();
+                    w.pages.retain(|&p, _| !(start..end).contains(&(p << 12)));
+                    MAPPED.fetch_sub(before - w.pages.len(), Ordering::Relaxed);
+                    self.stats.unmaps += (before - self.wins[i].pages.len()) as u64;
+                    reserve(self.win_base(i) + start, end - start);
+                }
+            }
+        }
+    }
+
+    /// A TLBI of every non-global translation of `asid`.
+    pub fn invalidate_asid(&mut self, asid: u16) {
+        for i in 0..self.nwin {
+            if self.wins[i].key.is_some_and(|(a, _)| a == asid) {
+                self.clear(i);
+            }
+        }
+    }
+
+    /// Every translation (VMALLE1, an MMU or translation-control change).
+    pub fn invalidate_all(&mut self) {
+        for i in 0..self.nwin {
+            self.clear(i);
+        }
+    }
+
+    /// Empties window `i` (its address space stays its own).
+    fn clear(&mut self, i: usize) {
+        let w = &mut self.wins[i];
+        if w.pages.is_empty() && w.blocks.is_empty() {
+            return;
+        }
+        self.stats.clears += 1;
+        let n = w.pages.len();
+        MAPPED.fetch_sub(n, Ordering::Relaxed);
+        let base = self.base + i as u64 * STRIDE;
+        if n <= 16 && w.blocks.is_empty() {
+            for &p in w.pages.keys() {
+                reserve(base + (p << 12), PAGE);
+            }
+        } else {
+            reserve(base, WIN_SIZE);
+        }
+        w.pages.clear();
+        w.blocks.clear();
+        w.block_shifts = 0;
+    }
+
+    /// Pages mapped in this CPU's windows.
+    pub fn mapped(&self) -> usize {
+        self.wins.iter().map(|w| w.pages.len()).sum()
+    }
+}
+
+impl Drop for Fastmem {
+    fn drop(&mut self) {
+        MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
+        // SAFETY: our own reservation; no translated code of this CPU runs.
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.len as usize) };
+    }
+}
+
+// ------------------------------------------------------------ the fault handler
+
+#[cfg(target_os = "linux")]
+mod handler {
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    use crate::backend::Cpu;
+
+    thread_local! {
+        /// The CPU whose translated code this thread runs, while it does.
+        static CURRENT: Cell<*mut Cpu> = const { Cell::new(std::ptr::null_mut()) };
+        static ALT_STACK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // SAFETY: all-zero is a valid sigaction (SIG_DFL, no flags).
+    static mut PREV: [libc::sigaction; 2] = unsafe { std::mem::zeroed() };
+    static INSTALL: Once = Once::new();
+
+    const ALT_SIZE: usize = 256 << 10;
+
+    pub(crate) fn install() {
+        INSTALL.call_once(|| {
+            // SAFETY: a handler that chains to the previous one for any
+            // fault it does not own; PREV is written once, here, before the
+            // handler can run.
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = on_fault as *const () as usize;
+                act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                libc::sigemptyset(&mut act.sa_mask);
+                let prev = &raw mut PREV;
+                libc::sigaction(libc::SIGSEGV, &act, &mut (*prev)[0]);
+                libc::sigaction(libc::SIGBUS, &act, &mut (*prev)[1]);
+            }
+        });
+    }
+
+    /// Translated code of `cpu` is about to run on this thread (null: no
+    /// more). The thread gets an alternate signal stack the first time:
+    /// translated code's SP is the CPU state, not a stack.
+    pub(crate) fn set_current(cpu: *mut Cpu) {
+        if !cpu.is_null() && !ALT_STACK.with(Cell::get) {
+            // SAFETY: a fresh private mapping for the signal stack, kept for
+            // the thread's life.
+            unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    ALT_SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if p != libc::MAP_FAILED {
+                    let st = libc::stack_t {
+                        ss_sp: p,
+                        ss_flags: 0,
+                        ss_size: ALT_SIZE,
+                    };
+                    libc::sigaltstack(&st, std::ptr::null_mut());
+                }
+            }
+            ALT_STACK.with(|a| a.set(true));
+        }
+        CURRENT.with(|c| c.set(cpu));
+    }
+
+    extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        let cpu = CURRENT.with(Cell::get);
+        if !cpu.is_null() {
+            // SAFETY: the kernel's siginfo and ucontext for this signal; the
+            // CPU runs translated code on this thread (it set CURRENT), which
+            // is where the fault is (`fastmem_fault` checks the PC), so
+            // nothing else of it is borrowed meanwhile.
+            unsafe {
+                let uc = &mut *(uc as *mut libc::ucontext_t);
+                let addr = (*info).si_addr() as u64;
+                let pc = uc.uc_mcontext.pc;
+                if let Some(to) = (*cpu).fastmem_fault(pc, addr) {
+                    uc.uc_mcontext.pc = to;
+                    return;
+                }
+            }
+        }
+        // Not ours: what was there before.
+        let i = (sig == libc::SIGBUS) as usize;
+        // SAFETY: PREV was set before this handler was installed.
+        unsafe {
+            let prev = (&raw const PREV).read()[i];
+            if prev.sa_sigaction == libc::SIG_DFL || prev.sa_sigaction == libc::SIG_IGN {
+                // Fault again with the default action: the crash it is.
+                libc::signal(sig, libc::SIG_DFL);
+            } else if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                    std::mem::transmute(prev.sa_sigaction);
+                f(sig, info, uc);
+            } else {
+                let f: extern "C" fn(libc::c_int) = std::mem::transmute(prev.sa_sigaction);
+                f(sig);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod handler {
+    use crate::backend::Cpu;
+    pub(crate) fn install() {}
+    pub(crate) fn set_current(_cpu: *mut Cpu) {}
+}
+
+use handler::install as install_handler;
+pub(crate) use handler::set_current;
+
+/// Whether the host instruction `word` (a fastmem access) writes memory.
+pub(crate) fn host_insn_writes(word: u32) -> bool {
+    use crate::decode::{self, MemKind, Op};
+    match decode::decode(word, 0) {
+        Op::Memory(m) => {
+            !m.load
+                || matches!(
+                    m.kind,
+                    MemKind::Cas | MemKind::CasPair | MemKind::Atomic | MemKind::StoreExclusive
+                )
+        }
+        _ => false,
+    }
+}

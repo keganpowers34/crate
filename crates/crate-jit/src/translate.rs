@@ -74,6 +74,20 @@ pub struct Ctx {
     /// shared block keeps no CPU's key in its code: each CPU's guard key is
     /// in its own table (`CpuState::guard_table`).
     pub guard_slots: Option<u32>,
+    /// EL0 loads and stores go through the host MMU (see `fastmem`), not the
+    /// software TLB.
+    pub fastmem: bool,
+}
+
+/// A fastmem access (see `fastmem`): the words from `start` to `end` of its
+/// section that may fault in a window, and the slow path a fault the window
+/// cannot serve goes to, with the registers as they are at the access.
+#[derive(Clone, Copy, Debug)]
+pub struct FmSite {
+    pub cold: bool,
+    pub start: u32,
+    pub end: u32,
+    pub slow: Label,
 }
 
 impl Ctx {
@@ -651,6 +665,8 @@ pub struct Block {
     far: Vec<(u64, u32, Label)>,
     /// The block's first word, its entry (see `emit_self_loop`).
     entry: Label,
+    /// The block's fastmem accesses.
+    pub fm_sites: Vec<FmSite>,
 }
 
 /// The memory a translation works in, kept from one to the next by a code
@@ -791,6 +807,7 @@ impl Block {
             ops: spare.ops,
             far: Vec::new(),
             entry: Label::default(),
+            fm_sites: Vec::new(),
         }
     }
 
@@ -1547,13 +1564,32 @@ impl Block {
             TlbKind::Store
         };
         let crosses = m.total > 1 && m.align < m.total;
-        self.emit_tlb_check(m.total, crosses, tlb_index(el, kind), va, b, c, slow);
-        // A single register's access adds the offset to the host page itself
-        // (`[va, b]`); the others run at the host address with no offset.
-        let indexed = matches!(m.kind, MemKind::Gpr | MemKind::Vec);
-        if !indexed {
-            self.asm.emit(add_reg(true, b, b, va, LSL, 0));
-        }
+        let fm = self.ctx.fastmem && el == 0 && !m.unprivileged;
+        let mut window = b;
+        let indexed = if fm {
+            // The window: W + (va & WIN_MASK), then the access, which faults
+            // in the window unless the page is there (see `fastmem`).
+            let wb = self.emit_window_address(va, b, c, slow);
+            let gpr = matches!(m.kind, MemKind::Gpr | MemKind::Pair);
+            let pair = matches!(m.kind, MemKind::Pair | MemKind::VecPair);
+            let x18 = gpr && (m.rt == 18 || (pair && m.rt2 == 18));
+            let indexed = matches!(m.kind, MemKind::Gpr | MemKind::Vec) && !x18;
+            if !indexed {
+                self.asm.emit(add_reg(true, b, wb, c, LSL, 0));
+            }
+            window = wb;
+            indexed
+        } else {
+            self.emit_tlb_check(m.total, crosses, tlb_index(el, kind), va, b, c, slow);
+            // A single register's access adds the offset to the host page
+            // itself (`[va, b]`); the others run at the host address with no
+            // offset.
+            let indexed = matches!(m.kind, MemKind::Gpr | MemKind::Vec);
+            if !indexed {
+                self.asm.emit(add_reg(true, b, b, va, LSL, 0));
+            }
+            indexed
+        };
         // `a` is free unless it holds the address an exclusive still needs or
         // a writeback starts from.
         let free = if va == a
@@ -1564,7 +1600,22 @@ impl Block {
         } else {
             Some(a)
         };
-        self.emit_access(&m, va, b, c, free, indexed);
+        let (cold, start) = (self.asm.is_cold(), self.asm.here());
+        if fm && indexed {
+            // `[W, va & WIN_MASK]`: the window's base, the offset in `c`.
+            self.emit_access(&m, window, c, c, free, true);
+        } else {
+            self.emit_access(&m, va, b, c, free, indexed);
+        }
+        if fm {
+            let end = self.asm.here();
+            self.fm_sites.push(FmSite {
+                cold,
+                start,
+                end,
+                slow,
+            });
+        }
         self.emit_writeback(&m, va, c, free);
         self.asm.bind(resume);
         self.slow.push(SlowSite {
@@ -1595,6 +1646,18 @@ impl Block {
             self.emit_group_check(&g, &m, ops.mask());
         }
         let hb = g.hb;
+        // With fastmem, each access has its own slow path, which a fault the
+        // window cannot serve goes to: the group's check cannot fail.
+        let fm = self.ctx.fastmem && self.ctx.el == 0;
+        let fm_site = fm.then(|| {
+            (
+                self.cache,
+                self.asm.label(),
+                self.asm.label(),
+                self.asm.is_cold(),
+                self.asm.here(),
+            )
+        });
         self.asm.emit(match (m.writeback, m.kind) {
             // A pre-indexed first or post-indexed last access is at the
             // group's base itself.
@@ -1618,9 +1681,30 @@ impl Block {
                 }
             }
         }
+        if let Some((cache, slow, resume, cold, start)) = fm_site {
+            self.fm_sites.push(FmSite {
+                cold,
+                start,
+                end: start + 4,
+                slow,
+            });
+            self.asm.bind(resume);
+            let pc = self.ops[self.at].2;
+            self.slow.push(SlowSite {
+                label: slow,
+                resume,
+                word: m.word,
+                pc,
+                cache,
+                regs: ops.callee_saved(),
+                pinned: self.pinned,
+            });
+        }
         if self.at == g.last {
             self.pinned &= !(1 << g.hb);
-            self.emit_group_copy(g);
+            if self.group_fail.is_some() {
+                self.emit_group_copy(g);
+            }
         }
     }
 
@@ -1673,6 +1757,28 @@ impl Block {
                 c
             }
         };
+        if self.ctx.fastmem && self.ctx.el == 0 {
+            // hb = W + (anchor & WIN_MASK) - lo.
+            if crate::fastmem::strict() {
+                let fail = self.asm.label();
+                self.asm.emit(tst_imm(anchor, crate::fastmem::BAD_BITS));
+                self.asm.b_cond(NE, fail);
+                self.group_fail = Some((fail, self.cache));
+            }
+            let wb = if crate::fastmem::x18() {
+                18
+            } else {
+                self.asm.emit(ldr_imm(3, hb, SP, offsets::FM_BASE));
+                hb
+            };
+            self.asm
+                .emit(and_imm(true, b, anchor, crate::fastmem::WIN_MASK));
+            self.asm.emit(add_reg(true, hb, wb, b, LSL, 0));
+            if g.lo != 0 {
+                self.asm.emit_all(add_const(hb, hb, -g.lo, b));
+            }
+            return;
+        }
         let span = (g.hi - g.lo) as u32;
         if span > 0 {
             self.asm.emit(add_imm(true, b, anchor, span, false));
@@ -1759,6 +1865,27 @@ impl Block {
             self.asm.emit_all(add_const(a, base, m.offset, c));
             return a;
         }
+        base
+    }
+
+    /// A fastmem address: `b` = the running window's base, `c` = the offset
+    /// of `va` in it (with `CRATE_JIT_FASTMEM_STRICT`, first a test that `va`
+    /// is in the window's range, going to `slow` if not).
+    /// Returns the register with the base: `b`, or X18 where it lives
+    /// there (`fastmem::x18`).
+    fn emit_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> Reg {
+        if crate::fastmem::strict() {
+            self.asm.emit(tst_imm(va, crate::fastmem::BAD_BITS));
+            self.asm.b_cond(NE, slow);
+        }
+        let base = if crate::fastmem::x18() {
+            18
+        } else {
+            self.asm.emit(ldr_imm(3, b, SP, offsets::FM_BASE));
+            b
+        };
+        self.asm
+            .emit(and_imm(true, c, va, crate::fastmem::WIN_MASK));
         base
     }
 
@@ -1968,11 +2095,27 @@ impl Block {
             r => self.asm.emit(and_imm(true, a, r, !63)),
         }
         // A 64-byte aligned block never crosses a page.
-        let tlb = tlb_index(self.ctx.el, TlbKind::Store);
-        self.emit_tlb_check(64, false, tlb, a, b, c, slow);
-        self.asm.emit(add_reg(true, b, b, a, LSL, 0));
+        let fm = self.ctx.fastmem && self.ctx.el == 0;
+        if fm {
+            let wb = self.emit_window_address(a, b, c, slow);
+            self.asm.emit(add_reg(true, b, wb, c, LSL, 0));
+        } else {
+            let tlb = tlb_index(self.ctx.el, TlbKind::Store);
+            self.emit_tlb_check(64, false, tlb, a, b, c, slow);
+            self.asm.emit(add_reg(true, b, b, a, LSL, 0));
+        }
+        let (cold, start) = (self.asm.is_cold(), self.asm.here());
         for off in [0, 16, 32, 48] {
             self.asm.emit(stp(XZR, XZR, b, off));
+        }
+        if fm {
+            let end = self.asm.here();
+            self.fm_sites.push(FmSite {
+                cold,
+                start,
+                end,
+                slow,
+            });
         }
         self.asm.bind(resume);
         self.slow.push(SlowSite {
@@ -3250,6 +3393,7 @@ mod tests {
             stubs: Stubs::default(),
             mpidr: 0,
             guard_slots: None,
+            fastmem: false,
         };
         Block::new(ctx, 0x4000_0000, Spare::default())
     }

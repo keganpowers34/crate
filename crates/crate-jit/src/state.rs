@@ -331,7 +331,11 @@ pub struct CpuState {
     pub pending_site: u64,
     pub pending_host: u64,
     pub pending_key: u64,
-    pub _pad1: u64,
+    /// The host address of the fastmem window of the running address space
+    /// (see `fastmem`): EL0 code translated with fastmem accesses guest VA
+    /// `va` at `fm_base + (va & fastmem::WIN_MASK)`. A window that is never
+    /// mapped when no window serves (the MMU off, a VA too wide).
+    pub fm_base: u64,
 
     /// Guest V0..V31, 16 bytes each.
     pub v: [[u8; 16]; 32],
@@ -576,6 +580,7 @@ pub mod offsets {
     pub const JC_LOOKUPS: u32 = at(offset_of!(CpuState, jc_lookups));
     pub const PENDING_SITE: u32 = at(offset_of!(CpuState, pending_site));
     pub const PENDING_HOST: u32 = at(offset_of!(CpuState, pending_host));
+    pub const FM_BASE: u32 = at(offset_of!(CpuState, fm_base));
 
     /// The offset of `jc_key` for code at `el`.
     pub const fn jc_key(el: u32) -> u32 {
@@ -679,6 +684,7 @@ mod tests {
             offsets::TPIDR_EL1,
             offsets::SP_EL0,
             offsets::x(30),
+            offsets::FM_BASE,
         ] {
             assert_eq!(off % 8, 0, "offset {off} not 8-aligned");
             assert!(off < 32 * 1024, "offset {off} out of LDR range");

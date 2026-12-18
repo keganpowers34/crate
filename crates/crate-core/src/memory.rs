@@ -50,6 +50,12 @@ pub unsafe trait RamBlock: Send + Sync {
         let _ = (offset, len);
         false
     }
+    /// A file descriptor whose bytes from the returned offset are this
+    /// block's, so the host can map its pages a second time elsewhere (the
+    /// JIT's fastmem windows); `None` for a block that is plain memory.
+    fn map_fd(&self) -> Option<(i32, u64)> {
+        None
+    }
 }
 
 /// RAM from the Rust heap, zeroed. For tests and for hosts with nothing better;
@@ -134,6 +140,10 @@ impl MemoryRegion {
     }
     pub fn host_ptr(&self) -> *mut u8 {
         self.ptr
+    }
+    /// See `RamBlock::map_fd`.
+    pub fn map_fd(&self) -> Option<(i32, u64)> {
+        self.block.map_fd()
     }
     fn contains(&self, addr: u64, len: u64) -> bool {
         addr.wrapping_sub(self.guest_base) < self.len

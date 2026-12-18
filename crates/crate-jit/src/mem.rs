@@ -943,6 +943,16 @@ impl Cpu {
                 return;
             };
             let delta = (host as u64).wrapping_sub(piece_va);
+            // The running address space's fastmem window gets the page too,
+            // so EL0 code finds it there without a fault (pages the kernel
+            // touched for it with LDTR/STTR, or a slow path's).
+            if el == 0 && !t.global {
+                if let Some(fm) = self.fm.as_deref_mut() {
+                    if fm.map(piece_va, piece_pa, t.writable, t.size_shift) {
+                        fm.stats.fill_maps += 1;
+                    }
+                }
+            }
             for &k in kinds {
                 let ti = tlb_index(el, k);
                 let i = TlbEntry::index(ti, piece_va);

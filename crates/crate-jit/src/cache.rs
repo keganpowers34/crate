@@ -117,6 +117,9 @@ pub struct CodeCache {
     /// Whether the jump-cache helper patches this region's guarded chains
     /// on a lookup's hit (not for the shared code's region).
     own_chains: bool,
+    /// Fastmem accesses (see `fastmem`): the host address of each word that
+    /// may fault in a window, to the slow path such a fault goes to.
+    fm_sites: FastMap<u64, u64>,
     /// Bumped whenever the cache is emptied, so a chain site recorded before
     /// it is known to be gone.
     epoch: u64,
@@ -744,6 +747,9 @@ struct Template {
     /// so a copy is laid out exactly as a translation of its own would be.
     room: (usize, usize),
     layout: [u64; 22],
+    /// Fastmem fault sites: (word in the cold section, its address, slow
+    /// path in the cold section, its address), as placed.
+    fm: Vec<(bool, u64, bool, u64)>,
 }
 
 /// What a translation is to leave for the other CPUs: where, and from what.
@@ -952,6 +958,7 @@ impl CodeCache {
             shared_views: 0,
             own_chains,
             pcache: None,
+            fm_sites: FastMap::default(),
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -1510,6 +1517,19 @@ impl CodeCache {
         self.put(&code);
         self.scratch = code;
         self.scratch_cold = cold_words;
+        for &(at_cold, at, to_cold, to) in &t.fm {
+            let moved_in = |cold: bool| {
+                if cold {
+                    cold_at.wrapping_sub(t.cold_at)
+                } else {
+                    code_at.wrapping_sub(t.code_at)
+                }
+            };
+            self.fm_sites.insert(
+                at.wrapping_add(moved_in(at_cold)),
+                to.wrapping_add(moved_in(to_cold)),
+            );
+        }
         self.add_entries(key, off, t.entries.iter().copied());
         Ok(self.exec(off))
     }
@@ -1542,6 +1562,17 @@ impl CodeCache {
         let (off, cold) = self.reserve(room.0, room.1)?;
         let (code_at, cold_at) = (self.exec(off), self.exec(cold));
         asm.finish_split(code_at, cold_at);
+        let at = |cold: bool, off: u32| if cold { cold_at } else { code_at } + off as u64;
+        let mut fm = Vec::new();
+        for s in &block.fm_sites {
+            let (to_cold, to) = asm.label_pos(s.slow);
+            for w in (s.start..s.end).step_by(4) {
+                self.fm_sites.insert(at(s.cold, w), at(to_cold, to));
+                if keep.is_some() {
+                    fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
+                }
+            }
+        }
         let cold_words = asm.cold_words();
         if !cold_words.is_empty() {
             let mut w = self.region.writer();
@@ -1597,6 +1628,7 @@ impl CodeCache {
                         base,
                         room,
                         layout: k.layout,
+                        fm,
                     },
                 );
             }
@@ -1882,6 +1914,7 @@ impl CodeCache {
         self.into.clear();
         self.views.clear();
         self.view_pages.clear();
+        self.fm_sites.clear();
         if !self.guard_set.is_empty() {
             self.forget_shared_guards();
         }
@@ -1889,6 +1922,11 @@ impl CodeCache {
         self.dirty.clear();
         self.epoch += 1;
         self.emit_stubs();
+    }
+
+    /// The slow path of the fastmem access whose word is at host `pc`.
+    pub fn fm_slow_site(&self, pc: u64) -> Option<u64> {
+        self.fm_sites.get(&pc).copied()
     }
 
     pub fn block_count(&self) -> usize {
@@ -1934,6 +1972,7 @@ mod tests {
             stubs: *cache.stubs(),
             mpidr: 0,
             guard_slots: None,
+            fastmem: false,
         };
         // add x0, x0, #1 (500 times); br x1: a long block, whose exit branch
         // to the stubs lies well past the cursor.
@@ -1960,6 +1999,7 @@ mod tests {
             stubs: *cache.stubs(),
             mpidr: 0,
             guard_slots: None,
+            fastmem: false,
         };
         // add x0, x0, #1 ; bl +8 ; add x0, x0, #2 ; ret ; add x0, x0, #3
         let words = [
@@ -1996,6 +2036,7 @@ mod tests {
             stubs: *cache.stubs(),
             mpidr,
             guard_slots: None,
+            fastmem: false,
         }
     }
 

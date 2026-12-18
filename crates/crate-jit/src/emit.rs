@@ -202,6 +202,11 @@ fn call_rust(asm: &mut Asm, helper: u64, with_site: bool) {
     asm.emit(blr(16));
     asm.emit(ldr_imm_post(3, 2, SP, 16)); // x2 = &state
     asm.emit(mov_sp(SP, 2)); // SP = &state
+    if crate::fastmem::x18() {
+        // Rust may have used X18 (a temporary on Linux), and the window may
+        // have changed.
+        asm.emit(ldr_imm(3, 18, SP, offsets::FM_BASE));
+    }
 }
 
 /// The jump-cache lookups for code at `el`, shared by every indirect branch
