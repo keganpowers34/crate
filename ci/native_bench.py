@@ -25,7 +25,7 @@ def perf_ok():
 
 
 def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
-    argv = [binpath, "--backend", "jit", "--kernel", f"{A}/vmlinuz", "--initrd", f"{A}/{initrd}",
+    argv = [binpath, "--backend", "jit", "--kernel", f"{A}/{os.environ.get('KERNEL', 'vmlinuz')}", "--initrd", f"{A}/{initrd}",
             "--cmdline", f"console=ttyAMA0 rdinit=/init quiet wl={wl}", "--cpus", str(cpus), "--memory", str(mem)]
     pfile = "perf.tmp"
     if use_perf:

@@ -28,6 +28,9 @@ on:
       tests:
         description: "also run the test suite on each ref (true/false)"
         default: "false"
+      kernel:
+        description: "guest kernel: vmlinuz (bench-assets) or the name of an asset of the fastmem-assets release (e.g. vmlinuz-va39)"
+        default: "vmlinuz"
 
 jobs:
   build:
@@ -82,6 +85,11 @@ jobs:
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
+          K="${{ inputs.kernel }}"
+          if [ "$K" != "vmlinuz" ]; then
+            curl -sSfL https://github.com/${{ github.repository }}/releases/download/fastmem-assets/$K.zst -o $K.zst && zstd -q -d --rm $K.zst
+            sha256sum $K
+          fi
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
         run: |
@@ -90,7 +98,8 @@ jobs:
           for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
           E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
           N=${{ inputs.n }}; C=${{ inputs.cpus }}
-          export ASSETS=assets
+          export ASSETS=assets KERNEL="${{ inputs.kernel }}"
+          echo "kernel: $KERNEL" | tee -a $GITHUB_STEP_SUMMARY
           case "${{ inputs.suite }}" in
             boot)   python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd bench-initrd.cpio --wl boot --out r-boot.json ;;
             mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
