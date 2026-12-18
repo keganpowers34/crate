@@ -494,7 +494,7 @@ pub fn isb() -> u32 {
 
 // ---------------------------------------------------------------- assembling
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Label(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

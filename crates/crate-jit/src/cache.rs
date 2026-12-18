@@ -693,7 +693,7 @@ struct Template {
     /// The room the block took: its code's size bound and cold code's size,
     /// so a copy is laid out exactly as a translation of its own would be.
     room: (usize, usize),
-    layout: [u64; 12],
+    layout: [u64; 22],
 }
 
 /// What a translation is to leave for the other CPUs: where, and from what.
@@ -701,7 +701,7 @@ struct Keep<'a> {
     templates: &'a Templates,
     key: TemplateKey,
     guest: &'a [u32],
-    layout: [u64; 12],
+    layout: [u64; 22],
 }
 
 impl Template {
@@ -760,7 +760,7 @@ impl Templates {
 
     /// The template for `key` at `pc` if it was translated from `words` (a
     /// prefix of them) for the same stub layout, counting the use.
-    fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 12]) -> Option<Arc<Template>> {
+    fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 22]) -> Option<Arc<Template>> {
         let mut store = self.store.lock().unwrap();
         let (t, uses) = store.get_mut(&k)?;
         let guest = t.guest();
@@ -953,7 +953,7 @@ impl CodeCache {
 
     /// Where the stubs are from the start of the region: caches with the
     /// same layout can take each other's templates.
-    fn layout(&self) -> [u64; 12] {
+    fn layout(&self) -> [u64; 22] {
         let base = self.exec(0);
         let s = &self.stubs;
         let at = |v: u64| v.wrapping_sub(base);
@@ -970,6 +970,16 @@ impl CodeCache {
             at(s.jc_miss[1]),
             at(s.jc_chain[0]),
             at(s.jc_chain[1]),
+            at(s.jc_kicked[0]),
+            at(s.jc_kicked[1]),
+            at(s.jc_kicked_ret[0]),
+            at(s.jc_kicked_ret[1]),
+            at(s.jc_miss_ret[0]),
+            at(s.jc_miss_ret[1]),
+            at(s.jc_miss_pc[0]),
+            at(s.jc_miss_pc[1]),
+            at(s.jc_miss_saved[0]),
+            at(s.jc_miss_saved[1]),
         ]
     }
 
@@ -1029,6 +1039,11 @@ impl CodeCache {
             self.stubs.jc_ret[el] = base + at.ret as u64;
             self.stubs.jc_miss[el] = base + at.miss as u64;
             self.stubs.jc_chain[el] = base + at.chain as u64;
+            self.stubs.jc_kicked[el] = base + at.kicked as u64;
+            self.stubs.jc_kicked_ret[el] = base + at.kicked_ret as u64;
+            self.stubs.jc_miss_ret[el] = base + at.miss_ret as u64;
+            self.stubs.jc_miss_pc[el] = base + at.miss_pc as u64;
+            self.stubs.jc_miss_saved[el] = base + at.miss_saved as u64;
         }
         // After the lookups: a fault the helper takes goes to EL1's.
         let mut asm = Asm::new();

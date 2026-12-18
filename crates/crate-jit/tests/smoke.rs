@@ -278,3 +278,39 @@ fn a_group_whose_check_fails_rejoins_with_every_register_right() {
         assert_eq!(cpu.state.x[r as usize], 0x100 + r as u64, "x{r}");
     }
 }
+
+#[test]
+fn indirect_branches_reach_their_targets_while_an_exit_is_requested() {
+    // An exit request spoils the EL0 jump-cache key (`CRATE_JIT_KICK_KEY`):
+    // calls, returns and indirect branches then miss, and must leave for the
+    // dispatcher with the right PC, from the guest register they name.
+    //   0: blr x1 ; blr x1 ; br x2
+    //   0x100: add x0, x0, #1 ; ret
+    //   0x200: add x0, x0, #10 ; br x16
+    //   0x300: add x0, x0, #100 ; brk #9
+    let mut words = vec![0xd503201f; 0x310 / 4];
+    words[0] = 0xd63f0020;
+    words[1] = 0xd63f0020;
+    words[2] = 0xd61f0040;
+    words[0x40] = 0x91000400;
+    words[0x41] = 0xd65f03c0;
+    words[0x80] = 0x91002800;
+    words[0x81] = 0xd61f0200;
+    words[0xc0] = 0x91019000;
+    words[0xc1] = 0xd4200120;
+    let (mut cpu, mut cache) = setup(&words);
+    for kicked in [false, false, true, true] {
+        cpu.state.x[0] = 0;
+        cpu.state.x[1] = RAM + 0x100;
+        cpu.state.x[2] = RAM + 0x200;
+        cpu.state.x[16] = RAM + 0x300;
+        cpu.state.pc = RAM;
+        if kicked {
+            cpu.state.kick();
+        }
+        assert_eq!(cpu.run(&mut cache), Stop::Brk(9), "kicked {kicked}");
+        assert_eq!(cpu.state.x[0], 112, "kicked {kicked}");
+        assert_eq!(cpu.state.pc, RAM + 0x304);
+        assert_eq!(cpu.state.x[30], RAM + 8);
+    }
+}

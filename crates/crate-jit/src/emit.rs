@@ -38,6 +38,15 @@ pub struct Stubs {
     /// The lookup a chained branch to another page goes to when its guard
     /// fails, with the address of its literal in X15 (see `jc_stubs`).
     pub jc_chain: [u64; 2],
+    /// Where a lookup goes on an exit request (with the PC in X16), or on a
+    /// miss (with the key in X17) for a block's own copies of the lookup
+    /// (see `jc_lookup`); the `_ret` ones with the PC in X30 instead.
+    pub jc_kicked: [u64; 2],
+    pub jc_kicked_ret: [u64; 2],
+    pub jc_miss_ret: [u64; 2],
+    /// A miss with the PC in X16, or in NEXT_PC (`_saved`).
+    pub jc_miss_pc: [u64; 2],
+    pub jc_miss_saved: [u64; 2],
 }
 
 /// How many copies of the jump-cache lookup each exception level has. A site
@@ -238,16 +247,38 @@ pub fn jc_stubs(
     // A miss, from a lookup or from an empty entry: the key is in X17 (for
     // EL0 code the PC and the address space's context number in the top
     // bits) and, for EL1 code, the PC still in X16.
+    //
+    // EL0 lookups test no exit request when a request spoils their key
+    // (`kick`, see `CpuState::kick`): they miss, and come here. The key may
+    // then have changed since the lookup loaded it, so the PC is not
+    // recovered from it: a lookup of X16 saves it in NEXT_PC first (or a
+    // block's own copy reloads it from the guest register it came from), a
+    // return's is in X30, and they come to `miss_pc` with it in X16. Only an
+    // empty entry (tag 0, so the PC was the key) comes to `miss` and takes it
+    // from the key, without the spoiling: a guest branch to that exact
+    // non-canonical address while an exit request arrives could leave for
+    // the dispatcher at it with bit 62 wrong, and fault there.
+    let kick = el == 0 && crate::state::kick_key();
+    let miss_pc = asm.label();
     asm.bind(miss);
     let miss_at = asm.here();
     if el == 0 {
         asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::jc_key(0)));
-        asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
+        if kick {
+            asm.emit(and_imm(true, JUMP_REG, JUMP_REG, !crate::state::KICK_KEY));
+        } else {
+            asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
+        }
     }
+    asm.bind(miss_pc);
     asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
     asm.emit(ldr_imm(3, 15, SP, offsets::JC_MISSES));
     asm.emit(add_imm(true, 15, 15, 1, false));
     asm.emit(str_imm(3, 15, SP, offsets::JC_MISSES));
+    if kick {
+        asm.emit(ldr_imm(2, 15, SP, offsets::EXIT_REQUEST));
+        asm.cbnz(false, 15, leave);
+    }
     // A guarded chain's lookup that hit comes here too, with the target in
     // NEXT_PC: the helper patches the chain at once (see `Cpu::jc_lookup`).
     let call = asm.label();
@@ -312,7 +343,12 @@ pub fn jc_stubs(
     asm.b(kicked);
     asm.bind(miss30);
     asm.emit(mov(JUMP_REG, 30));
-    asm.b(miss);
+    asm.b(if kick { miss_pc } else { miss });
+    // A lookup that saved the PC in NEXT_PC (`kick`).
+    let miss_saved = asm.label();
+    asm.bind(miss_saved);
+    asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+    asm.b(miss_pc);
     // A chain's lookup first records its site for the dispatcher, and on a
     // hit the entry and key it found.
     // A chain's lookup that hit, when a helper patches chains: the PC back in
@@ -330,7 +366,9 @@ pub fn jc_stubs(
         asm.emit(sub_reg(true, 17, 15, 17));
         asm.emit(lsr_imm(17, 17, shift));
         asm.cbnz(true, 17, not_own);
-        if el == 0 {
+        if kick {
+            asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+        } else if el == 0 {
             asm.emit(ldr_imm(3, JUMP_REG, SP, offsets::jc_key(0)));
             asm.emit(ldr_imm(3, 17, SP, offsets::PENDING_HOST + 8));
             asm.emit(eor_reg(true, JUMP_REG, JUMP_REG, 17, LSL, 0));
@@ -345,53 +383,18 @@ pub fn jc_stubs(
         asm.emit(br(15));
     }
     let lookup = |asm: &mut Asm, ret: bool, chain: bool| {
-        let (src, kicked, miss) = if ret {
-            (30, kicked30, miss30)
+        let (kicked, miss) = if ret {
+            (kicked30, miss30)
+        } else if kick {
+            (kicked, miss_saved)
         } else {
-            (JUMP_REG, kicked, miss)
+            (kicked, miss)
         };
-        if chain {
-            asm.emit(stp(15, XZR, SP, offsets::PENDING_SITE as i32));
-        }
-        if stats {
-            asm.emit(ldr_imm(3, 17, SP, offsets::JC_LOOKUPS));
-            asm.emit(add_imm(true, 17, 17, 1, false));
-            asm.emit(str_imm(3, 17, SP, offsets::JC_LOOKUPS));
-        }
-        asm.emit(ldr_imm(2, 17, SP, offsets::EXIT_REQUEST));
-        asm.cbnz(false, 17, kicked);
-        // The target block computes guest addresses from its page; a miss
-        // leaves for the dispatcher, which sets it again.
-        asm.emit(and_imm(true, 15, src, !0xfff));
-        asm.emit(str_imm(3, 15, SP, offsets::PAGE_VA));
-        // The key: the PC, and for EL0 code the address space's context
-        // number in the top bits.
-        let key = if el == 0 {
-            asm.emit(ldr_imm(3, 17, SP, offsets::jc_key(0)));
-            asm.emit(eor_reg(true, 17, 17, src, LSL, 0));
-            17
-        } else {
-            src
-        };
-        asm.emit(eor_reg(true, 15, key, key, LSR, crate::state::JC_FOLD));
-        asm.emit(ubfx(15, 15, 2, crate::state::JC_BITS));
-        asm.emit(add_ext(15, SP, 15, EXT_UXTX, 4));
-        let off = offsets::jc(el);
-        debug_assert_eq!(off & 0xfff, 0);
-        asm.emit(add_imm(true, 15, 15, off >> 12, true));
-        // The tag goes where the key is not (never X30, the guest's).
-        let tag = if key == 17 { JUMP_REG } else { 17 };
-        asm.emit(ldp(tag, 15, 15, 0));
-        asm.emit(sub_reg(true, tag, tag, key));
-        asm.cbnz(true, tag, miss);
-        if chain {
-            asm.emit(stp(15, key, SP, offsets::PENDING_HOST as i32));
-            if helper.is_some() && own.is_some() {
-                asm.b(chain_hit);
-                return;
-            }
-        }
-        asm.emit(if ret { ret_reg(15) } else { br(15) });
+        let chain_hit = (chain && helper.is_some() && own.is_some()).then_some(chain_hit);
+        let save_pc = kick && !ret;
+        jc_lookup(
+            asm, el, ret, chain, stats, kick, save_pc, kicked, miss, chain_hit,
+        );
     };
     let align = |asm: &mut Asm, to: u32| {
         while asm.here() < to {
@@ -418,7 +421,86 @@ pub fn jc_stubs(
         ret,
         miss: miss_at,
         chain,
+        kicked: asm.offset_of(kicked),
+        kicked_ret: asm.offset_of(kicked30),
+        miss_ret: asm.offset_of(miss30),
+        miss_pc: asm.offset_of(miss_pc),
+        miss_saved: asm.offset_of(miss_saved),
     }
+}
+
+/// One jump-cache lookup of the PC in X16 (X30 for a return, `ret`), from
+/// its key to the branch into the block found (see `jc_stubs`): `kicked`
+/// and `miss` are where a pending exit request (tested only without `kick`)
+/// and a miss go, `chain` makes it a guarded chain's lookup, which records
+/// its site, and its hit, and on a hit goes to `chain_hit` if any. The
+/// stubs have one each of these; with `CRATE_JIT_INLINE_JC` a block has
+/// its own copy at each indirect branch (`translate::Block::goto_reg`).
+#[allow(clippy::too_many_arguments)]
+pub fn jc_lookup(
+    asm: &mut Asm,
+    el: u32,
+    ret: bool,
+    chain: bool,
+    stats: bool,
+    kick: bool,
+    save_pc: bool,
+    kicked: Label,
+    miss: Label,
+    chain_hit: Option<Label>,
+) {
+    let src = if ret { 30 } else { JUMP_REG };
+    if chain {
+        asm.emit(stp(15, XZR, SP, offsets::PENDING_SITE as i32));
+    }
+    if save_pc {
+        asm.emit(str_imm(3, JUMP_REG, SP, offsets::NEXT_PC));
+    }
+    if stats {
+        asm.emit(ldr_imm(3, 17, SP, offsets::JC_LOOKUPS));
+        asm.emit(add_imm(true, 17, 17, 1, false));
+        asm.emit(str_imm(3, 17, SP, offsets::JC_LOOKUPS));
+    }
+    if !kick {
+        asm.emit(ldr_imm(2, 17, SP, offsets::EXIT_REQUEST));
+        asm.cbnz(false, 17, kicked);
+    }
+    // The target block computes guest addresses from its page; a miss
+    // leaves for the dispatcher, which sets it again.
+    asm.emit(and_imm(true, 15, src, !0xfff));
+    asm.emit(str_imm(3, 15, SP, offsets::PAGE_VA));
+    // The key: the PC, and for EL0 code the address space's context
+    // number in the top bits.
+    let key = if el == 0 {
+        asm.emit(ldr_imm(3, 17, SP, offsets::jc_key(0)));
+        asm.emit(eor_reg(true, 17, 17, src, LSL, 0));
+        17
+    } else {
+        src
+    };
+    if el == 0 && crate::state::el0_spread() {
+        asm.emit(ubfx(15, key, 2, crate::state::JC_BITS));
+    } else {
+        asm.emit(eor_reg(true, 15, key, key, LSR, crate::state::JC_FOLD));
+        asm.emit(ubfx(15, 15, 2, crate::state::JC_BITS));
+    }
+    asm.emit(add_ext(15, SP, 15, EXT_UXTX, 4));
+    let off = offsets::jc(el);
+    debug_assert_eq!(off & 0xfff, 0);
+    asm.emit(add_imm(true, 15, 15, off >> 12, true));
+    // The tag goes where the key is not (never X30, the guest's).
+    let tag = if key == 17 { JUMP_REG } else { 17 };
+    asm.emit(ldp(tag, 15, 15, 0));
+    asm.emit(sub_reg(true, tag, tag, key));
+    asm.cbnz(true, tag, miss);
+    if chain {
+        asm.emit(stp(15, key, SP, offsets::PENDING_HOST as i32));
+        if let Some(hit) = chain_hit {
+            asm.b(hit);
+            return;
+        }
+    }
+    asm.emit(if ret { ret_reg(15) } else { br(15) });
 }
 
 /// Where `jc_stubs` put each part, as offsets from its start.
@@ -428,6 +510,11 @@ pub struct JcStubs {
     pub ret: u32,
     pub miss: u32,
     pub chain: u32,
+    pub kicked: u32,
+    pub kicked_ret: u32,
+    pub miss_ret: u32,
+    pub miss_pc: u32,
+    pub miss_saved: u32,
 }
 
 /// How a block exit knows the next guest PC.

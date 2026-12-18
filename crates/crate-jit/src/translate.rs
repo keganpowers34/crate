@@ -349,6 +349,27 @@ fn cond_direct() -> bool {
     *ON.get_or_init(|| std::env::var("CRATE_JIT_COND_DIRECT").map_or(true, |v| v != "0"))
 }
 
+/// Whether indirect branches and returns of code at `el` look their target
+/// up in the jump cache with code of their own rather than a branch to a
+/// shared copy. EL0's only by default, which keeps the kernel's code smaller
+/// (EL1 code too cost the boot 0.25% more for nothing measurable);
+/// `CRATE_JIT_INLINE_JC=all` for both, `=0` for the shared copies only.
+fn inline_jc_at(el: u32) -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("CRATE_JIT_INLINE_JC").as_deref() {
+        Ok("0") => 0,
+        Ok("all") => 2,
+        _ => 1,
+    });
+    mode == 2 || mode == 1 && el == 0
+}
+
+/// `CRATE_JIT_STATS` (set: count jump-cache lookups, as the stubs do).
+fn jit_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CRATE_JIT_STATS").is_some())
+}
+
 /// Whether a group of accesses may span the conditional branches a block goes
 /// on past (`CRATE_JIT_GROUP_PAST=0`: no).
 fn group_past_branches() -> bool {
@@ -590,7 +611,7 @@ pub struct Block {
     /// The calls' tails, emitted after the block's code: the label each
     /// call's BL goes to, the link value, the call's PC, and the target
     /// (None: in X16).
-    calls: Vec<(Label, u64, u64, Option<u64>)>,
+    calls: Vec<(Label, u64, u64, Option<u64>, u32)>,
     /// The taken ways of the conditional branches the block goes on past
     /// (see `superblock_branches`): the label the branch goes to, the
     /// target, the branch's PC, and the branch's offset in the code (if it is
@@ -613,6 +634,10 @@ pub struct Block {
     /// The block's decoded instructions, which a group's stretch is
     /// translated from a second time (see `Group`).
     ops: Vec<(Op, u32, u64)>,
+    /// Branches after the block's code to the region's stubs, for its own
+    /// jump-cache lookups' conditional branches (which reach 1 MiB): each
+    /// stub's address and the label of the branch there.
+    far: Vec<(u64, u32, Label)>,
 }
 
 /// The memory a translation works in, kept from one to the next by a code
@@ -626,7 +651,7 @@ pub struct Spare {
     literals: Vec<(Label, u32, u64, bool)>,
     ahead: Vec<(u32, u32)>,
     entries: Vec<(u64, Label)>,
-    calls: Vec<(Label, u64, u64, Option<u64>)>,
+    calls: Vec<(Label, u64, u64, Option<u64>, u32)>,
     cond_tails: Vec<(Label, u64, u64, Option<u32>)>,
     groups: Vec<Group>,
     member: Vec<Option<usize>>,
@@ -689,6 +714,7 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
     }
     t.emit_cond_tails();
     t.emit_call_tails();
+    t.emit_far();
     t.emit_slow_sites();
     t
 }
@@ -736,6 +762,7 @@ impl Block {
             groups: spare.groups,
             member: spare.member,
             ops: spare.ops,
+            far: Vec::new(),
         }
     }
 
@@ -2120,7 +2147,9 @@ impl Block {
         self.asm.cbnz(true, 17, fail);
         self.asm.emit(and_imm(true, 15, JUMP_REG, !0xfff));
         self.asm.emit(str_imm(3, 15, SP, offsets::PAGE_VA));
-        if backward {
+        // EL0's key is spoiled while an exit is requested (`CpuState::kick`):
+        // the guard fails.
+        if backward && (el != 0 || !crate::state::kick_key()) {
             self.asm.emit(ldr_imm(2, 17, SP, offsets::EXIT_REQUEST));
             self.asm.cbnz(false, 17, fail);
         }
@@ -2152,7 +2181,11 @@ impl Block {
         // another register takes the indirect branch's.
         if ret && rn == 30 && link.is_none() {
             self.sync();
-            self.asm.b_abs(self.ctx.stubs.jc_ret[el]);
+            if inline_jc_at(self.ctx.el) {
+                self.emit_jc_inline(true, None);
+            } else {
+                self.asm.b_abs(self.ctx.stubs.jc_ret[el]);
+            }
             self.terminated = true;
             return;
         }
@@ -2160,9 +2193,98 @@ impl Block {
         if let Some(link) = link {
             emit::guest_va(&mut self.asm, 30, link, self.page << 12, 31);
         }
-        let stubs = &self.ctx.stubs;
-        self.asm.b_abs(stubs.jc_for(el, pc));
+        self.jc_jump(pc, (link.is_none() || rn != 30).then_some(rn));
         self.terminated = true;
+    }
+
+    /// The jump-cache lookup of the PC in X16, every register in place: the
+    /// block's own copy, or a branch to the region's for `pc`. Guest
+    /// register `rn`, if any, still holds the PC.
+    fn jc_jump(&mut self, pc: u64, rn: Option<u32>) {
+        if inline_jc_at(self.ctx.el) {
+            self.emit_jc_inline(false, rn);
+        } else {
+            let el = self.ctx.el.min(1) as usize;
+            self.asm.b_abs(self.ctx.stubs.jc_for(el, pc));
+        }
+    }
+
+    /// The block's own copy of the jump-cache lookup (`emit::jc_lookup`) of
+    /// the PC in X16, or in X30 for a return (`ret`): the indirect branch it
+    /// ends with is the site's own, for the CPU to predict, and no branch
+    /// to a shared copy goes before it. A miss or an exit request goes on in
+    /// the region's stubs.
+    ///
+    /// With EL0's exit requests spoiling its key (`state::kick_key`), a
+    /// miss of X16 cannot recover the PC from the key (see `emit::jc_stubs`):
+    /// it reloads it from guest register `rn` on its way to the stubs, or
+    /// without one the lookup saves it in NEXT_PC first.
+    fn emit_jc_inline(&mut self, ret: bool, rn: Option<u32>) {
+        let el = self.ctx.el.min(1) as usize;
+        let kick = el == 0 && crate::state::kick_key();
+        let s = self.ctx.stubs;
+        let kicked = if kick {
+            // Not taken: the lookup tests no exit request.
+            self.asm.label()
+        } else if ret {
+            self.far_label(s.jc_kicked_ret[el], 0)
+        } else {
+            self.far_label(s.jc_kicked[el], 0)
+        };
+        let reload = rn.and_then(|r| match r {
+            15..=18 => Some(ldr_imm(3, JUMP_REG, SP, offsets::x(r))),
+            30 => None,
+            31 => Some(movz(true, JUMP_REG, 0, 0)),
+            r => Some(mov(JUMP_REG, r)),
+        });
+        let mut save_pc = false;
+        let miss = if ret {
+            self.far_label(s.jc_miss_ret[el], 0)
+        } else if !kick {
+            self.far_label(s.jc_miss[el], 0)
+        } else if let Some(word) = reload {
+            self.far_label(s.jc_miss_pc[el], word)
+        } else {
+            save_pc = true;
+            self.far_label(s.jc_miss_saved[el], 0)
+        };
+        emit::jc_lookup(
+            &mut self.asm,
+            el as u32,
+            ret,
+            false,
+            jit_stats(),
+            kick,
+            save_pc,
+            kicked,
+            miss,
+            None,
+        );
+    }
+
+    /// The label of a branch after the block's code to `target`, after the
+    /// instruction `pre` (0: none).
+    fn far_label(&mut self, target: u64, pre: u32) -> Label {
+        if let Some(&(_, _, l)) = self.far.iter().find(|f| f.0 == target && f.1 == pre) {
+            return l;
+        }
+        let l = self.asm.label();
+        self.far.push((target, pre, l));
+        l
+    }
+
+    /// The branches `far_label` handed out, in the code section.
+    fn emit_far(&mut self) {
+        let cold = self.asm.is_cold();
+        self.asm.set_cold(false);
+        for (target, pre, l) in std::mem::take(&mut self.far) {
+            self.asm.bind(l);
+            if pre != 0 {
+                self.asm.emit(pre);
+            }
+            self.asm.b_abs(target);
+        }
+        self.asm.set_cold(cold);
     }
 
     /// Puts every register back in place and guest register `rn` in X16, for
@@ -2197,7 +2319,7 @@ impl Block {
         }
         let tail = self.asm.label();
         self.asm.bl(tail);
-        self.calls.push((tail, link, pc, target));
+        self.calls.push((tail, link, pc, target, rn));
         self.cache = RegCache::default();
         // Only if the instruction there is translated next: what the block
         // ends with otherwise (a branch to the block for the link value) must
@@ -2207,15 +2329,14 @@ impl Block {
 
     /// The calls' tails: the link value in X30, then the jump to the target.
     fn emit_call_tails(&mut self) {
-        for (tail, link, pc, target) in std::mem::take(&mut self.calls) {
+        for (tail, link, pc, target, rn) in std::mem::take(&mut self.calls) {
             self.asm.bind(tail);
             self.cache = RegCache::default();
             match target {
                 Some(target) => self.goto_const(target, Some(link), pc),
                 None => {
                     emit::guest_va(&mut self.asm, 30, link, self.page << 12, 31);
-                    let el = self.ctx.el.min(1) as usize;
-                    self.asm.b_abs(self.ctx.stubs.jc_for(el, pc));
+                    self.jc_jump(pc, (rn != 30).then_some(rn));
                 }
             }
         }
@@ -2518,15 +2639,18 @@ impl Block {
         self.asm.emit(orr_reg(false, 15, 15, 16, LSL, 0));
         self.asm.cbnz(false, 15, slow);
         self.asm.mov_imm(15, (0x15 << 26) | (1 << 25) | imm as u64);
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, esr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, esr_el1))));
         emit::guest_va(&mut self.asm, 15, pc.wrapping_add(4), self.page << 12, 16);
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, elr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, elr_el1))));
         // SPSR: the flags and PSTATE, whose only bits are SPSel, EL (0
         // here), DAIF and SS, where the SPSR has them.
         self.asm.emit(mrs(15, NZCV));
         self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
         self.asm.emit(orr_reg(true, 15, 15, 16, LSL, 0));
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
         // EL1h, D, A, I and F masked, SS clear.
         self.asm.emit(and_imm(true, 16, 16, !PSTATE_SS_BIT));
         self.asm.emit(orr_imm(true, 16, 16, 0x3c0));
@@ -2535,14 +2659,22 @@ impl Block {
         self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
         // SP_EL0 = SP; SP = SP_EL1.
         self.asm.emit(ldr_imm(3, 15, SP, offsets::SP));
-        self.asm.emit(str_imm(3, 15, SP, banked(offset_of!(Banked, sp_el0))));
-        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm
+            .emit(str_imm(3, 15, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm
+            .emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, sp_el1))));
         self.asm.emit(str_imm(3, 15, SP, offsets::SP));
         self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
         // The vector: VBAR, lower EL using AArch64, synchronous.
-        self.asm.emit(ldr_imm(3, JUMP_REG, SP, banked(offset_of!(Banked, vbar_el1))));
+        self.asm.emit(ldr_imm(
+            3,
+            JUMP_REG,
+            SP,
+            banked(offset_of!(Banked, vbar_el1)),
+        ));
         self.asm.emit(and_imm(true, JUMP_REG, JUMP_REG, !0x7ff));
-        self.asm.emit(add_imm(true, JUMP_REG, JUMP_REG, 0x400, false));
+        self.asm
+            .emit(add_imm(true, JUMP_REG, JUMP_REG, 0x400, false));
         self.asm.b_abs(self.ctx.stubs.jc_for(1, pc));
         self.asm.set_cold(true);
         self.asm.bind(slow);
@@ -2573,7 +2705,8 @@ impl Block {
         let slow = self.asm.label();
         let el1 = self.asm.label();
         let to_el1 = self.asm.label();
-        self.asm.emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
+        self.asm
+            .emit(ldr_imm(3, 15, SP, banked(offset_of!(Banked, spsr_el1))));
         self.asm.emit(and_imm(true, 16, 15, 0b11000)); // M[4:3]: AArch32, EL2, EL3
         self.asm.cbnz(true, 16, slow);
         // (TBNZ reaches only 32 KiB, not the cold section.)
@@ -2587,14 +2720,17 @@ impl Block {
         self.asm.emit(ldr_imm(2, 17, SP, offsets::EXC_SLOW));
         self.asm.emit(orr_reg(false, 16, 16, 17, LSL, 0));
         self.asm.cbnz(false, 16, slow);
-        self.asm.emit(ldr_imm(3, 17, SP, banked(offset_of!(Banked, elr_el1))));
+        self.asm
+            .emit(ldr_imm(3, 17, SP, banked(offset_of!(Banked, elr_el1))));
         self.asm.emit(and_imm(true, 16, 17, 3));
         self.asm.cbnz(true, 16, slow);
         // Returning to EL0: SP_EL1 = SP; SP = SP_EL0.
         self.asm.tbnz(15, 2, to_el1);
         self.asm.emit(ldr_imm(3, 16, SP, offsets::SP));
-        self.asm.emit(str_imm(3, 16, SP, banked(offset_of!(Banked, sp_el1))));
-        self.asm.emit(ldr_imm(3, 16, SP, banked(offset_of!(Banked, sp_el0))));
+        self.asm
+            .emit(str_imm(3, 16, SP, banked(offset_of!(Banked, sp_el1))));
+        self.asm
+            .emit(ldr_imm(3, 16, SP, banked(offset_of!(Banked, sp_el0))));
         self.asm.emit(str_imm(3, 16, SP, offsets::SP));
         self.asm.bind(to_el1);
         self.asm.emit(str_imm(3, XZR, SP, offsets::MONITOR));
