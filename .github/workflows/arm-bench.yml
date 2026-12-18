@@ -28,6 +28,12 @@ on:
       tests:
         description: "also run the test suite on each ref (true/false)"
         default: "false"
+      cmdline:
+        description: "guest cmdline variants NAME=ARGS;NAME2=ARGS (ref REF@NAME = REF's binary + ARGS)"
+        default: ""
+      dump:
+        description: "regex: print matching guest console lines of each tag's first run"
+        default: ""
 
 jobs:
   build:
@@ -46,7 +52,9 @@ jobs:
           mkdir -p slirpstub && cc -O2 -fPIC -c ci/ci/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
           export SLIRP_LIB_DIR=$PWD/slirpstub
           mkdir -p bins
-          IFS=, read -ra R <<< "${{ inputs.refs }}"
+          # REF@VARIANT shares REF's binary (a guest cmdline variant): build each base ref once.
+          IFS=, read -ra R0 <<< "${{ inputs.refs }}"
+          R=(); for r in "${R0[@]}"; do b="${r%%@*}"; [[ " ${R[*]} " == *" $b "* ]] || R+=("$b"); done
           for ref in "${R[@]}"; do
             rm -rf src && git clone -q https://github.com/${{ github.repository }} src && git -C src checkout -q "$ref"
             echo "$ref = $(git -C src rev-parse --short HEAD) $(git -C src log -1 --format=%s | cut -c1-80)" | tee -a bins/REFS.txt
@@ -84,10 +92,13 @@ jobs:
           for f in *.zst; do zstd -q -d --rm "$f"; done
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
+        env:
+          CMDLINE_VARIANTS: ${{ inputs.cmdline }}
+          DUMP: ${{ inputs.dump }}
         run: |
           cat bins/REFS.txt | tee -a $GITHUB_STEP_SUMMARY
           B=""; IFS=, read -ra R <<< "${{ inputs.refs }}"
-          for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
+          for ref in "${R[@]}"; do b="${ref%%@*}"; B="$B --bin $ref=bins/crate-run-${b//\//_}"; done
           E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
           N=${{ inputs.n }}; C=${{ inputs.cpus }}
           export ASSETS=assets
