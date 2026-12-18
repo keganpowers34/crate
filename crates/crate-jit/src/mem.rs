@@ -925,6 +925,12 @@ impl Cpu {
         if self.debug_active() {
             return; // every access goes through here to meet the watchpoints
         }
+        if mmu::tagged(va) {
+            // A tagged pointer (TBI): its entry would be under the tagged
+            // page, where a TLBI of the page (VA bits 55..12) never looks.
+            // Such accesses stay on the slow path.
+            return;
+        }
         let page = (1u64 << t.page_shift.max(TLB_SHIFT)) - 1;
         let kinds: &[TlbKind] = if kind == TlbKind::Store {
             &[TlbKind::Store, TlbKind::Load]
