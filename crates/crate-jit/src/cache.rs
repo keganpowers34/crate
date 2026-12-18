@@ -1410,6 +1410,10 @@ impl CodeCache {
         if !ok {
             return Err(Placing::Bad);
         }
+        let at = |cold: bool, o: u32| if cold { cold_at } else { code_at } + o as u64;
+        for (c, o, to_cold, to) in e.fm_sites() {
+            self.fm_sites.insert(at(c, o), at(to_cold, to));
+        }
         self.add_entries(key, off, e.entries());
         Ok(self.exec(off))
     }
@@ -1564,12 +1568,16 @@ impl CodeCache {
         asm.finish_split(code_at, cold_at);
         let at = |cold: bool, off: u32| if cold { cold_at } else { code_at } + off as u64;
         let mut fm = Vec::new();
+        let mut fm_off = Vec::new();
         for s in &block.fm_sites {
             let (to_cold, to) = asm.label_pos(s.slow);
             for w in (s.start..s.end).step_by(4) {
                 self.fm_sites.insert(at(s.cold, w), at(to_cold, to));
                 if keep.is_some() {
                     fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
+                }
+                if persist.is_some() {
+                    fm_off.push((s.cold, w, to_cold, to));
                 }
             }
         }
@@ -1605,6 +1613,7 @@ impl CodeCache {
                     relocs: asm.relocs(),
                     entries: &entries,
                     slots: &slots,
+                    fm: &fm_off,
                     code_at,
                     cold_at,
                     base,

@@ -56,12 +56,12 @@ use crate::cache::FastHasher;
 use crate::sha256;
 
 const MAGIC: [u32; 2] = [u32::from_le_bytes(*b"CRAT"), u32::from_le_bytes(*b"EPC1")];
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Words before the index: magic, version, count, fingerprint (8), the
 /// layouts of private and shared code (2 x 2 x LAYOUT_LEN), data words, reserved.
 const HEADER: usize = 12 + 4 * LAYOUT_LEN + 2;
 /// Words of an entry before its code.
-const ENTRY_HEADER: usize = 19;
+const ENTRY_HEADER: usize = 20;
 /// Runs an entry may go unused before it is dropped.
 const MAX_AGE: u32 = 8;
 /// The default budget for the file.
@@ -155,6 +155,9 @@ pub struct Entry<'a> {
     entries: &'a [u32],
     /// Per guard slot: where its ADD, LDR and literal are (`slot_place`).
     slots: &'a [u32],
+    /// Fastmem accesses (`fastmem`): per word that may fault in a window,
+    /// where it is and where its slow path is (cold bit 31, byte offset).
+    fm: &'a [u32],
     pub code_at: u64,
     pub cold_at: u64,
     pub base: u64,
@@ -177,6 +180,9 @@ pub struct Made<'a> {
     /// For each guard slot, where its ADD, LDR and literal value are
     /// (`translate::Block::slot_places`).
     pub slots: &'a [[(bool, u32); 3]],
+    /// Fastmem fault sites: (word in cold, its offset, slow path in cold,
+    /// its offset), offsets in their sections.
+    pub fm: &'a [(bool, u32, bool, u32)],
     pub code_at: u64,
     pub cold_at: u64,
     pub base: u64,
@@ -234,6 +240,7 @@ impl<'a> Entry<'a> {
         let n = |i: usize| w[i] as usize;
         let (code_len, cold_len, guest_len, nrelocs, nentries) = (n(3), n(4), n(5), n(6), n(7));
         let nslots = n(18);
+        let nfm = n(19);
         let room = (n(8), n(9));
         let avail = w[16];
         let total = ENTRY_HEADER
@@ -242,10 +249,12 @@ impl<'a> Entry<'a> {
             .checked_add(guest_len)?
             .checked_add(nrelocs.checked_mul(2)?)?
             .checked_add(nentries.checked_mul(2)?)?
-            .checked_add(nslots.checked_mul(3)?)?;
+            .checked_add(nslots.checked_mul(3)?)?
+            .checked_add(nfm.checked_mul(2)?)?;
         if total != w.len()
             || (nslots != 0 && w[0] & SHARED == 0)
             || nslots > 1024
+            || nfm > 1 << 16
             || code_len == 0
             || guest_len == 0
             || guest_len > avail as usize
@@ -273,6 +282,7 @@ impl<'a> Entry<'a> {
             relocs: take(nrelocs * 2),
             entries: take(nentries * 2),
             slots: take(nslots * 3),
+            fm: take(nfm * 2),
             code_at: u64_at(w, 10),
             cold_at: u64_at(w, 12),
             base: u64_at(w, 14),
@@ -339,6 +349,15 @@ impl<'a> Entry<'a> {
                 return false;
             }
         }
+        // A fastmem site's word and slow path lie in the block's sections.
+        let inside = |p: u32| {
+            let (cold, at) = (p >> 31 != 0, (p & !(1 << 31)) as usize);
+            let words = if cold { self.cold } else { self.code };
+            at % 4 == 0 && at / 4 < words.len()
+        };
+        if !self.fm.iter().all(|&p| inside(p)) {
+            return false;
+        }
         for e in self.entries.chunks_exact(2) {
             if e[0] % 4 != 0
                 || e[0] >= 0x1000
@@ -361,6 +380,16 @@ impl<'a> Entry<'a> {
         self.entries
             .chunks_exact(2)
             .map(|e| (e[0] as u64, e[1] as usize))
+    }
+
+    /// The fastmem fault sites (checked by `parse`): (word in cold, its
+    /// offset, slow path in cold, its offset).
+    pub fn fm_sites(&self) -> impl Iterator<Item = (bool, u32, bool, u32)> + '_ {
+        let split = |p: u32| (p >> 31 != 0, p & !(1 << 31));
+        self.fm.chunks_exact(2).map(move |f| {
+            let ((a, b), (c, d)) = (split(f[0]), split(f[1]));
+            (a, b, c, d)
+        })
     }
 
     /// How many guard slots the block takes (code every CPU runs).
@@ -767,7 +796,8 @@ impl PCache {
             + guest.len()
             + 2 * m.relocs.len()
             + 2 * m.entries.len()
-            + 3 * m.slots.len();
+            + 3 * m.slots.len()
+            + 2 * m.fm.len();
         {
             let mut l = self.layout.lock().unwrap();
             match &l[kind(m.mode)] {
@@ -808,8 +838,9 @@ impl PCache {
         push_u64(v, m.cold_at);
         push_u64(v, m.base);
         v.push(m.words.len() as u32);
-        v.push(0);
+        v.push(0); // age
         v.push(m.slots.len() as u32);
+        v.push(m.fm.len() as u32);
         v.extend_from_slice(m.code);
         v.extend_from_slice(m.cold);
         v.extend_from_slice(guest);
@@ -824,6 +855,10 @@ impl PCache {
             for &(cold, at) in s {
                 v.push((cold as u32) << 31 | at);
             }
+        }
+        for &(cold, at, to_cold, to) in m.fm {
+            v.push((cold as u32) << 31 | at);
+            v.push((to_cold as u32) << 31 | to);
         }
         // What it would not take back is not kept (checked in tests: it
         // is this translator's own output).
@@ -1026,6 +1061,7 @@ mod tests {
             relocs: &relocs,
             entries: &[(8, 4)],
             slots: &[],
+            fm: &[(false, 4, true, 0)],
             code_at: 0x1_0000_1000,
             cold_at: 0x1_0000_1800,
             base: 0x1_0000_0000,
@@ -1033,7 +1069,9 @@ mod tests {
             layout,
         });
         // In the same run, from another page at another address.
-        assert!(store.lookup(1, 0x4000_0100, &guest, &layout).is_some());
+        let blob = store.lookup(1, 0x4000_0100, &guest, &layout).unwrap();
+        let e = Entry::parse(blob.words()).unwrap();
+        assert_eq!(e.fm_sites().collect::<Vec<_>>(), vec![(false, 4, true, 0)]);
         assert_eq!(store.new_hits.load(Ordering::Relaxed), 1);
         assert_eq!(store.save().unwrap().0, 1);
 
@@ -1076,6 +1114,7 @@ mod tests {
             relocs: &relocs,
             entries: &[(8, 4)],
             slots: &[],
+            fm: &[],
             code_at: 0x1_0000_1000,
             cold_at: 0x1_0000_1800,
             base: 0x1_0000_0000,
@@ -1128,6 +1167,7 @@ mod tests {
             relocs: &relocs,
             entries: &[],
             slots: &[],
+            fm: &[],
             code_at: 0x1_0000_1000,
             cold_at: 0x1_0000_1800,
             base: 0x1_0000_0000,
