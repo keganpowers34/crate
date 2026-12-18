@@ -56,6 +56,12 @@ pub(crate) const WIN_MASK: u64 = WIN_SIZE - 1;
 const GUARD: u64 = 1 << 21;
 const STRIDE: u64 = WIN_SIZE + GUARD;
 const PAGE: u64 = 4096;
+/// `MAP_POPULATE` where there is one (Linux; fastmem is Linux-only so far,
+/// but the module builds everywhere).
+#[cfg(target_os = "linux")]
+const POPULATE: i32 = libc::MAP_POPULATE;
+#[cfg(not(target_os = "linux"))]
+const POPULATE: i32 = 0;
 
 /// Whether fastmem is on (`CRATE_JIT_FASTMEM=1`, Linux, 4 KiB host pages).
 pub(crate) fn enabled() -> bool {
@@ -465,7 +471,7 @@ impl Fastmem {
                 prot,
                 // Populated: the access that wanted it does not take a host
                 // fault of its own after the mapping.
-                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
+                libc::MAP_SHARED | libc::MAP_FIXED | POPULATE,
                 fd,
                 (foff + (pa - gbase)) as libc::off_t,
             )
