@@ -1432,8 +1432,20 @@ impl Cpu {
     /// code in the jump cache goes by retiring its context numbers.
     fn flush_user(&mut self, asid: u16) {
         self.counters.jc_flush_reason[2] += 1;
+        // The running address space's own (a fork write-protecting the
+        // parent, an exit): its window's pages are checked against the
+        // tables at once (after the walk cache is emptied, below) rather
+        // than all dropped and faulted back one by one.
+        let mut revalidate = None;
         if let Some(fm) = self.fm.as_deref_mut() {
-            fm.invalidate_asid(asid);
+            revalidate = (self.asid == Some(asid))
+                .then(|| fm.running_pages(asid, 4096))
+                .flatten();
+            if revalidate.is_some() {
+                fm.invalidate_asid_others(asid);
+            } else {
+                fm.invalidate_asid(asid);
+            }
         }
         if self.asid.is_none_or(|running| running == asid) {
             self.tlb_empty(2);
@@ -1449,6 +1461,19 @@ impl Cpu {
         }
         self.fetch.clear();
         self.walk.clear();
+        if revalidate.is_some() {
+            let regs = self.state.mmu;
+            let (mem, walk) = (&self.mem, &mut self.walk);
+            let still = move |va: u64| {
+                mmu::translate_cached(mem, &regs, 0, va, Access::Read, walk)
+                    .ok()
+                    .filter(|t| !t.global)
+                    .map(|t| (t.pa & !0xfff, t.writable))
+            };
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.revalidate(still);
+            }
+        }
         self.retire_contexts(Some(asid));
         if self.jc.el1_low {
             self.jc_flush(1);
@@ -4803,6 +4828,23 @@ mod fastmem_tests {
         m.cpu.flush_va(D2, Some(1));
         assert_eq!(m.run(0x0a0, D2, 0x66).0, Stop::Exception);
         assert_eq!(m.mem.read_u64(RAM + 0x20_1000).unwrap(), 0);
+        // Read-only for the whole address space (as a fork write-protects
+        // its parent: TLBI ASIDE1): the running window keeps the page for
+        // loads, read-only.
+        m.mem.write_u64(RAM + 0x20_0000, 0x99).unwrap();
+        assert_eq!(m.run(0x0a0, D1, 0x98).0, Stop::Brk(9));
+        t1.page(D1, RAM + 0x20_0000, RO);
+        m.cpu.flush_user(1);
+        assert_eq!(
+            m.run(0x0a0, D1, 0x97).0,
+            Stop::Exception,
+            "store after the ASID flush"
+        );
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 0x98));
+        assert!(m.stats().downgrades > 0, "{:?}", m.stats());
+        t1.page(D1, RAM + 0x20_0000, RW);
+        m.cpu.flush_user(1);
+        assert_eq!(m.run(0x0a0, D1, 0x96).0, Stop::Brk(9), "writable again");
         // Unmapped (and invalidated): a load faults.
         t1.page(D1, 0, RW);
         m.cpu.flush_va(D1, None);
