@@ -39,7 +39,19 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf, extra="", dump=None):
         argv = ["perf", "stat", "-x,", "-o", pfile, "-e", "instructions:u,cycles:u,task-clock"] + argv
     e = dict(os.environ, **env)
     t = time.time()
-    r = subprocess.run(argv, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
+    p = subprocess.Popen(argv, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    try:
+        so, se = p.communicate(timeout=float(os.environ.get("RUN_TIMEOUT", "600")))
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, 9)  # perf and crate-run both
+        so, se = p.communicate()
+        out = (so or b"").decode("utf-8", "replace")
+        if os.path.exists(pfile):
+            os.unlink(pfile)
+        return {"wall": round(time.time() - t, 3), "rc": None, "ok": False, "hashes": {}, "gsecs": {},
+                "up_start": None, "cmdline": cmdline, "tail": "TIMEOUT " + out[-600:]}
+    r = subprocess.CompletedProcess(argv, p.returncode, so, se)
     wall = time.time() - t
     out = r.stdout.decode("utf-8", "replace")
     res = {"wall": round(wall, 3), "rc": r.returncode, "cmdline": cmdline}
