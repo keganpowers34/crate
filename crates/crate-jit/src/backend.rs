@@ -4986,6 +4986,7 @@ mod fastmem_tests {
         let fm = cpu.fm.as_deref_mut().unwrap();
         fm.after = 0;
         fm.hot_need = 0;
+        fm.max_maps = 0;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0

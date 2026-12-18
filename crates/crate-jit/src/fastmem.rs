@@ -135,20 +135,20 @@ pub(crate) fn after_ns() -> u64 {
     })
 }
 
-/// `CRATE_JIT_FASTMEM_HOT=N` (default 2; 0: every page at once, the old
-/// eager mode): a promoted address space runs the fastmem translation of a
-/// block only once the guest code page it is in is hot, that is, a timer
-/// kick found a promoted address space running there N times. Code that runs
-/// once or twice (start-up, imports) keeps its software-TLB translation, so
-/// it is neither translated a second time nor does it fault the data pages it
-/// touches into the window one by one.
+/// `CRATE_JIT_FASTMEM_HOT=N` (default 0: every page at once): a promoted
+/// address space runs the fastmem translation of a block only once the guest
+/// code page it is in is hot, that is, a timer kick found a promoted address
+/// space running there N times. Code that runs once or twice (start-up,
+/// imports) then keeps its software-TLB translation. Off by default: kicks
+/// come too seldom to find the hot code of a flat profile (python's
+/// interpreter), which then loses its gain.
 pub(crate) fn hot_samples() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("CRATE_JIT_FASTMEM_HOT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(0)
     })
 }
 
@@ -199,10 +199,60 @@ pub(crate) struct FmStats {
     /// code pages that became hot from them (`hot_samples`).
     pub samples: u64,
     pub hot_pages: u64,
+    /// Times a fastmem address space started resting (it mapped pages too
+    /// fast), and ran fastmem code again after.
+    pub rests: u64,
+    pub wakes: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
 type FastMap = HashMap<u64, (u64, bool), BuildHasherDefault<FastHasher>>;
+
+/// How often (ns of its own run time, at the next timer kick) a running
+/// fastmem address space's map rate is checked, and how long it rests from
+/// fastmem when it was too high (doubling each time, halving per good check).
+const CHECK_NS: u64 = 3_000_000;
+const REST_MIN_NS: u64 = 20_000_000;
+const REST_MAX_NS: u64 = 640_000_000;
+
+/// `CRATE_JIT_FASTMEM_MAX_MAPS=N` (default 5; 0: no limit): the pages a ms
+/// an address space may map into its window before it rests (see `tick`).
+pub(crate) fn max_maps() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_MAX_MAPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5)
+    })
+}
+
+/// What a CPU knows of an address space (see `Fastmem::tick`).
+#[derive(Default, Clone, Copy)]
+struct Space {
+    /// Host run time.
+    ns: u64,
+    /// Ran long enough to get a window.
+    promoted: bool,
+    /// Runs fastmem code (not resting).
+    active: bool,
+    /// The run time the current check started at, and the pages mapped
+    /// since.
+    from: u64,
+    maps: u64,
+    /// The current rest, and the run time it ends at.
+    rest: u64,
+    until: u64,
+}
+
+impl Space {
+    fn promote(&mut self) {
+        self.promoted = true;
+        self.active = true;
+        self.from = self.ns;
+        self.maps = 0;
+    }
+}
 
 #[derive(Default)]
 struct Win {
@@ -235,9 +285,13 @@ pub(crate) struct Fastmem {
     pub last_fault: (u64, u64),
     /// Host run time per address space (`after_ns`), and whether it has
     /// been promoted to fastmem code; the running one and since when.
-    contexts: HashMap<(u16, u64), (u64, bool), BuildHasherDefault<FastHasher>>,
+    contexts: HashMap<(u16, u64), Space, BuildHasherDefault<FastHasher>>,
     running: Option<(u16, u64)>,
     since: std::time::Instant,
+    /// Pages mapped since the last `account`.
+    maps_now: u64,
+    /// `max_maps` (0 in tests: no limit).
+    pub max_maps: u64,
     /// Run time needed (`after_ns`; 0 in tests: at once).
     pub after: u64,
     /// Samples a guest code page (physical page number) needs to be hot
@@ -363,6 +417,8 @@ impl Fastmem {
             contexts: HashMap::default(),
             running: None,
             since: std::time::Instant::now(),
+            maps_now: 0,
+            max_maps: max_maps(),
             after: after_ns(),
             hot_need: hot_samples(),
             samples: HashMap::default(),
@@ -418,57 +474,98 @@ impl Fastmem {
         if self.contexts.len() > 4096 {
             // Many short-lived ones since the last VMALLE1: keep the
             // promoted.
-            self.contexts.retain(|_, e| e.1);
+            self.contexts.retain(|_, e| e.promoted);
         }
         self.running = key.filter(|_| self.va_ok);
         let promoted = match self.running {
             Some(k) => {
                 let after = self.after;
-                let e = self.contexts.entry(k).or_insert((0, false));
-                if !e.1 && e.0 >= after {
-                    e.1 = true;
+                let e = self.contexts.entry(k).or_default();
+                if !e.promoted && e.ns >= after {
+                    e.promote();
                     self.stats.promotions += 1;
                 }
-                e.1
+                e.promoted
             }
             None => false,
         };
         self.select(if promoted { self.running } else { None })
     }
 
-    /// Adds the time since the last switch to the running address space.
+    /// Adds the time since the last switch to the running address space,
+    /// and the pages mapped for it meanwhile.
     fn account(&mut self) {
         let now = std::time::Instant::now();
         let ns = now.duration_since(self.since).as_nanos() as u64;
         self.since = now;
+        let maps = std::mem::take(&mut self.maps_now);
         if let Some(k) = self.running {
             if let Some(e) = self.contexts.get_mut(&k) {
-                e.0 = e.0.saturating_add(ns);
+                e.ns = e.ns.saturating_add(ns);
+                e.maps += maps;
             }
         }
     }
 
-    /// Whether the running address space runs fastmem code.
+    /// Whether the running address space runs fastmem code: promoted, and
+    /// not resting from it (see `tick`).
     pub fn promoted(&self) -> bool {
         self.running
             .and_then(|k| self.contexts.get(&k))
-            .is_some_and(|e| e.1)
+            .is_some_and(|e| e.promoted && e.active)
     }
 
-    /// From the dispatcher, now and then: the running address space if it
-    /// has just run long enough to be promoted (its new base is then in
-    /// `fm_base`, and the caller makes its jump-cache entries go).
+    /// From the dispatcher, at each timer kick: the running address space if
+    /// it has just started or stopped running fastmem code (its base is then
+    /// in `fm_base`, and the caller makes its jump-cache entries go, so the
+    /// next lookups find the blocks of the other kind).
+    ///
+    /// It starts once it has run `after` (a new process does not pay for
+    /// mapping pages, nor for translating its code a second time), and rests
+    /// for a while whenever it maps pages faster than `max_maps` a ms: a
+    /// phase that touches new memory all the time (a program starting,
+    /// importing, allocating) loses more on mapping pages (~2 us to map,
+    /// ~3 us to unmap, a fault ~1.5 us) than fastmem saves it. Its window
+    /// stays (the code it still runs uses it, and TLBIs keep it right).
     pub fn tick(&mut self, fm_base: &mut u64) -> Option<(u16, u64)> {
         let k = self.running?;
-        if self.promoted() {
-            return None;
-        }
         self.account();
-        if self.contexts.get(&k).is_some_and(|e| e.0 >= self.after) {
+        let (after, max, check) = (self.after, self.max_maps, CHECK_NS);
+        let e = self.contexts.get_mut(&k)?;
+        if !e.promoted {
+            if e.ns < after {
+                return None;
+            }
             *fm_base = self.switch(Some(k));
             return Some(k);
         }
-        None
+        if e.active {
+            let span = e.ns.saturating_sub(e.from);
+            if max == 0 || span < check {
+                return None;
+            }
+            // Over the last few ms of its own run time.
+            let over = e.maps * 1_000_000 > max * span;
+            e.from = e.ns;
+            e.maps = 0;
+            if !over {
+                e.rest = (e.rest / 2).max(REST_MIN_NS);
+                return None;
+            }
+            e.active = false;
+            e.rest = (e.rest * 2).clamp(REST_MIN_NS, REST_MAX_NS);
+            e.until = e.ns + e.rest;
+            self.stats.rests += 1;
+            return Some(k);
+        }
+        if e.ns < e.until {
+            return None;
+        }
+        e.active = true;
+        e.from = e.ns;
+        e.maps = 0;
+        self.stats.wakes += 1;
+        Some(k)
     }
 
     /// Forgets every address space's run time (VMALLE1: ASIDs may be reused
@@ -585,6 +682,7 @@ impl Fastmem {
         if w.pages.insert(vpn, (pa, writable)).is_none() {
             MAPPED.fetch_add(1, Ordering::Relaxed);
         }
+        self.maps_now += 1;
         if size_shift > 12 && size_shift < 64 {
             w.blocks
                 .insert((size_shift as u64) << 56 | va >> size_shift);

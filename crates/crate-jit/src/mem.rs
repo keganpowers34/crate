@@ -950,7 +950,7 @@ impl Cpu {
             // software-TLB code, which never looks in the window, and a map
             // costs ten fills (and its unmap as much again).
             if el == 0 && !t.global {
-                if let Some(fm) = self.fm.as_deref_mut().filter(|f| f.hot_need == 0) {
+                if let Some(fm) = self.fm.as_deref_mut().filter(|f| f.hot_need == 0 && f.promoted()) {
                     if fm.map(piece_va, piece_pa, t.writable, t.size_shift) {
                         fm.stats.fill_maps += 1;
                     }
