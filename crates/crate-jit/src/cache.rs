@@ -2061,6 +2061,36 @@ mod tests {
     }
 
     #[test]
+    fn fastmem_blocks_are_told_apart_from_software_tlb_blocks_by_their_code() {
+        let region = JitRegion::new_dual(1 << 20).unwrap();
+        let mut cache = CodeCache::with_region(region, 0x1000, true);
+        let ctx = |fastmem| Ctx {
+            el: 0,
+            fast: true,
+            debug: false,
+            stubs: *cache.stubs(),
+            mpidr: 0,
+            guard_slots: None,
+            fastmem,
+        };
+        // ldr x0, [x1] ; ldr x2, [x3, #8] ; b +8 (a chain within the page) ;
+        // (skipped) ; br x4
+        let words = [0xf940_0020, 0xf940_0462, 0x1400_0002, 0xd503_201f, 0xd61f_0080];
+        let (c0, c1) = (ctx(false), ctx(true));
+        let tlb = cache.translate(BlockKey { pa: 0x4000_0000, mode: 0 }, 0x1000, &words, c0);
+        let fm = cache.translate(BlockKey { pa: 0x4000_0000, mode: 8 }, 0x1000, &words, c1);
+        let tlb2 = cache.translate(BlockKey { pa: 0x4000_0010, mode: 0 }, 0x1010, &words[4..], c0);
+        assert!(!cache.is_fm_code(tlb) && !cache.is_fm_code(tlb + 8));
+        assert!(cache.is_fm_code(fm) && cache.is_fm_code(fm + 8));
+        assert!(!cache.is_fm_code(tlb2));
+        // Its slow paths (cold code) too.
+        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap();
+        assert!(cache.is_fm_code(slow));
+        cache.reset();
+        assert!(!cache.is_fm_code(fm));
+    }
+
+    #[test]
     fn a_call_returns_to_an_entry_of_its_block() {
         let region = JitRegion::new_dual(1 << 20).unwrap();
         let mut cache = CodeCache::with_region(region, 0x1000, true);
