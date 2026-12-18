@@ -45,6 +45,8 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
         os.unlink(pfile)
     benches = re.findall(r"BENCH (\S+) hash=(\S+) t0=(\S+) t1=(\S+)", out)
     end = re.search(r"BENCH-END up=(\S+)", out)
+    start = re.search(r"BENCH-START wl=\S* up=(\S+)", out)
+    res["up_start"] = float(start.group(1)) if start else None
     res["hashes"] = {b[0]: b[1] for b in benches}
     res["gsecs"] = {b[0]: round(float(b[3]) - float(b[2]), 3) for b in benches}
     res["uptime_end"] = float(end.group(1)) if end else None
@@ -121,12 +123,15 @@ def main():
             m, lo, hi = med([r.get(key) for r in rs if r["ok"]])
             w = med([r["wall"] for r in rs if r["ok"]])[0]
             g = med([sum(r["gsecs"].values()) for r in rs if r["ok"] and r["gsecs"]])[0]
+            u = med([r.get("up_start") for r in rs if r["ok"]])[0]
             hs = {json.dumps(r["hashes"], sort_keys=True) for r in rs if r["ok"]}
             if m is None:
                 cells.append(f"FAILED {bad}/{len(rs)}")
                 continue
             sc = 1e9 if use_perf else 1
             c = f"{m/sc:.3f} ({lo/sc:.3f}-{hi/sc:.3f}) wall {w:.2f}"
+            if u:
+                c += f" init@{u:.2f}"
             if g:
                 c += f" guest {g:.2f}"
             if len(hs) > 1:
