@@ -314,3 +314,42 @@ fn indirect_branches_reach_their_targets_while_an_exit_is_requested() {
         assert_eq!(cpu.state.x[30], RAM + 8);
     }
 }
+
+#[test]
+fn an_indirect_call_follows_each_target_it_is_given() {
+    // An EL0 BLR remembers its first target (`CRATE_JIT_IND_CHAIN`): other
+    // targets must still be reached, with and without an exit request.
+    //   0: blr x1 ; brk #1
+    //   0x100: add x0, x0, #1 ; ret
+    //   0x180: add x0, x0, #2 ; ret
+    let mut words = vec![0xd503201f; 0x190 / 4];
+    words[0] = 0xd63f0020;
+    words[1] = 0xd4200020;
+    words[0x40] = 0x91000400;
+    words[0x41] = 0xd65f03c0;
+    words[0x60] = 0x91000800;
+    words[0x61] = 0xd65f03c0;
+    let (mut cpu, mut cache) = setup(&words);
+    for (i, (to, add)) in [
+        (0x100, 1),
+        (0x180, 2),
+        (0x100, 1),
+        (0x180, 2),
+        (0x180, 2),
+        (0x100, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for kicked in [false, true] {
+            cpu.state.x[0] = 10;
+            cpu.state.x[1] = RAM + to;
+            cpu.state.pc = RAM;
+            if kicked {
+                cpu.state.kick();
+            }
+            assert_eq!(cpu.run(&mut cache), Stop::Brk(1), "call {i}");
+            assert_eq!(cpu.state.x[0], 10 + add, "call {i} kicked {kicked}");
+        }
+    }
+}
