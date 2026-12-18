@@ -56,10 +56,10 @@ use crate::cache::FastHasher;
 use crate::sha256;
 
 const MAGIC: [u32; 2] = [u32::from_le_bytes(*b"CRAT"), u32::from_le_bytes(*b"EPC1")];
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Words before the index: magic, version, count, fingerprint (8), the
-/// layouts of private and shared code (2 x 24), data words, reserved.
-const HEADER: usize = 62;
+/// layouts of private and shared code (2 x 2 x LAYOUT_LEN), data words, reserved.
+const HEADER: usize = 12 + 4 * LAYOUT_LEN + 2;
 /// Words of an entry before its code.
 const ENTRY_HEADER: usize = 19;
 /// Runs an entry may go unused before it is dropped.
@@ -72,7 +72,8 @@ const MAX_ROOM: usize = 512 << 10;
 const HASHED: usize = 8;
 
 /// The stub layout a cache has (`CodeCache::layout`).
-pub type Layout = [u64; 12];
+pub const LAYOUT_LEN: usize = 22;
+pub type Layout = [u64; LAYOUT_LEN];
 
 /// The store: entries from the file, and those made in this run.
 pub struct PCache {
@@ -659,15 +660,15 @@ impl PCache {
             return Err("another translator or other settings");
         }
         let count = w[3] as usize;
-        let data_words = w[60] as usize;
+        let data_words = w[12 + 4 * LAYOUT_LEN] as usize;
         let data_at = HEADER + count * 4;
         if data_at.checked_add(data_words) != Some(w.len()) {
             return Err("bad size");
         }
-        let mut layout = [[0u64; 12]; 2];
+        let mut layout = [[0u64; LAYOUT_LEN]; 2];
         for (k, lk) in layout.iter_mut().enumerate() {
             for (i, l) in lk.iter_mut().enumerate() {
-                *l = u64_at(w, 12 + 24 * k + 2 * i);
+                *l = u64_at(w, 12 + 2 * LAYOUT_LEN * k + 2 * i);
             }
         }
         let mut index = Vec::with_capacity(count);
@@ -849,7 +850,7 @@ impl PCache {
         }
         // Each kind's layout: this run's, else the file's.
         let layout: [Layout; 2] = std::array::from_fn(|k| {
-            mine[k].unwrap_or_else(|| file.map_or([0; 12], |f| f.layout[k]))
+            mine[k].unwrap_or_else(|| file.map_or([0; LAYOUT_LEN], |f| f.layout[k]))
         });
         let new = self.new.lock().unwrap();
         // Made while the file was being read: some it has already.
@@ -1011,7 +1012,7 @@ mod tests {
         let key = [7u8; 32];
         let (code, cold, relocs) = made_words();
         let guest: Vec<u32> = (0..20).map(|i| 0x9100_0400 + i).collect();
-        let layout = [3u64; 12];
+        let layout = [3u64; LAYOUT_LEN];
         let pc = 0xffff_8000_1234_5100;
         let store = PCache::open(&path, Some(&key)).unwrap();
         assert!(store.lookup(1, pc, &guest, &layout).is_none());
@@ -1058,7 +1059,7 @@ mod tests {
         // Another mode, page offset, layout: not.
         assert!(again.lookup(0, pc, &guest, &layout).is_none());
         assert!(again.lookup(1, pc + 4, &guest, &layout).is_none());
-        assert!(again.lookup(1, pc, &guest, &[4u64; 12]).is_none());
+        assert!(again.lookup(1, pc, &guest, &[4u64; LAYOUT_LEN]).is_none());
 
         // Another key, or any byte changed: the file is not used.
         let bg = PCache::open_in_background(&path, Some(&key)).unwrap();
@@ -1131,10 +1132,10 @@ mod tests {
             cold_at: 0x1_0000_1800,
             base: 0x1_0000_0000,
             room: (32, 16),
-            layout: [0; 12],
+            layout: [0; LAYOUT_LEN],
         };
         store.record(&m);
-        let blob = store.lookup(0, 0x1000, &guest, &[0; 12]).unwrap();
+        let blob = store.lookup(0, 0x1000, &guest, &[0; LAYOUT_LEN]).unwrap();
         let good = blob.words().to_vec();
         assert!(Entry::parse(&good).is_some());
         // Every single-word change of the header or the relocations either
