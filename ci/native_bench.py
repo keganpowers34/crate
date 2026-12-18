@@ -44,7 +44,7 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf, extra="", dump=None):
     out = r.stdout.decode("utf-8", "replace")
     res = {"wall": round(wall, 3), "rc": r.returncode, "cmdline": cmdline}
     if dump:
-        for line in out.splitlines():
+        for line in (out + "\n" + r.stderr.decode("utf-8", "replace")).splitlines():
             if re.search(dump, line, re.I):
                 print(f"  console| {line.strip()}", flush=True)
     if use_perf and os.path.exists(pfile):
