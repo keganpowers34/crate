@@ -56,6 +56,13 @@ pub unsafe trait RamBlock: Send + Sync {
     fn map_fd(&self) -> Option<(i32, u64)> {
         None
     }
+    /// Writes `data` at `offset` the block's own way, if it has a better one
+    /// than a copy through its mapping (a file block writes its file, which
+    /// takes no page fault per page). Returns false to have the caller copy.
+    fn load(&self, offset: usize, data: &[u8]) -> bool {
+        let _ = (offset, data);
+        false
+    }
 }
 
 /// RAM from the Rust heap, zeroed. For tests and for hosts with nothing better;
@@ -313,6 +320,21 @@ impl GuestMemory {
         // SAFETY: host_range checked the destination span.
         unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
         Ok(())
+    }
+
+    /// `write`, for loading large images (kernel, initrd) before the guest
+    /// runs: through the block's `load` where it has one.
+    pub fn load(&self, addr: u64, buf: &[u8]) -> MemoryResult<()> {
+        if let Some(r) = self
+            .regions
+            .iter()
+            .find(|r| r.contains(addr, buf.len() as u64))
+        {
+            if r.block.load((addr - r.guest_base) as usize, buf) {
+                return Ok(());
+            }
+        }
+        self.write(addr, buf)
     }
 
     pub fn fill(&self, addr: u64, len: u64, byte: u8) -> MemoryResult<()> {

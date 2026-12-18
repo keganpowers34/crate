@@ -230,6 +230,31 @@ unsafe impl RamBlock for MemfdRam {
     fn map_fd(&self) -> Option<(i32, u64)> {
         Some((self.fd, 0))
     }
+    fn load(&self, offset: usize, data: &[u8]) -> bool {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        let mut done = 0;
+        while done < data.len() {
+            // SAFETY: our own descriptor; the source is the slice's rest.
+            let n = unsafe {
+                libc::pwrite(
+                    self.fd,
+                    data[done..].as_ptr().cast(),
+                    data.len() - done,
+                    (offset + done) as libc::off_t,
+                )
+            };
+            if n <= 0 {
+                return false; // the caller copies it all (again)
+            }
+            done += n as usize;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
