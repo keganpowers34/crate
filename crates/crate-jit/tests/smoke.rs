@@ -278,3 +278,24 @@ fn a_group_whose_check_fails_rejoins_with_every_register_right() {
         assert_eq!(cpu.state.x[r as usize], 0x100 + r as u64, "x{r}");
     }
 }
+
+#[test]
+fn a_load_exclusive_into_its_own_base_register_keeps_the_reservation() {
+    // musl's __vm_lock: ldaxr w0, [x0] ; add w0, w0, #1 ; stlxr w2, w0, [x3] ; brk #0
+    // The load overwrites its base: the monitor must still hold the address,
+    // or the store-exclusive fails every time and the guest's retry loop
+    // never ends.
+    let (mut cpu, mut cache) = setup(&[0x885ffc00, 0x11000400, 0x8802fc60, 0xd4200000]);
+    cpu.mem.write_u32(RAM + 0x800, 5).unwrap();
+    cpu.state.x[0] = RAM + 0x800;
+    cpu.state.x[3] = RAM + 0x800;
+    // The first pass fills the software TLB through the helper; the later
+    // ones run the inline access.
+    for round in 1..=3u32 {
+        cpu.state.x[0] = RAM + 0x800;
+        cpu.state.pc = RAM;
+        assert_eq!(cpu.run(&mut cache), Stop::Brk(0));
+        assert_eq!(cpu.state.x[2], 0, "the store-exclusive succeeds (round {round})");
+        assert_eq!(cpu.mem.read_u32(RAM + 0x800).unwrap(), 5 + round);
+    }
+}

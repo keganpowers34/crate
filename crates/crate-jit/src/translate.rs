@@ -1784,12 +1784,18 @@ impl Block {
                     .emit((m.word & !(0x1f << 16) & !(1 << 23) & !(0x1f << 5)) | b << 5);
             }
             MemKind::LoadExclusive => {
+                // The reservation's address first: `va` may be the guest's
+                // base register, which the load overwrites when it is also
+                // the destination (musl's `ldaxr w0, [x0]`). Recorded after
+                // the load, the monitor held the loaded value instead, every
+                // store-exclusive failed and the guest's retry loop spun
+                // forever.
+                self.asm.emit(str_imm(3, va, SP, offsets::MONITOR));
                 if m.acquire {
                     self.asm.emit(ldar(m.size, m.rt, b));
                 } else {
                     self.asm.emit(ldr_imm(m.size, m.rt, b, 0));
                 }
-                self.asm.emit(str_imm(3, va, SP, offsets::MONITOR));
                 self.asm.emit(str_imm(3, m.rt, SP, offsets::MONITOR_VALUE));
             }
             MemKind::StoreExclusive => {
