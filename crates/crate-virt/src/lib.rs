@@ -242,7 +242,7 @@ impl VirtMachine {
         )?);
         let load = |addr: u64, data: &[u8]| {
             memory
-                .write(addr, data)
+                .load(addr, data)
                 .map_err(|e| Error::Guest(format!("loading: {e}")))
         };
         load(placement.kernel, &kernel.data)?;
