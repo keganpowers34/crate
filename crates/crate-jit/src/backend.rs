@@ -962,16 +962,6 @@ impl Cpu {
             },
         };
         ctx.fastmem = self.fm_code(el, pa);
-        if let (Some((site, _)), 0) = (chain, el) {
-            // A chain within the page (unguarded, everyone's) stays within
-            // its kind, so it can be patched: a fastmem block's to the
-            // fastmem block while the space has its window (even resting),
-            // a software-TLB block's to the software-TLB block. The kind of
-            // the code a space runs changes through its lookups.
-            if site & 1 == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok && f.windowed()) {
-                ctx.fastmem = cache.is_fm_code(site);
-            }
-        }
         if el == 0 {
             if let Some(fm) = self.fm.as_deref_mut() {
                 fm.note_miss();

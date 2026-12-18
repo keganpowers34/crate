@@ -542,12 +542,6 @@ impl Fastmem {
             .is_some_and(|e| e.promoted && e.active)
     }
 
-    /// Whether the running address space has its window (promoted, maybe
-    /// resting): fastmem code runs right, and fast, there.
-    pub fn windowed(&self) -> bool {
-        self.current < self.nwin
-    }
-
     /// From the dispatcher, at each timer kick: the running address space if
     /// it has just started or stopped running fastmem code (its base is then
     /// in `fm_base`, and the caller makes its jump-cache entries go, so the
@@ -607,11 +601,7 @@ impl Fastmem {
         e.rest = (e.rest * 2).clamp(REST_MIN_NS, REST_MAX_NS);
         e.until = e.ns + e.rest;
         self.stats.rests += 1;
-        // Its jump-cache entries and chains stay: the fastmem code it has
-        // been running keeps running (its pages are mapped), new code gets
-        // software-TLB blocks. Retiring them would make it look up every
-        // block again (~0.3 us each, thousands for a big program).
-        None
+        Some(k)
     }
 
     /// A lookup of EL0 code left translated code (the dispatcher's, or a
