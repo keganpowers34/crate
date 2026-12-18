@@ -31,6 +31,9 @@ CI support (the `kernel`, `shmem_thp` and custom-initrd inputs, `out=` capture, 
 - **Speed at 1 vCPU**, per repeat, guest time vs kegan9-wip: gz 1.71x, py 1.44x.
 - **Boot** is +40–55 ms on hosts whose shared memory gets no THP (`shmem_enabled=never`, e.g. GitHub's runners), and
   60 ms *faster* than kegan9-wip where it does (`advise`, e.g. rico).
+- **Launches regress.** Python start and import are 15–25% slower in guest time. fork, exec and pipe are 1–12% slower in
+  CPU, and a shell spawning 200 processes is 13% slower. Details under "Launch" below. This, not correctness, is what
+  keeps it from shipping as is.
 - **iOS is not ported** ([FASTMEM-IOS.md](FASTMEM-IOS.md)). The guest also needs a new kernel: 39-bit VAs here, and on
   iOS a smaller VA or 16 KiB pages.
 
@@ -99,7 +102,33 @@ kegan9-wip (3c6816b) vs kegan-fastmem2 (859b980), `CRATE_JIT_FASTMEM=1`, default
 - **4 vCPUs** (50230895753): gz guest per repeat 0.41 → 0.25 s (1.64x), py 0.26 → 0.18 s (1.44x), boot wall +37 ms.
   Instruction counts are noisy at 4 vCPUs (spin).
 - **Output hashes** were equal across tags in every run.
-- **Launch, spawn and warm pcache** on the final commit: see `bench/fastmem/RESULTS2.md`.
+### Launch (1 vCPU, n=5 or n=3; guest s have 10 ms resolution)
+
+| workload | kegan9-wip | fastmem | run |
+|---|---|---|---|
+| fork1000 / exec300 / pipe5000 / spawn, CPU ms minus boot | 223 / 272 / 94 / 252 | 231 / 274 / 105 / 285 | 50231407907 |
+| pystart1 / pystart2 guest s | 0.16 / 0.21 | 0.19 / 0.25 | 50231419695 |
+| pyimp1 / pyimp2 guest s | 0.31 / 0.48 | 0.38 / 0.60 | 50231419695 |
+| sql1 guest s | 0.07 | 0.09 | 50231419695 |
+| pyimp2 guest s, warm pcache | 0.42 | 0.52 | 50231419695 |
+
+- **Why python launches lose.** A python launch runs about 160 ms, so it is promoted 20 ms in. From then on it pays for
+  two things:
+  - retranslating everything it runs in fastmem mode. A pyimp2 boot translates 93.5k blocks instead of 87.5k (98k
+    with a 200 ms tier), and the code grows from 27.8 to 34–38 MB;
+  - a window fault and map per page it touches (about 4 µs, against 0.15 µs for a software-TLB fill), plus an unmap per
+    page at exit: about 2k faults, 3–8k maps and 3–8k unmaps per boot (`CRATE_JIT_STATS`, arm-prof 50234072466 and
+    50234675411).
+- **What did not help:**
+  - never promoting (`AFTER_MS=1e9`) is equal to kegan9-wip, which confirms the cause (50232675050);
+  - a 50/100/200 ms tier, or a 64-page fault-around, does not help (50232028998, 50232675050), and 200 ms already costs
+    gz (0.34 instead of 0.24 s per repeat);
+  - a fill-rate gate on promotion (7a06f26, reverted) changed nothing at 0, 10, 40 or 160 fills per ms.
+- **Next step (not built): promote code lazily.** In a promoted address space, software-TLB blocks stay correct,
+  because the windows and the software TLB follow the same TLBIs. So keep running the existing blocks, and translate
+  the fastmem version of a block only once it is hot. That needs hotness from chained execution, not just lookups. It
+  would remove the retranslation cost; the per-page cost needs fewer VMAs, i.e. physically contiguous guest pages
+  (16 KiB guest pages on iOS help there too).
 
 ### Per-page costs on the runner (`ci/fmbench.c`, from kegan-fastmem)
 
@@ -188,6 +217,8 @@ twice as much.
 
 ## Remaining blockers before shipping
 
+0. **The launch regression** (above): python start/import 15–25% slower. That is a user-visible regression for app
+   launches, against 1.4–1.7x faster long compute. Lazy fastmem translation is the proposed fix.
 1. **The iOS port**, per [FASTMEM-IOS.md](FASTMEM-IOS.md): Mach memory entries, thread exception ports under the
    debugger, 16 KiB pages, and a VA budget measured on the iPad. Then a device A/B.
 2. **A guest kernel** with user VA ≤ the window: VA_BITS_39 here, and VA_BITS_36 with 16 KiB pages, or a
