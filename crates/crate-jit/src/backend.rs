@@ -4825,7 +4825,7 @@ mod fastmem_tests {
         let ram = crate_host::ram::MemfdRam::new(0x100_0000).unwrap();
         let block: Arc<dyn RamBlock> = Arc::new(ram);
         let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
-        let code: [(u64, &[u32]); 9] = [
+        let code: [(u64, &[u32]); 11] = [
             (0x000, &[asm::ldr_imm(3, 0, 1, 0), asm::brk(1)]),
             (
                 0x010,
@@ -4863,6 +4863,29 @@ mod fastmem_tests {
             (0x090, &[0xf862_6820, asm::brk(8)]),
             // STR x2, [x1]
             (0x0a0, &[asm::str_imm(3, 2, 1, 0), asm::brk(9)]),
+            // CMP x2, #0; LDR x0, [x1]; CSET x4, EQ: the guest's flags live
+            // across the access (its check must not touch the host's).
+            (
+                0x0b0,
+                &[
+                    0xf100_005f,
+                    asm::ldr_imm(3, 0, 1, 0),
+                    0x9a9f_17e4,
+                    asm::brk(10),
+                ],
+            ),
+            // The same around a group: CMP x2, #0; LDR x0, [x1]; LDR x5,
+            // [x1, #8]; CSET x4, EQ.
+            (
+                0x0c0,
+                &[
+                    0xf100_005f,
+                    asm::ldr_imm(3, 0, 1, 0),
+                    asm::ldr_imm(3, 5, 1, 8),
+                    0x9a9f_17e4,
+                    asm::brk(11),
+                ],
+            ),
         ];
         let code_pa = RAM + 0x10_0000;
         for (off, words) in code {
@@ -4928,6 +4951,28 @@ mod fastmem_tests {
         assert_eq!(m.run(0x090, D1, 0x100), (Stop::Brk(8), 0x2222));
         assert_eq!(m.run(0x080, D1 + 0x108, 0), (Stop::Brk(7), 0x2222));
         assert!(m.stats().redirects == 0, "{:?}", m.stats());
+    }
+
+    #[test]
+    fn the_guests_flags_live_across_window_accesses() {
+        let (mut m, _t1, _t2) = machine();
+        m.mem.write_u64(RAM + 0x20_0000, 0x31).unwrap();
+        m.mem.write_u64(RAM + 0x20_0008, 0x32).unwrap();
+        // Twice each: the first run may go through the slow path.
+        for _ in 0..2 {
+            for (x2, eq) in [(0u64, 1u64), (5, 0)] {
+                assert_eq!(m.run(0x0b0, D1, x2), (Stop::Brk(10), 0x31));
+                assert_eq!(m.cpu.state.x[4], eq, "single access, x2 = {x2}");
+                assert_eq!(m.run(0x0c0, D1, x2), (Stop::Brk(11), 0x31));
+                assert_eq!(m.cpu.state.x[4], eq, "group, x2 = {x2}");
+                assert_eq!(m.cpu.state.x[5], 0x32);
+            }
+        }
+        // And when the address is outside the window (the slow path).
+        for (x2, eq) in [(0u64, 1u64), (5, 0)] {
+            assert_eq!(m.run(0x0b0, D1 | 0x7a << 56, x2), (Stop::Brk(10), 0x31));
+            assert_eq!(m.cpu.state.x[4], eq, "tagged, x2 = {x2}");
+        }
     }
 
     #[test]
@@ -5058,10 +5103,11 @@ mod fastmem_tests {
             "a pair past the end"
         );
         // Addresses outside the guest's 39-bit range: the guest's MMU faults
-        // them. A strict window faults them too; the plain one may reach the
-        // same window's page of the low bits (the guest's own memory, never
-        // the host's). Either way the host survives.
-        let strict = crate::fastmem::strict();
+        // them, and so does fastmem (they take the slow path). Tagged ones
+        // (TBI0) load the page of the untagged address. Only the mask mode
+        // (`CRATE_JIT_FASTMEM_MASK`, measurements) may reach the window's
+        // page of the low bits (the guest's own memory, never the host's).
+        let strict = !crate::fastmem::mask_mode();
         for va in [
             1u64 << 39 | D1,
             1 << 45 | D1,
@@ -5071,7 +5117,7 @@ mod fastmem_tests {
             0x8000_0000_0000_0000 | D1,
         ] {
             let (stop, x0) = m.run(0x000, va, 0);
-            let tbi = va >> 56 != 0 && va & crate::fastmem::BAD_BITS == 0;
+            let tbi = va >> 56 != 0 && va & 0x00ff_ff80_0000_0000 == 0;
             if strict || tbi {
                 if tbi {
                     assert_eq!(
@@ -5092,8 +5138,11 @@ mod fastmem_tests {
         // A register index that wraps the address round.
         let (stop, x0) = m.run(0x090, D1, 0u64.wrapping_sub(D1).wrapping_add(TOP + 0xff8));
         assert!(stop == Stop::Exception || x0 == 0x70, "{stop:?}");
-        // Past the window's end is its guard: the probes there faulted into
-        // the slow path (a strict window tests the address before).
-        assert!(strict || m.stats().redirects > 0);
+        // An access that starts in the window and runs past its end reaches
+        // the guard: the host fault sends it to the slow path, where the
+        // guest's MMU faults its second half.
+        let before = m.stats().redirects;
+        assert_eq!(m.run(0x000, TOP + 0xffc, 0).0, Stop::Exception);
+        assert!(m.stats().redirects > before, "{:?}", m.stats());
     }
 }

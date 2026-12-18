@@ -1566,18 +1566,20 @@ impl Block {
         let crosses = m.total > 1 && m.align < m.total;
         let fm = self.ctx.fastmem && el == 0 && !m.unprivileged;
         let mut window = b;
+        let mut window_off = c;
         let indexed = if fm {
             // The window: W + (va & WIN_MASK), then the access, which faults
             // in the window unless the page is there (see `fastmem`).
-            let wb = self.emit_window_address(va, b, c, slow);
+            let (wb, off) = self.emit_window_address(va, b, c, slow);
             let gpr = matches!(m.kind, MemKind::Gpr | MemKind::Pair);
             let pair = matches!(m.kind, MemKind::Pair | MemKind::VecPair);
             let x18 = gpr && (m.rt == 18 || (pair && m.rt2 == 18));
             let indexed = matches!(m.kind, MemKind::Gpr | MemKind::Vec) && !x18;
             if !indexed {
-                self.asm.emit(add_reg(true, b, wb, c, LSL, 0));
+                self.asm.emit(add_reg(true, b, wb, off, LSL, 0));
             }
             window = wb;
+            window_off = off;
             indexed
         } else {
             self.emit_tlb_check(m.total, crosses, tlb_index(el, kind), va, b, c, slow);
@@ -1602,8 +1604,9 @@ impl Block {
         };
         let (cold, start) = (self.asm.is_cold(), self.asm.here());
         if fm && indexed {
-            // `[W, va & WIN_MASK]`: the window's base, the offset in `c`.
-            self.emit_access(&m, window, c, c, free, true);
+            // `[W, va]`: the window's base and the offset (`va`, or
+            // `va & WIN_MASK` in `c`).
+            self.emit_access(&m, window, window_off, c, free, true);
         } else {
             self.emit_access(&m, va, b, c, free, indexed);
         }
@@ -1758,11 +1761,17 @@ impl Block {
             }
         };
         if self.ctx.fastmem && self.ctx.el == 0 {
-            // hb = W + (anchor & WIN_MASK) - lo.
-            if crate::fastmem::strict() {
+            // hb = W + anchor - lo, once the lowest address is known to be in
+            // the window (bits 63..39 clear; else the stretch's copy, whose
+            // accesses each take their slow path); the group's span (under
+            // 64 KiB) ends in the window's guard at worst. With
+            // `fastmem::mask_mode`: W + (anchor & WIN_MASK) - lo, no test.
+            let mask = crate::fastmem::mask_mode();
+            if !mask {
                 let fail = self.asm.label();
-                self.asm.emit(tst_imm(anchor, crate::fastmem::BAD_BITS));
-                self.asm.b_cond(NE, fail);
+                // No TST: the host flags may hold the guest's NZCV.
+                self.asm.emit(lsr_imm(b, anchor, crate::fastmem::WIN_BITS));
+                self.asm.cbnz(true, b, fail);
                 self.group_fail = Some((fail, self.cache));
             }
             let wb = if crate::fastmem::x18() {
@@ -1771,9 +1780,13 @@ impl Block {
                 self.asm.emit(ldr_imm(3, hb, SP, offsets::FM_BASE));
                 hb
             };
-            self.asm
-                .emit(and_imm(true, b, anchor, crate::fastmem::WIN_MASK));
-            self.asm.emit(add_reg(true, hb, wb, b, LSL, 0));
+            if mask {
+                self.asm
+                    .emit(and_imm(true, b, anchor, crate::fastmem::WIN_MASK));
+                self.asm.emit(add_reg(true, hb, wb, b, LSL, 0));
+            } else {
+                self.asm.emit(add_reg(true, hb, wb, anchor, LSL, 0));
+            }
             if g.lo != 0 {
                 self.asm.emit_all(add_const(hb, hb, -g.lo, b));
             }
@@ -1868,15 +1881,21 @@ impl Block {
         base
     }
 
-    /// A fastmem address: `b` = the running window's base, `c` = the offset
-    /// of `va` in it (with `CRATE_JIT_FASTMEM_STRICT`, first a test that `va`
-    /// is in the window's range, going to `slow` if not).
-    /// Returns the register with the base: `b`, or X18 where it lives
-    /// there (`fastmem::x18`).
-    fn emit_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> Reg {
-        if crate::fastmem::strict() {
-            self.asm.emit(tst_imm(va, crate::fastmem::BAD_BITS));
-            self.asm.b_cond(NE, slow);
+    /// A fastmem address: the running window's base and the offset of `va`
+    /// in it, as (base register, offset register). The base is loaded into
+    /// `b` (or lives in X18, `fastmem::x18`). The offset is `va` itself
+    /// once a test sent any `va` with a bit of 63..39 set to `slow` (an
+    /// address outside the guest's 39-bit user range, a tagged pointer):
+    /// so every such address takes the slow path, whose walk raises the
+    /// guest's fault (or does the tagged access). The test is LSR + CBNZ,
+    /// not TST: the host flags may hold the guest's NZCV.
+    /// `fastmem::mask_mode` (measurements only): `c` = `va & WIN_MASK`, no
+    /// test (such addresses alias into the window).
+    fn emit_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> (Reg, Reg) {
+        let mask = crate::fastmem::mask_mode();
+        if !mask {
+            self.asm.emit(lsr_imm(c, va, crate::fastmem::WIN_BITS));
+            self.asm.cbnz(true, c, slow);
         }
         let base = if crate::fastmem::x18() {
             18
@@ -1884,9 +1903,13 @@ impl Block {
             self.asm.emit(ldr_imm(3, b, SP, offsets::FM_BASE));
             b
         };
-        self.asm
-            .emit(and_imm(true, c, va, crate::fastmem::WIN_MASK));
-        base
+        if mask {
+            self.asm
+                .emit(and_imm(true, c, va, crate::fastmem::WIN_MASK));
+            (base, c)
+        } else {
+            (base, va)
+        }
     }
 
     /// The software-TLB lookup for `total` bytes at the address in `va`: on a
@@ -2097,8 +2120,8 @@ impl Block {
         // A 64-byte aligned block never crosses a page.
         let fm = self.ctx.fastmem && self.ctx.el == 0;
         if fm {
-            let wb = self.emit_window_address(a, b, c, slow);
-            self.asm.emit(add_reg(true, b, wb, c, LSL, 0));
+            let (wb, off) = self.emit_window_address(a, b, c, slow);
+            self.asm.emit(add_reg(true, b, wb, off, LSL, 0));
         } else {
             let tlb = tlb_index(self.ctx.el, TlbKind::Store);
             self.emit_tlb_check(64, false, tlb, a, b, c, slow);

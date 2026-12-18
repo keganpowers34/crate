@@ -51,9 +51,6 @@ use crate_core::memory::GuestMemory;
 pub(crate) const WIN_BITS: u32 = 39;
 pub(crate) const WIN_SIZE: u64 = 1 << WIN_BITS;
 pub(crate) const WIN_MASK: u64 = WIN_SIZE - 1;
-/// The bits of an EL0 address that must be clear for it to be in the window
-/// (bits 56..63 are the top byte, which TBI ignores).
-pub(crate) const BAD_BITS: u64 = 0x00ff_ff80_0000_0000;
 /// After each window: more than any access or group of accesses reaches past
 /// its (masked) address.
 const GUARD: u64 = 1 << 21;
@@ -71,13 +68,17 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// `CRATE_JIT_FASTMEM_STRICT=1`: translated code also tests that the address
-/// is inside the window (bits 39..55 clear) and takes the slow path if not,
-/// so such an address faults as the guest's MMU says rather than reaching
-/// the page its low bits name in the same window.
-pub(crate) fn strict() -> bool {
+/// `CRATE_JIT_FASTMEM_MASK=1` (measurements only, not architectural):
+/// translated code masks the address to the window (`va & WIN_MASK`)
+/// instead of testing that bits 63..39 are clear, so an address outside
+/// the guest's 39-bit user range reaches the page its low bits name in the
+/// same window (the process's own memory) instead of faulting, and a
+/// tagged pointer is served from the window. By default (the test) every
+/// such address takes the slow path: the guest's MMU faults it, or the
+/// walk serves the tagged access (TCR_EL1.TBI0).
+pub(crate) fn mask_mode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_STRICT").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_MASK").is_ok_and(|v| v == "1"))
 }
 
 /// `CRATE_JIT_FASTMEM_X18=1` (Linux): the running window's base lives in host
