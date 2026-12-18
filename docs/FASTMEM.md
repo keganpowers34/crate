@@ -1,192 +1,197 @@
-# fastmem: EL0 guest accesses checked by the host MMU (kegan-fastmem)
+# fastmem: EL0 guest accesses checked by the host MMU (kegan-fastmem2)
 
-Branch `kegan-fastmem` (base kegan8 = 19b2ca4), off by default. Turn it on with `CRATE_JIT_FASTMEM=1` (Linux only).
-Commits: f1745c8 (prototype), 8049a58 (memfd hole punching), 8967301 (per-process tiering, fault-around, populated maps),
-16f98be (refill the window when the running ASID is invalidated), fa0a604 (load the kernel and initrd with pwrite).
-CI support lives on the separate branch `kegan-fastmem-ci`: the arm-bench/arm-prof `kernel` input, custom initrds from the
-`fastmem-assets` release, and `ci/fmbench.c`.
+`kegan-fastmem2` is based on `kegan9-wip` (3c6816b). It carries the prototype from `kegan-fastmem` (f1745c8..cdfc4c4,
+ported) plus the hardening below. Fastmem is off by default; `CRATE_JIT_FASTMEM=1` turns it on (Linux only). It needs a
+guest kernel with 39-bit user VAs (`CONFIG_ARM64_VA_BITS_39`: `vmlinuz-va39` in the fork's `fastmem-assets` release).
+With the stock 48/52-bit kernel it stays inert (`va_ok`): safe, no gain. iOS port plan: [FASTMEM-IOS.md](FASTMEM-IOS.md).
+CI support (the `kernel`, `shmem_thp` and custom-initrd inputs, `out=` capture, `ci/fmbench.c`) lives on
+`kegan-fastmem-ci`.
 
-## Verdict: **continue** (do not ship as is)
+## Commits on top of kegan9-wip
 
-Compute gets much faster: gz 1.6x, py 1.4x guest time on native arm64. Launches do not regress beyond noise, apart from
-+50 ms at VM boot, which comes from the Linux memfd RAM backing. Shipping still needs:
+| commit | what | standalone? |
+|---|---|---|
+| db2e31e | The MMU walk honours TCR_EL1.TBI0/TBI1 (TBID for fetches). Tagged addresses never fill the software TLB. Fixes a guest process hanging on a tagged-pointer load. | **yes**: it is the first commit on kegan9-wip |
+| d434a75..28054c6 | The fastmem prototype, ported from kegan-fastmem (6 commits; conflicts with kegan-branch/pcache resolved). | no |
+| a277f9a | pcache keeps a fastmem block's fault sites (file format v5). | no |
+| 094f90a | Every EL0 address is tested (`lsr #39; cbnz slow`) instead of masked. Fixes the aliasing and the STRICT "hang". | no |
+| 787f8ba | Fastmem builds for iOS again (`MAP_POPULATE` is Linux-only). | no |
+| 30b1d0a | Memfd RAM asks for transparent huge pages. | no |
+| 5955a43 | A TLBI posted by another CPU reaches a window before its address space runs again. Fixes stale reads after a cross-CPU unmap. | no (fastmem-only bug) |
+| fc57105, da1c557 | Boot-cost experiment knobs, then their revert (no gain). | – |
+| 859b980 | FASTMEM-IOS.md. | – |
 
-1. **The 39-bit guest kernel.** The stock Debian kernel uses 48/52-bit user VAs, so fastmem stays inert on it (it is safe,
-   just gives no gain). Moving to the 39-bit kernel means rebuilding the shipped kernel with
-   `CONFIG_ARM64_VA_BITS_39`, which also caps a process at 512 GiB of VA.
-2. **Address aliasing.** EL0 addresses with bits 39–55 set must fault the way the architecture says; today they reach the
-   process's own page with the same low bits. Two open bugs block the fix:
-   - strict mode (`_STRICT`, which adds `tst` + `b.ne`) hangs a guest;
-   - the guest stress test `fmstress threads` hangs, on kegan8 too.
-3. **The iOS port** (see below). Every number here is Linux, signals and memfd; iOS needs Mach exceptions or signals plus
-   `vm_remap`, and a device A/B test.
+## Status: ready for an iPad test build? **No.** Linux: correct, and fast at compute
 
-## Numbers (GitHub arm64 runner, native, va39 kernel for all refs, n=5, medians; per repeat = wl2 − wl1)
+- **Correctness (Linux, native arm64, 1 and 4 vCPUs).** These all pass:
+  - every unit test (6 fastmem tests, also with `_X18` and `_MASK` under qemu);
+  - fmstress `mprot`, `remap`, `fork`, `threads`, `switch` (new), `edge` and `probe`;
+  - pcache with `CRATE_JIT_PCACHE_VERIFY=1`.
+- **Out-of-range addresses** fault as the architecture says, and tagged pointers work.
+- **Speed at 1 vCPU**, per repeat, guest time vs kegan9-wip: gz 1.71x, py 1.44x.
+- **Boot** is +40–55 ms on hosts whose shared memory gets no THP (`shmem_enabled=never`, e.g. GitHub's runners), and
+  60 ms *faster* than kegan9-wip where it does (`advise`, e.g. rico).
+- **iOS is not ported** ([FASTMEM-IOS.md](FASTMEM-IOS.md)). The guest also needs a new kernel: 39-bit VAs here, and on
+  iOS a smaller VA or 16 KiB pages.
 
-1 vCPU, run 50220710456 (16f98be). Columns are kegan8 / fastmem / fastmem+X18. Percentages are instruction changes; the
-multipliers are guest-time speedups over kegan8.
+## What was wrong, and the fixes
 
-| per repeat | kegan8 | fastmem | fastmem + X18 base |
+1. **Aliasing, and the STRICT "hang"** (094f90a). The old default masked the address (`and va, #(2^39-1)`). So an EL0
+   address with any of bits 39–63 set reached the page its low bits name, where the guest's MMU faults (`fmedge`: bits
+   39–55, the kernel half and the low alias all read the value).
+   - STRICT tested `tst va, #bits39-55; b.ne slow`. TST writes the host NZCV, which holds the guest's flags between a
+     compare and its branch. A load between `cmp` and `b.cond` therefore took the wrong branch: init exited (a kernel
+     panic, "Attempted to kill init"), and a probe spun.
+   - The fix is `lsr c, va, #39; cbnz c, slow`, then the access at `[W, va]`. It touches no flags and needs no AND.
+   - Any address at or above 2^39 takes the slow path: out of range, kernel half, wrapped, or tagged. There the walk
+     faults it, or serves the tagged access (TBI, db2e31e).
+   - Groups test their lowest address the same way. A failure runs the stretch's copy, in which each access is checked
+     on its own.
+   - Test: `the_guests_flags_live_across_window_accesses` (fails with TST).
+   - Cost, measured by keeping the mask as `CRATE_JIT_FASTMEM_MASK=1` (measurements only; run 50227128170): the test
+     executes +9% instructions over the mask (gz −18% instead of −25% instructions against kegan9-wip). Guest time is the
+     same within the 10 ms resolution (gz 0.28 vs 0.30 s, py 0.26 vs 0.26 s per repeat): the CBNZ is never taken.
+2. **The walk ignored TBI** (db2e31e, standalone). An EL0 load through a tagged pointer got a translation fault. Linux
+   untagged it, found the VMA and retried forever (`fmstress probe 2` hangs on kegan9-wip; it passes with the fix).
+   - The walk now untags data addresses when TCR_EL1.TBIx is set (and fetches unless TBIDx).
+   - `tlb_fill` refuses tagged VAs. An entry under the tagged page would escape a TLBI, which names VA bits 55..12.
+   - Tests: `mmu::top_byte_ignore_untags_data_addresses` and
+     `backend::a_tagged_pointer_loads_with_tbi0_and_sees_a_remap_after_a_tlbi`. Both fail without the fix.
+3. **The `fmthreads` hang on kegan8: not a fastmem bug, and already fixed in kegan9-wip.** A SIGUSR1 dump of the hung
+   kegan8 guest showed EL0 at pc 0x26db14 in musl's `__vm_lock` (`ldaxr w0, [x0]` … `stlxr` loop, monitor 0). That is the
+   load-exclusive bug 783d3d7 (kegan-idle) fixed. kegan8 + 783d3d7 passes, and so does kegan9-wip (qemu, 1 vCPU).
+   - The test also had a race of its own: its plain loads and stores were not ordered by the acquire load after them,
+     or by the release store before them. That race made fmthreads hashes differ at 4 vCPUs. Fences were added
+     (fmstress in `fm-initrd2/3`).
+4. **New bug, found by the new test: a stale window after a cross-CPU TLBI** (5955a43). `Smp::broadcast` waits only for
+   the CPUs that run the address space. Others get the operation queued, and apply it when they next pass the
+   dispatcher. But a CPU can switch address spaces inside translated code (a TTBR0 write through a call, then ERET)
+   without passing the dispatcher. Its window for the incoming process still held the page that another CPU had
+   unmapped and invalidated. The software TLB is emptied on every TTBR0 change, so only fastmem was affected.
+   - `fmstress switch` reproduces it: T1 and a process Q yield to each other on CPU 1 while the main thread on CPU 2
+     replaces T1's page. It got a stale read (`Some(0)`: the freed page, a guest-isolation break) in 6 of 6 runs at
+     4 vCPUs (50228707430); kegan9-wip passed.
+   - Fix: `context_changed` applies the queued TLB operations to the windows (`Smp::peek_tlb`) before choosing one.
+     `broadcast` now reads which CPUs run the ASID only after posting. With SeqCst fences on both sides, either the
+     poster waits for a CPU switching in, or that CPU sees the operation.
+   - Test: `a_tlbi_posted_while_another_address_space_runs_reaches_its_window` (fails without the fix). After the fix,
+     `fmswitch5000` passes 3 of 3 runs at 4 vCPUs (50229381957).
+5. **pcache** (a277f9a). A block placed from the persistent cache did not register its fastmem fault sites, so a fault
+   in it would have killed the process (the handler chains to the default action). Entries now carry (word, slow-path)
+   pairs. The header grew to 20 words, the format is v5, and every site is checked to lie in the block's sections.
+   pcache keys on fastmem through the block mode (bit 3) and the file fingerprint (`CRATE_JIT_FASTMEM*`).
+   - Run 50229887486 (`PCACHE_WARM=1`, `CRATE_JIT_PCACHE_VERIFY=1`, fastmem with promotion at 0 ms): 108 of 108 runs
+     OK.
+6. **The iOS build** (787f8ba): `MAP_POPULATE` broke `cargo check --target aarch64-apple-ios -p crate-ffi`. It passes
+   now.
+
+## Numbers (GitHub arm64 runner, native, va39 kernel for both, medians; per repeat = wl2 − wl1)
+
+kegan9-wip (3c6816b) vs kegan-fastmem2 (859b980), `CRATE_JIT_FASTMEM=1`, defaults (20 ms tier). n=5.
+
+| per repeat, 1 vCPU (run 50230886375) | kegan9-wip | fastmem | |
 |---|---|---|---|
-| gz insns / guest s | 3.83G / 0.52 | 2.89G (−25%) / 0.32 (**1.62x**) | 2.64G (−31%) / 0.31 (1.68x) |
-| py insns / guest s | 2.99G / 0.41 | 2.16G (−28%) / 0.30 (**1.37x**) | 2.00G (−33%) / 0.28 (1.46x) |
-| sha insns / guest s | 1.78G / 0.15 | 1.68G (−6%) / 0.13 | 1.67G (−7%) / 0.14 |
+| gz insns / guest s / CPU ms | 3.76G / 0.41 / 412 | 3.10G / 0.24 / 246 | −17% insns, **1.71x** guest |
+| py insns / guest s / CPU ms | 2.83G / 0.26 / 263 | 2.20G / 0.18 / 186 | −22% insns, **1.44x** guest |
+| sha insns / guest s / CPU ms | 2.00G / 0.12 / 122 | 1.88G / 0.12 / 110 | −6% (short processes, mostly under the tier) |
+| boot wall / CPU | 0.559 s / 543 ms | 0.613 s / 598 ms | +54 ms (memfd RAM, below) |
 
-- **sha** runs short processes (about 30 ms each), and most of them finish before the 20 ms promotion threshold. With
-  promotion after 0 ms, sha is −21% instead (run 50219899097: −21..−25%), but fork and exec get slower (below).
-- **Repeat runs agree.** 50219899097 (8967301) gave gz 1.65x and py 1.33x.
-- **4 vCPUs.** Run 50219913520 (8967301, `AFTER_MS=5`) gave gz −27% (1.83x guest) and py −27% (1.34x guest).
-- **Fastmem never promoted** (`AFTER_MS=1e6`, so only the memfd RAM and the extra code are in play): gz/py/sha change
-  0/−1/+6% in instructions and 1.00x in guest time. Off and unpromoted cost nothing in compute.
-- **Hashes.** All output hashes were equal across every tag in every run: mp at 1 and 4 vCPUs, exc, boot, and the custom
-  launch suite.
+- **4 vCPUs** (50230895753): gz guest per repeat 0.41 → 0.25 s (1.64x), py 0.26 → 0.18 s (1.44x), boot wall +37 ms.
+  Instruction counts are noisy at 4 vCPUs (spin).
+- **Output hashes** were equal across tags in every run.
+- **Launch, spawn and warm pcache** on the final commit: see `bench/fastmem/RESULTS2.md`.
 
-### Launch, fork and exec (1 vCPU; guest seconds have 10 ms resolution)
+### Per-page costs on the runner (`ci/fmbench.c`, from kegan-fastmem)
 
-| | kegan8 | fastmem (20 ms tier) | fastmem never promoted | fastmem promoted at once (old, f1745c8) |
-|---|---|---|---|---|
-| fork200 guest s (50221812993, n=7) | 0.07 | 0.08 | 0.07 | 0.12 |
-| exec100 guest s | 0.12 | 0.13 | 0.13 | 0.22 |
-| pipe1000 guest s | 0.03 | 0.03 | 0.03 | 0.03 |
-| fork1000 / exec300 / pipe5000 / spawn guest s (50222459526) | 0.13 / 0.16 / 0.06 / 0.16 | 0.13 / 0.17 / 0.07 / 0.16 | 0.14 / 0.16 / 0.06 / 0.15 | — |
-| boot wall s (50221805842, n=7) | 0.758 | 0.812 | 0.809 | 0.86 |
-| boot BENCH-END uptime s | 0.55 | 0.58 | 0.57 | — |
+| operation | cost |
+|---|---|
+| signal round trip | 1.4 µs |
+| mmap of one page | 1.8–2.4 µs |
+| unmap | 3.0 µs |
+| share of clearing a window (one VMA per page) | 3.0–3.7 µs |
+| fault → map → retry | 4 µs |
+| software-TLB fill, for comparison | ~0.15 µs |
 
-- **Promoting every process at once regressed launch badly** (first version): fork +0.25 ms per fork and exec +0.9 ms per
-  exec. On the runner (`ci/fmbench.c`), the costs of a window page are:
+These costs are why an address space gets a window only after it has run 20 ms (`_AFTER_MS`). Short processes
+(fork/exec/spawn) never pay them.
 
-  | operation | cost |
-  |---|---|
-  | signal round trip | 1.4 µs |
-  | mmap of one page | 1.8–2.4 µs |
-  | unmap | 3.0 µs |
-  | share of clearing a window (one VMA per page) | 3.0–3.7 µs |
-  | fault → map → retry | 4 µs |
-  | software-TLB fill, for comparison | ~0.15 µs |
+### Boot cost of memfd RAM (Linux)
 
-  The fix, in 8967301, is tiering. Fastmem code is a separate block mode (bit 3), and an address space gets a window and
-  fastmem code only after it has run 20 ms of host time (`CRATE_JIT_FASTMEM_AFTER_MS`). After that change, fork, exec,
-  pipe and spawn are equal to kegan8 within the 10 ms resolution.
-- **Boot is +50 ms wall** (+0.03 s guest uptime) even with fastmem never promoted. The cause is guest RAM as a
-  memfd/shmem: host shmem faults instead of anonymous memory, and fa0a604 (pwrite of the kernel and initrd) did not
-  remove it. This cost is Linux-only; iOS would back RAM differently (below). Possible fixes, not tried yet:
-  - back RAM with a memfd only when fastmem is on;
-  - `MADV_POPULATE_WRITE` of the low RAM;
-  - hugetlb / THP shmem.
-
-## Tests
-
-- **Unit tests.** `crate-jit` lib has 82 tests (78 from kegan8 plus 4 new `fastmem_tests`); smoke, shared_code and
-  crate-host also run. All pass natively for kegan8, kegan-fastmem, -x18 and -strict (run 50220731827), and under qemu,
-  including the fastmem tests with `_X18` and `_STRICT`. The fastmem tests cover:
-  - loads, stores, pairs, vectors, groups, exclusives and DC ZVA through the window;
-  - guest faults going to the guest;
-  - RO→RW and RW→RO changes with a TLBI, and a fork-style ASID flush (write-protect, then refill or downgrade);
-  - ASID switches and flushes, 2 MiB blocks, and more than 8 address spaces (eviction);
-  - addresses at the window's top edge, past it, wrapped, tagged and high.
-- **Guest stress** (`bench/fastmem/fmstress`, initrd `fm-initrd.cpio` in the fastmem-assets release; run 50220731827, 4
-  vCPUs, promotion at 0 ms). These pass with fastmem, and their counts match kegan8:
-  - `fmmprot200`: mprotect RO/NONE/RW cycling, where stores to RO and NONE pages must fault;
-  - `fmremap500`: munmap plus MAP_FIXED, and MADV_DONTNEED; the new zero contents must be seen, never the old;
-  - `fmfork50`: copy-on-write in both directions.
-
-  Under qemu at 1 vCPU, `fmmprot50`, `fmremap100` and `fmfork10` pass with fastmem as well.
-- **Open bugs from the stress run:**
-  - **`fmthreads`** (4 threads read and write while the main thread remaps and mprotects) **hangs on kegan8 as well**, so
-    it is either a test bug or a pre-existing engine bug. It is not diagnosed, so fastmem's cross-vCPU TLBI behaviour is
-    **not yet proven by a guest test**. The unit tests cover only one vCPU.
-  - **`_STRICT=1` hangs a guest.** `fmmprot200` timed out after 1800 s at 4 vCPUs, and a single EL0 load with bit 40 set
-    hangs at 1 vCPU under qemu. Root cause not found.
-  - **Pre-existing kegan8 bug found: `mmu::walk` ignores TCR_EL1.TBI0.** Linux sets TBI0 for user space, so any EL0 load
-    through a tagged pointer gets a translation fault. The guest kernel untags the address, finds the VMA fine and
-    retries, forever: the process hangs (`fmstress probe 2`). Fastmem happens to get tags right because the mask drops
-    them.
-- **`fmedge`** (fastmem): the top-of-space page, the address just past it, and a tagged address all behave correctly.
-  Three addresses that should fault instead read the value:
-
-  | address | should | actually |
-  |---|---|---|
-  | bits 39–55 set | fault | reads the page's value 0x1234 (alias) |
-  | kernel-half address at EL0 | fault | reads 0x1234 |
-  | the same address − 2^39 | fault | reads 0x1234 |
-
-  This is the aliasing in "Fidelity" below.
+With fastmem off, RAM stays anonymous and costs nothing. With it on, RAM is a memfd, so its pages are shared memory. On
+rico (`bench/fastmem/ramcost.c`), a first touch costs about 25% more than for anonymous memory, and teardown costs about
+twice as much.
+- **Transparent huge pages** (30b1d0a): `MADV_HUGEPAGE` on the RAM mapping, with images copied through it, wherever
+  `shmem_enabled` allows THP.
+  - Run 50230322260 (runner set to `advise`): fastmem RAM boot 0.717 s vs kegan9-wip 0.778 s. Fastmem fully on: 0.726 s.
+    With `CRATE_RAM_THP=0`: 0.825 s.
+  - GitHub's runner defaults to `never`, which keeps +40–55 ms. Rico has `advise` (`ramcost.c` there: 73–160 ms for
+    memfd with THP vs 180–200 ms for anonymous memory).
+- **Tried, no gain** (fc57105, reverted in da1c557, run 50229638941): a thread populating the top 256 MiB while the
+  guest boots (+95 ms CPU, same wall), and copying images through the mapping instead of `pwrite`.
+- **On iOS** RAM would be a Mach memory entry, with its own costs to measure.
 
 ## Safety argument (SECURITY.md: a guest never reaches host memory outside its RAM)
 
 1. **The reservation.** Each CPU reserves `nwin × (2^39 + 2 MiB guard)` of host VA as `PROT_NONE`, `MAP_NORESERVE`.
    Pages in a window are only ever:
-   - `MAP_FIXED | MAP_SHARED` mappings of the guest RAM memfd, at an offset `pa − region.guest_base` that
-     `GuestMemory` checked to lie inside a RAM region (MMIO and other non-RAM PAs are never mapped, so they take the
-     slow path); or
-   - `PROT_NONE` again, re-reserved with `MAP_FIXED`, never `munmap`.
+   - `MAP_FIXED | MAP_SHARED` mappings of the guest RAM memfd, at an offset `pa − region.guest_base` that lies inside a
+     RAM region (MMIO and other non-RAM PAs are never mapped; they take the slow path); or
+   - `PROT_NONE` again, re-reserved with `MAP_FIXED` (never `munmap`).
 
-   Because `MAP_FIXED` replaces atomically, no instant exists in which the range is unmapped, so no other host
-   allocation can be placed inside a window. The whole reservation is unmapped only when the CPU is dropped, and
-   translated code cannot run after that.
-2. **Address formation.** Fastmem code forms exactly these addresses:
-   - `fm_base + (va & (2^39−1))` plus an access of at most 64 bytes (`[W, Xc]`, or the host address in `b`);
-   - for groups, `W + (anchor & mask) − lo + off` with `lo ≤ off ≤ hi`, where the group span `hi − lo` is less than
-     64 KiB and therefore below the 2 MiB guard.
+   `MAP_FIXED` replaces atomically, so no other host mapping can land inside a window. The reservation is unmapped only
+   when the CPU is dropped, after its translated code has stopped running.
+2. **Address formation.** Translated fastmem code forms only these addresses:
+   - single accesses: `W + va` with `va < 2^39`. The bound is proven by `lsr t, va, #39; cbnz t, slow` immediately
+     before, in straight-line code: nothing writes `va` between the test and the access, and no branch enters between
+     them (blocks are entered at their start; slow paths resume after the access). The access spans at most 64 bytes;
+   - groups: `W + anchor − lo + off` with `anchor < 2^39` tested the same way and `lo ≤ off ≤ hi`, where the span
+     `hi − lo` is under 64 KiB.
 
-   So every address lies in `[W, W + 2^39 + 2 MiB)`: inside the window or its guard. `fm_base` is written only by Rust
-   (`Fastmem::switch` and `tick`), always to the base of a window of this CPU or to the "dead" window, which has no
-   pages mapped. With `_X18`, X18 is reloaded from `fm_base` on every entry from Rust and on every return from a Rust
-   call (`crate_jit_enter`, `call_rust`).
-3. **The SIGSEGV/SIGBUS handler.** It acts only when the fault PC lies in a recorded fastmem site (`fm_sites`) of the
-   current CPU's cache and the fault address lies in that CPU's reservation. Otherwise it chains to the previous handler,
-   so a host bug still crashes. It either:
-   - maps the page after a guest walk at EL0 that allows the access, which is the same check the software TLB fill
-     does; or
-   - moves the PC to the site's slow stub, which re-executes the guest instruction through the interpreter's checked
-     access.
-4. **What a window may contain.** Only non-global (user) pages that EL0 may read, mapped writable only if EL0 may write
-   them.
-   - Kernel and global pages are never mapped, so EL0 code cannot read or write guest kernel memory through a window,
-     even via an aliased address.
-   - A guest PTE change without a TLBI leaves a stale mapping. That is permitted architecturally, as a TLB may hold it,
-     and the mapping is still guest RAM.
-   - TLBI by VA, by ASID, VMALLE1 and MMU changes unmap, refill or clear as described in `fastmem.rs`.
-   - Balloon or discard punches holes in the memfd, so windows read zeros and never another file's pages.
-5. **Fidelity, not host safety.** In the default (non-strict) mode, an EL0 address with any of bits 39–55 set aliases to
-   the low 39 bits instead of taking a translation fault. It reaches only the same process's own user pages, so it
-   breaks neither host nor guest-kernel isolation. It is an architectural deviation, however: a program relying on
-   SIGSEGV for such pointers behaves differently. `_STRICT` (`tst va, #0x00ffff8000000000` + `b.ne slow`) closes the
-   hole but is currently buggy (hang). It must be fixed before shipping.
+   So every address lies in `[W, W + 2^39 + 64 KiB)`, inside the window or its 2 MiB guard. `W` (`fm_base`, or X18 with
+   `_X18`, reloaded from `fm_base` on every entry and every return from Rust) is written only by Rust, to a window of
+   this CPU or to the never-mapped "dead" window.
 
-## What the iOS port needs
+   Compared with the old mask, the bound now rests on the test's control flow instead of an AND. The data flow of the
+   two is identical.
+   - `CRATE_JIT_FASTMEM_MASK=1` brings back the AND, which bounds the address just as well (`va & (2^39−1)`). It is not
+     architectural: addresses alias into the window. It exists for measurements only.
+3. **The SIGSEGV/SIGBUS handler.** It acts only when the fault PC is a recorded fastmem site of the current CPU's cache
+   (sites of blocks placed from pcache included; they are checked to lie inside the block) and the fault address lies
+   in that CPU's reservation. Otherwise it chains to the previous handler, so a host bug still crashes. It either:
+   - maps the page after a guest walk at EL0 that allows the access (the software-TLB fill's check); or
+   - moves the PC to the site's slow path, which redoes the guest instruction through the checked access.
+4. **What a window may contain.** Only non-global user pages that EL0 may read, mapped writable only if EL0 may write
+   them. Kernel and global pages are never mapped.
+   - A window changes only:
+     - on its CPU's thread, by its handler or by its own TLB maintenance; or
+     - through operations other CPUs posted. Those are applied before the CPU runs that address space again: in the
+       dispatcher, or at the address-space switch itself (5955a43). The poster waits for every CPU that runs the
+       address space, so after the guest's TLBI + DSB no CPU uses the old page.
+   - Guest isolation (one process cannot reach another's freed pages) depends on this. It is tested by
+     `fmstress switch` and `threads` at 4 vCPUs.
+   - A PTE changed without a TLBI may stay mapped, as a TLB may hold it, and it is still guest RAM.
+   - Balloon and discard punch holes in the memfd, so windows read zeros there.
 
-- **Guest kernel.** The VA_BITS_39 rebuild. Alternatively, keep 48-bit and add a range check, using a 2^47 window, which
-  iOS will not give.
-- **Host VA.** 8 windows × 512 GiB per vCPU is about 4 TiB per vCPU, which needs the extended virtual addressing
-  entitlement (`com.apple.developer.kernel.extended-virtual-addressing`). Without it, iOS processes get roughly 8–64 GiB
-  of VA. Options:
-  - 1 window per vCPU (rebuilt on switch), plus a 39→36-bit trick: make the guest kernel use a 36-bit user VA (64 GiB),
-    patching `TASK_SIZE` or using `mmap_min/max`;
-  - or windows shared by all vCPUs, one per address space.
-- **Mapping guest RAM pages.**
-  - There is no memfd. Use `vm_remap(mach_task_self(), &dst, 4096, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, src, FALSE /*share*/, &cur, &max, VM_INHERIT_NONE)`
-    from the RAM allocation, or `mach_make_memory_entry_64` once with `vm_map` per page.
-  - The host page is 16 KiB on iOS (the guest's is 4 KiB). Either the guest runs 16 KiB pages (`ARM64_16K_PAGES`,
-    which goes well with VA_BITS 36 or 47), or 4 KiB guest pages whose 16 KiB host page is not uniformly mapped must
-    stay on the slow path. That needs a host-granule check at map time: map only when the four guest pages of a host
-    page are contiguous in PA with equal permissions.
-- **Fault delivery.** When a debugger is attached (needed for JIT on iOS without TXM tricks), EXC_BAD_ACCESS goes to the
-  debugger's Mach exception port first. Install a Mach exception handler thread on the task port (`task_set_exception_ports`
-  with `EXC_MASK_BAD_ACCESS`, `EXCEPTION_STATE_IDENTITY`, `ARM_THREAD_STATE64`) and edit the PC there. That is also
-  faster than signals. The handler must get the faulting vCPU from the thread's state, not from a TLS read in a signal
-  context.
-- **X18.** It is reserved on Darwin. Keep the base in `CpuState` (the default variant, about 3% fewer gains than X18) or
-  give up one of X15–X17.
-- **Fault costs.** Measure the per-page costs on device (the fmbench equivalent). The 20 ms tier exists because Linux
-  mmap, munmap and signal costs are 10–25x a software-TLB fill; Mach may differ.
-- **JIT memory.** Windows are data, not code, so they need no MAP_JIT and no W^X. Nothing else changes.
+## Knobs
 
-## Next steps if continued
+| variable | effect |
+|---|---|
+| `CRATE_JIT_FASTMEM=1` | on (Linux) |
+| `_AFTER_MS` | per-address-space promotion threshold, default 20 |
+| `_AROUND` | fault-around pages, default 16 |
+| `_WINDOWS` | windows per CPU, default 8 |
+| `_PAGES` | mapped-page budget |
+| `_X18=1` | window base in X18 (Linux only) |
+| `_MASK=1` | the old aliasing mask; measurements only |
+| `CRATE_RAM_THP=0` | no THP request for the memfd RAM |
+| `CRATE_RAM_PWRITE=1` | load images with `pwrite` even with THP |
 
-1. Fix the strict-mode hang and make strict the default. It costs 2 instructions per access; measure it.
-2. Fix the kegan8 TBI walk bug, separately and on its own merits.
-3. Diagnose the `fmthreads` hang (it happens on kegan8 too).
-4. Add a cross-vCPU TLBI guest test.
-5. Cut the Linux boot cost of memfd RAM.
-6. Build an iOS spike: `vm_remap`, a Mach exception handler, a 16 KiB page decision, and VA budget numbers.
+## Remaining blockers before shipping
+
+1. **The iOS port**, per [FASTMEM-IOS.md](FASTMEM-IOS.md): Mach memory entries, thread exception ports under the
+   debugger, 16 KiB pages, and a VA budget measured on the iPad. Then a device A/B.
+2. **A guest kernel** with user VA ≤ the window: VA_BITS_39 here, and VA_BITS_36 with 16 KiB pages, or a
+   `DEFAULT_MAP_WINDOW_64` patch, for iOS.
+3. **Promoted processes pay for page changes.** Each mprotect, munmap or fork page change costs syscalls; fmstress with
+   promotion at 0 ms ran 2–4x the guest time of kegan9-wip. The 20 ms tier protects short processes only. Long-running
+   remap-heavy guests, such as JITs and garbage collectors, need a device check.

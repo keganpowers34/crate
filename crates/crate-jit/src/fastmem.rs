@@ -10,8 +10,11 @@
 //! `PROT_NONE`. A window belongs to one guest address space (ASID and TTBR0,
 //! as the jump cache's contexts); the running one's base is in
 //! `CpuState::fm_base`. EL0 code translated with fastmem accesses guest VA
-//! `va` at `fm_base + (va & WIN_MASK)`: an `AND` and the access, where the
-//! software TLB took a lookup of five or six instructions.
+//! `va` at `fm_base + va` once `LSR #WIN_BITS` + `CBNZ` sent every `va` of
+//! 2^WIN_BITS or more to the slow path (an address outside the guest's user
+//! range, or a tagged one, which the guest's MMU faults or untags): a test
+//! and the access, where the software TLB took a lookup of five or six
+//! instructions. The test uses no flags (the host's hold the guest's).
 //!
 //! A window maps guest pages only: a page of guest RAM (a page of the memfd
 //! that backs it, see `crate_host::ram::MemfdRam`) is mapped at its guest
@@ -32,11 +35,12 @@
 //!
 //! Isolation (SECURITY.md): the only host pages ever mapped into the
 //! reservation are pages of the guest RAM file, at offsets inside a RAM
-//! region; the mask keeps every address translated code forms within
+//! region; the test keeps every address translated code forms within
 //! `fm_base .. fm_base + WIN_SIZE + span` (span < 64 KiB), inside the window
 //! and its guard; a window is never unmapped, only re-reserved with
 //! `PROT_NONE` (`MAP_FIXED` replaces atomically), so no other host mapping can
-//! land in it. See bench/fastmem/RESULTS.md for the whole argument.
+//! land in it. TLBIs other CPUs post reach a window before its address space
+//! runs again (`Smp::peek_tlb`). See docs/FASTMEM.md for the whole argument.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
