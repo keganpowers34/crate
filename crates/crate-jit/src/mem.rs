@@ -931,6 +931,11 @@ impl Cpu {
             // Such accesses stay on the slow path.
             return;
         }
+        if el == 0 {
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.note_fill();
+            }
+        }
         let page = (1u64 << t.page_shift.max(TLB_SHIFT)) - 1;
         let kinds: &[TlbKind] = if kind == TlbKind::Store {
             &[TlbKind::Store, TlbKind::Load]
