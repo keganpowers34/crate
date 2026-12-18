@@ -135,6 +135,23 @@ pub(crate) fn after_ns() -> u64 {
     })
 }
 
+/// `CRATE_JIT_FASTMEM_HOT=N` (default 2; 0: every page at once, the old
+/// eager mode): a promoted address space runs the fastmem translation of a
+/// block only once the guest code page it is in is hot, that is, a timer
+/// kick found a promoted address space running there N times. Code that runs
+/// once or twice (start-up, imports) keeps its software-TLB translation, so
+/// it is neither translated a second time nor does it fault the data pages it
+/// touches into the window one by one.
+pub(crate) fn hot_samples() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_HOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
 /// Host pages mapped into windows, over every CPU, and the most there may be
 /// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -178,6 +195,10 @@ pub(crate) struct FmStats {
     /// and pages made read-only, by `revalidate`.
     pub kept: u64,
     pub downgrades: u64,
+    /// Timer kicks that found a promoted address space at EL0, and guest
+    /// code pages that became hot from them (`hot_samples`).
+    pub samples: u64,
+    pub hot_pages: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -219,6 +240,13 @@ pub(crate) struct Fastmem {
     since: std::time::Instant,
     /// Run time needed (`after_ns`; 0 in tests: at once).
     pub after: u64,
+    /// Samples a guest code page (physical page number) needs to be hot
+    /// (`hot_samples`; 0: every page is), the samples so far, and the hot
+    /// pages. Physical, so a library's hot code stays hot for the next
+    /// process that runs it.
+    pub hot_need: u32,
+    samples: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
+    hot: FastSet,
 }
 
 // SAFETY: the reservation is this value's own; a Cpu moves between threads
@@ -310,7 +338,46 @@ impl Fastmem {
             running: None,
             since: std::time::Instant::now(),
             after: after_ns(),
+            hot_need: hot_samples(),
+            samples: HashMap::default(),
+            hot: FastSet::default(),
         }))
+    }
+
+    /// Whether code in the guest physical page `pa` runs its fastmem
+    /// translation in a promoted address space.
+    pub fn hot(&self, pa: u64) -> bool {
+        self.hot_need == 0 || self.hot.contains(&(pa >> 12))
+    }
+
+    /// A timer kick found the running address space at EL0 in code at
+    /// physical `pa`: counts it if the space is promoted. Returns whether
+    /// the page just became hot.
+    pub fn sample(&mut self, pa: u64) -> bool {
+        if self.hot_need == 0 || !self.promoted() {
+            return false;
+        }
+        self.stats.samples += 1;
+        let page = pa >> 12;
+        if self.hot.contains(&page) {
+            return false;
+        }
+        if self.samples.len() > 65536 {
+            self.samples.clear();
+        }
+        let n = self.samples.entry(page).or_insert(0);
+        *n += 1;
+        if *n < self.hot_need {
+            return false;
+        }
+        self.samples.remove(&page);
+        if self.hot.len() >= 16384 {
+            // A hint only: start over rather than grow without bound.
+            self.hot.clear();
+        }
+        self.hot.insert(page);
+        self.stats.hot_pages += 1;
+        true
     }
 
     fn win_base(&self, i: usize) -> u64 {

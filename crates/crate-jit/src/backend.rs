@@ -935,14 +935,14 @@ impl Cpu {
         let pc = self.state.pc;
         let el = self.el();
         let debug = self.debug_active();
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             el,
             fast: cache.fast,
             debug,
             stubs: *cache.stubs(),
             mpidr: self.mpidr,
             guard_slots: None,
-            fastmem: el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok && f.promoted()),
+            fastmem: false,
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -961,8 +961,10 @@ impl Cpu {
                 Err(f) => return self.fetch_fault(cache, pc, f.fsc, ctx),
             },
         };
+        ctx.fastmem = self.fm_code(el, pa);
         // Fastmem translations are blocks of their own (mode bit 3): address
-        // spaces not promoted to fastmem keep running the others.
+        // spaces not promoted to fastmem keep running the others, and so do
+        // promoted ones in code that is not hot (`Fastmem::hot`).
         let key = BlockKey {
             pa,
             mode: el | (debug as u32) << 2 | (ctx.fastmem as u32) << 3,
@@ -1008,6 +1010,12 @@ impl Cpu {
         let el_i = el.min(1) as usize;
         let cached = cache.fast && !debug && pc & 3 == 0;
         match chain {
+            // A chain within a page is everyone's (unguarded): it never
+            // leads from a block of one kind into one of the other, or an
+            // address space not promoted would run fastmem code (correct,
+            // but every access a fault) and a promoted one would stay on
+            // the software TLB.
+            Some((site, _)) if site & 1 == 0 && cache.is_fm_code(site) != ctx.fastmem => {}
             Some((site, epoch)) if site & 1 == 0 => cache.chain(site, epoch, entry),
             // A guarded chain, for the key of the jump-cache entry made next.
             Some((site, epoch)) if cached => {
@@ -1123,7 +1131,7 @@ impl Cpu {
                 Err(_) => return 0,
             },
         };
-        let fastmem = el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok && f.promoted());
+        let fastmem = self.fm_code(el, pa);
         let mode = el | (fastmem as u32) << 3;
         let Some(entry) = cache.lookup(&BlockKey { pa, mode }) else {
             return 0;
@@ -1244,6 +1252,47 @@ impl Cpu {
             fm.last_fault = (0, 0);
             Some(slow)
         }
+    }
+
+    /// Whether the block for code at physical `pa`, run at `el` now, is the
+    /// fastmem translation: EL0 of a promoted address space, in a hot page.
+    fn fm_code(&self, el: u32, pa: u64) -> bool {
+        el == 0
+            && self
+                .fm
+                .as_ref()
+                .is_some_and(|f| f.va_ok && f.promoted() && f.hot(pa))
+    }
+
+    /// At a timer kick: the running address space, if promoted, counts as
+    /// running the code page of the PC (EL0). When that page has just become
+    /// hot, the ways into its software-TLB blocks this CPU's jump cache and
+    /// guarded chains hold go, so the next one finds (or makes) the fastmem
+    /// blocks. Chains within the page need nothing: the dispatcher enters
+    /// the page's fastmem block next (the kick left translated code), and a
+    /// fastmem block chains only to fastmem blocks.
+    fn fm_sample(&mut self, cache: &mut CodeCache) {
+        if self.el() != 0 || !self.fm.as_ref().is_some_and(|f| f.va_ok && f.promoted()) {
+            return;
+        }
+        let pc = self.state.pc;
+        let Some((pa, _, _)) = self.fetch.lookup(0, pc) else {
+            return;
+        };
+        if !self.fm.as_deref_mut().unwrap().sample(pa) {
+            return;
+        }
+        cache.unchain_into(pa);
+        let page = pc >> 12;
+        let miss = self.jc.miss[0];
+        let entries = &mut self.state.jc[0].entries;
+        self.jc.filled[0].each(JC_ENTRIES, |i| {
+            let tag = entries[i].tag;
+            let ctx = (tag >> 48) as u16;
+            if tag != 0 && (tag ^ el0_jc_key(ctx)) >> 12 == page {
+                entries[i] = JcEntry { tag: 0, host: miss };
+            }
+        });
     }
 
     /// Empties the jump cache for `el`.
@@ -1759,6 +1808,9 @@ impl Cpu {
                     .and_then(|fm| fm.tick(&mut self.state.fm_base));
                 if let Some((asid, _)) = promoted {
                     self.retire_contexts(Some(asid));
+                }
+                if self.fm.is_some() {
+                    self.fm_sample(cache);
                 }
                 self.apply_remote(cache);
                 self.service_timer(board);
@@ -4928,7 +4980,9 @@ mod fastmem_tests {
         let mut cpu = Cpu::new(mem.clone());
         cpu.fm = crate::fastmem::Fastmem::create(&mem);
         // Every address space at once.
-        cpu.fm.as_deref_mut().unwrap().after = 0;
+        let fm = cpu.fm.as_deref_mut().unwrap();
+        fm.after = 0;
+        fm.hot_need = 0;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0

@@ -120,6 +120,10 @@ pub struct CodeCache {
     /// Fastmem accesses (see `fastmem`): the host address of each word that
     /// may fault in a window, to the slow path such a fault goes to.
     fm_sites: FastMap<u64, u64>,
+    /// The code of fastmem blocks (offsets, start to end, of their code
+    /// and of their cold code), so a chain from a block of one kind is
+    /// never patched into a block of the other (see `is_fm_code`).
+    fm_code: std::collections::BTreeMap<usize, usize>,
     /// Bumped whenever the cache is emptied, so a chain site recorded before
     /// it is known to be gone.
     epoch: u64,
@@ -959,6 +963,7 @@ impl CodeCache {
             own_chains,
             pcache: None,
             fm_sites: FastMap::default(),
+            fm_code: Default::default(),
         };
         cache.cold = cache.segment;
         cache.emit_stubs();
@@ -1404,6 +1409,7 @@ impl CodeCache {
                 self.cold = cold;
             }
             self.put(&code);
+            self.note_fm(key, off, cold, cold_words.len() * 4);
         }
         self.scratch = code;
         self.scratch_cold = cold_words;
@@ -1518,7 +1524,9 @@ impl CodeCache {
             self.dirty.push((cold, cold_words.len() * 4));
             self.cold = cold;
         }
+        let cold_len = cold_words.len() * 4;
         self.put(&code);
+        self.note_fm(key, off, cold, cold_len);
         self.scratch = code;
         self.scratch_cold = cold_words;
         for &(at_cold, at, to_cold, to) in &t.fm {
@@ -1590,6 +1598,7 @@ impl CodeCache {
             self.cold = cold;
         }
         self.put(&asm.words);
+        self.note_fm(key, off, cold, cold_words.len() * 4);
         if !block.fetch_faulted {
             // The block's further entries (where its calls return to) are
             // each the block for their own guest PC from now on.
@@ -1924,6 +1933,7 @@ impl CodeCache {
         self.views.clear();
         self.view_pages.clear();
         self.fm_sites.clear();
+        self.fm_code.clear();
         if !self.guard_set.is_empty() {
             self.forget_shared_guards();
         }
@@ -1931,6 +1941,59 @@ impl CodeCache {
         self.dirty.clear();
         self.epoch += 1;
         self.emit_stubs();
+    }
+
+    /// Records the code of a block just placed (from `off` to the cursor, and
+    /// `cold_len` bytes of cold code at `cold`) if it is a fastmem block,
+    /// dropping the records of any code it was written over.
+    fn note_fm(&mut self, key: BlockKey, off: usize, cold: usize, cold_len: usize) {
+        let end = self.cursor;
+        let forget = |m: &mut std::collections::BTreeMap<usize, usize>, s: usize, e: usize| {
+            // Records that start inside [s, e), and one that reaches into it.
+            let stale: Vec<usize> = m.range(s..e).map(|(&k, _)| k).collect();
+            for k in stale {
+                m.remove(&k);
+            }
+            if let Some((&k, &v)) = m.range(..s).next_back() {
+                if v > s {
+                    m.remove(&k);
+                }
+            }
+        };
+        if !self.fm_code.is_empty() {
+            forget(&mut self.fm_code, off, end);
+            if cold_len > 0 {
+                forget(&mut self.fm_code, cold, cold + cold_len);
+            }
+        }
+        if key.mode & 8 == 0 {
+            return;
+        }
+        self.fm_code.insert(off, end);
+        if cold_len > 0 {
+            self.fm_code.insert(cold, cold + cold_len);
+        }
+    }
+
+    /// Whether host `addr` (a chain's site) is in a fastmem block's code.
+    pub fn is_fm_code(&self, addr: u64) -> bool {
+        let base = self.region.exec_base() as u64;
+        let Some(off) = addr.checked_sub(base).map(|o| o as usize) else {
+            return false;
+        };
+        self.fm_code
+            .range(..=off)
+            .next_back()
+            .is_some_and(|(_, &end)| off < end)
+    }
+
+    /// Makes the guarded chains into the blocks of the physical page `pa`
+    /// fail, so the next way in looks the block up again (its fastmem
+    /// translation, now that the page is hot).
+    pub fn unchain_into(&mut self, pa: u64) {
+        if let Some(literals) = self.into.remove(&(pa >> 12)) {
+            self.forget(&literals);
+        }
     }
 
     /// The slow path of the fastmem access whose word is at host `pc`.
