@@ -210,10 +210,25 @@ type FastMap = HashMap<u64, (u64, bool), BuildHasherDefault<FastHasher>>;
 
 /// How often (ns of its own run time, at the next timer kick) a running
 /// fastmem address space's map rate is checked, and how long it rests from
-/// fastmem when it was too high (doubling each time, halving per good check).
-const CHECK_NS: u64 = 3_000_000;
-const REST_MIN_NS: u64 = 20_000_000;
-const REST_MAX_NS: u64 = 640_000_000;
+/// fastmem when it was too high (doubling each time, halving per good check):
+/// `CRATE_JIT_FASTMEM_CHECK_MS` (default 3) and `CRATE_JIT_FASTMEM_REST_MS`
+/// (default 20; at most 32 times that).
+fn env_ms(name: &str, default: f64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or((default * 1e6) as u64, |ms| (ms * 1e6) as u64)
+}
+
+fn check_ns() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| env_ms("CRATE_JIT_FASTMEM_CHECK_MS", 3.0))
+}
+
+fn rest_min_ns() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| env_ms("CRATE_JIT_FASTMEM_REST_MS", 20.0).max(1))
+}
 
 /// `CRATE_JIT_FASTMEM_MAX_MAPS=N` (default 20; 0: no limit): the pages a ms
 /// an address space may map into its window before it rests (see `tick`).
@@ -557,7 +572,7 @@ impl Fastmem {
     pub fn tick(&mut self, fm_base: &mut u64) -> Option<(u16, u64)> {
         let k = self.running?;
         self.account();
-        let (after, max, misses, check) = (self.after, self.max_maps, self.max_misses, CHECK_NS);
+        let (after, max, misses, check) = (self.after, self.max_maps, self.max_misses, check_ns());
         let e = self.contexts.get_mut(&k)?;
         let span = e.ns.saturating_sub(e.from);
         // Over the last few ms of its own run time: few lookups that left
@@ -594,11 +609,11 @@ impl Fastmem {
         let over = e.maps * 1_000_000 > max * span;
         restart(e);
         if !over {
-            e.rest = (e.rest / 2).max(REST_MIN_NS);
+            e.rest = (e.rest / 2).max(rest_min_ns());
             return None;
         }
         e.active = false;
-        e.rest = (e.rest * 2).clamp(REST_MIN_NS, REST_MAX_NS);
+        e.rest = (e.rest * 2).clamp(rest_min_ns(), rest_min_ns() * 32);
         e.until = e.ns + e.rest;
         self.stats.rests += 1;
         Some(k)
