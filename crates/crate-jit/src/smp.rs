@@ -342,6 +342,29 @@ impl Smp {
         out
     }
 
+    /// The TLB operations posted to CPU `cpu` and not taken yet (`None`:
+    /// everything), left in its queue: a CPU switching address spaces
+    /// inside translated code applies them to what it keeps per address
+    /// space (fastmem windows) before running the new one. Call after
+    /// publishing the new ASID (`set_asid`): with `broadcast` reading the
+    /// ASID only after posting, either the poster waits for this CPU or
+    /// this sees the operation.
+    pub fn peek_tlb(&self, cpu: usize, mut f: impl FnMut(Option<Remote>)) {
+        fence(Ordering::SeqCst);
+        let slot = &self.slots[cpu];
+        if !slot.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let q = slot.queue.lock().unwrap();
+        if q.tlb_all {
+            f(None);
+        } else {
+            for &op in &q.tlb {
+                f(Some(op));
+            }
+        }
+    }
+
     /// Posts `op` to every CPU but `from` that may hold what it invalidates.
     /// A TLB operation returns once none of them can still be using the old
     /// translation; a code one only asks them to look at their next ISB.
@@ -361,13 +384,6 @@ impl Smp {
             if cpu == from {
                 continue;
             }
-            waits[cpu.min(63)] = match asid {
-                Some(a) => {
-                    let theirs = slot.asid.load(Ordering::SeqCst);
-                    theirs == NO_ASID || theirs == a as u64
-                }
-                None => true,
-            };
             let mut q = slot.queue.lock().unwrap();
             match op {
                 Remote::CodePage(pa) => {
@@ -397,6 +413,22 @@ impl Smp {
             posted[cpu.min(63)] = true;
         }
         fence(Ordering::SeqCst);
+        // Which CPUs run the address space, read only now that the
+        // operation is posted: a CPU switching to it meanwhile either is
+        // seen here (and waited for) or sees the operation in its queue
+        // (`peek_tlb`, after its `set_asid`).
+        for (cpu, slot) in self.slots.iter().enumerate() {
+            if cpu == from {
+                continue;
+            }
+            waits[cpu.min(63)] = match asid {
+                Some(a) => {
+                    let theirs = slot.asid.load(Ordering::SeqCst);
+                    theirs == NO_ASID || theirs == a as u64
+                }
+                None => true,
+            };
+        }
         if code {
             for (cpu, _) in self.slots.iter().enumerate() {
                 if posted[cpu.min(63)] {

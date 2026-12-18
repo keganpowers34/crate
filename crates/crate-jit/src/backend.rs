@@ -1410,6 +1410,28 @@ impl Cpu {
             }
         };
         self.state.set_el0_key(el0_jc_key(ctx));
+        if self.fm.is_some() {
+            // TLB maintenance other CPUs posted here while this CPU ran
+            // another address space (they wait only for the CPUs running
+            // the one they maintain): applied to the windows before one of
+            // them serves again. This switch may happen inside translated
+            // code (TTBR0 written through a call, then ERET to EL0), with
+            // no visit to the dispatcher that applies the queue. The
+            // operations stay queued for the TLBs and the rest.
+            let page_shift = mmu::ttbr0_page_shift(&self.state.mmu);
+            if let (Some(smp), Some(fm)) = (
+                // SAFETY: as `smp`; a raw read, as `fm` is borrowed below.
+                unsafe { self.smp.as_ref() },
+                self.fm.as_deref_mut(),
+            ) {
+                smp.peek_tlb(self.cpu, |op| match op {
+                    None | Some(Remote::FlushAll) => fm.invalidate_all(),
+                    Some(Remote::FlushVa(va, asid, _)) => fm.invalidate_va(va, asid, page_shift),
+                    Some(Remote::FlushUser(asid)) => fm.invalidate_asid(asid),
+                    Some(_) => {}
+                });
+            }
+        }
         if let Some(fm) = self.fm.as_deref_mut() {
             // A window serves EL0 when the MMU is on and the guest's user
             // range is at most the window's (T0SZ >= 64 - WIN_BITS).
@@ -4951,6 +4973,33 @@ mod fastmem_tests {
         assert_eq!(m.run(0x090, D1, 0x100), (Stop::Brk(8), 0x2222));
         assert_eq!(m.run(0x080, D1 + 0x108, 0), (Stop::Brk(7), 0x2222));
         assert!(m.stats().redirects == 0, "{:?}", m.stats());
+    }
+
+    /// Another CPU's TLBI of an address space this CPU does not run is
+    /// only queued here (the poster waits for CPUs running it): when this
+    /// CPU switches to that address space (inside translated code, with no
+    /// visit to the dispatcher), its window must not serve the old page.
+    #[test]
+    fn a_tlbi_posted_while_another_address_space_runs_reaches_its_window() {
+        let (mut m, mut t1, t2) = machine();
+        let smp = Smp::new(2, Arc::new(crate_core::run::RunControl::new()));
+        m.cpu.smp = &smp;
+        m.cpu.cpu = 0;
+        m.switch(&t1, 1);
+        m.mem.write_u64(RAM + 0x20_0000, 0x1a).unwrap();
+        m.mem.write_u64(RAM + 0x20_3000, 0x1b).unwrap();
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 0x1a));
+        // Address space 2 runs here; CPU 1 remaps D1 of address space 1
+        // and invalidates it everywhere.
+        m.switch(&t2, 2);
+        t1.page(D1, RAM + 0x20_3000, RW);
+        smp.broadcast(1, Remote::FlushVa(D1, Some(1), true));
+        // Back to address space 1, as a context switch does (TTBR0 only).
+        m.cpu.state.mmu.ttbr0_el1 = t1.root | 1 << 48;
+        m.cpu.context_changed();
+        m.cpu.flush_low();
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 0x1b), "the new page");
+        m.cpu.smp = std::ptr::null();
     }
 
     #[test]
