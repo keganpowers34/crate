@@ -115,9 +115,143 @@ unsafe impl RamBlock for AnonymousRam {
     }
 }
 
+/// Guest RAM as a shared mapping of a memfd (Linux), so its pages can be
+/// mapped a second time elsewhere: the JIT's fastmem windows
+/// (`CRATE_JIT_FASTMEM=1`) map a guest page at the guest's virtual address
+/// within a window. Pages a balloon reports free are punched out of the file
+/// (`MADV_REMOVE`), which every mapping of them then reads as zeros.
+#[cfg(target_os = "linux")]
+pub struct MemfdRam {
+    ptr: *mut u8,
+    len: usize,
+    page: usize,
+    fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: as for AnonymousRam.
+unsafe impl Send for MemfdRam {}
+#[cfg(target_os = "linux")]
+// SAFETY: as for AnonymousRam.
+unsafe impl Sync for MemfdRam {}
+
+#[cfg(target_os = "linux")]
+impl MemfdRam {
+    pub fn new(len: usize) -> Result<Self> {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let len = len.div_ceil(page) * page;
+        let err = |what: &str| {
+            Error::NoMemory(format!(
+                "{what} for {} MiB of guest RAM: {}",
+                len >> 20,
+                std::io::Error::last_os_error()
+            ))
+        };
+        // SAFETY: a valid NUL-terminated name.
+        let fd = unsafe { libc::memfd_create(c"crate-ram".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(err("memfd_create"));
+        }
+        // SAFETY: our own fresh descriptor.
+        if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+            return Err(err("ftruncate"));
+        }
+        // SAFETY: a fresh shared mapping of our own file aliases nothing.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+            return Err(err("mmap"));
+        }
+        Ok(MemfdRam {
+            ptr: ptr.cast(),
+            len,
+            page,
+            fd,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MemfdRam {
+    fn drop(&mut self) {
+        // SAFETY: mapped and opened in `new`.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+            libc::close(self.fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: the mapping never moves, spans `len` bytes and is page-aligned.
+unsafe impl RamBlock for MemfdRam {
+    fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn discard_granule(&self) -> usize {
+        self.page
+    }
+    fn discard(&self, offset: usize, len: usize) -> bool {
+        if offset % self.page != 0
+            || len % self.page != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // SAFETY: inside our own mapping; the pages stay mapped (as zeros).
+        unsafe { libc::madvise(self.ptr.add(offset).cast(), len, libc::MADV_REMOVE) == 0 }
+    }
+    fn map_fd(&self) -> Option<(i32, u64)> {
+        Some((self.fd, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memfd_ram_maps_twice_and_discards() {
+        let ram = MemfdRam::new(1 << 20).unwrap();
+        let (fd, off) = ram.map_fd().unwrap();
+        // SAFETY: a second shared mapping of our own file.
+        let alias = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                (off + 8192) as libc::off_t,
+            )
+        } as *const u8;
+        assert_ne!(alias as *mut libc::c_void, libc::MAP_FAILED);
+        // SAFETY: inside both mappings.
+        unsafe {
+            *ram.as_ptr().add(8192 + 5) = 0x5a;
+            assert_eq!(*alias.add(5), 0x5a);
+            assert!(ram.discard(8192, 4096));
+            assert_eq!(*alias.add(5), 0, "a discarded page reads zero everywhere");
+            libc::munmap(alias as *mut libc::c_void, 4096);
+        }
+    }
 
     #[test]
     fn discarded_pages_stay_usable() {

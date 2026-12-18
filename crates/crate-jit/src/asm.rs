@@ -287,6 +287,12 @@ pub fn and_imm(sf: bool, rd: Reg, rn: Reg, value: u64) -> u32 {
     (sf as u32) << 31 | 0x1200_0000 | f << 10 | rn << 5 | rd
 }
 
+/// TST (ANDS XZR) with a logical immediate, 64-bit.
+pub fn tst_imm(rn: Reg, value: u64) -> u32 {
+    let f = logical_imm(value, true).expect("not a logical immediate");
+    1 << 31 | 0x7200_0000 | f << 10 | rn << 5 | 31
+}
+
 pub fn orr_imm(sf: bool, rd: Reg, rn: Reg, value: u64) -> u32 {
     let f = logical_imm(value, sf).expect("not a logical immediate");
     (sf as u32) << 31 | 0x3200_0000 | f << 10 | rn << 5 | rd
@@ -688,6 +694,11 @@ impl Asm {
 
     pub fn is_bound(&self, label: Label) -> bool {
         self.labels[label.0 as usize].is_some()
+    }
+
+    /// Where a bound label is: whether in the cold section, and its offset.
+    pub fn label_pos(&self, label: Label) -> (bool, u32) {
+        self.labels[label.0 as usize].expect("label not bound")
     }
 
     /// A label's offset in the code section.

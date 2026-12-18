@@ -97,6 +97,9 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #({x}+208)]",
     "ldp x28, x29, [sp, #({x}+224)]",
     "ldr x30, [sp, #({x}+240)]",
+    // On Linux, X18 is an ordinary temporary: fastmem may keep the running
+    // window's base there (`fastmem::x18`). A NOP elsewhere.
+    ".inst {x18_load}",
     // Jump to the block.
     "ldr x16, [sp, #{dispatch}]",
     "br x16",
@@ -127,7 +130,16 @@ core::arch::global_asm!(
     x = const offsets::X,
     dispatch = const offsets::DISPATCH_TARGET,
     exit = const offsets::EXIT,
+    x18_load = const X18_LOAD,
 );
+
+/// `LDR X18, [SP, #FM_BASE]` on Linux, a NOP elsewhere (X18 is the
+/// platform's register there).
+const X18_LOAD: u32 = if cfg!(target_os = "linux") {
+    0xf940_0000 | (offsets::FM_BASE / 8) << 10 | 31 << 5 | 18
+} else {
+    0xd503_201f
+};
 
 // The guest's FPCR and FPSR live in the host's registers of this thread (see
 // the trampoline); the dispatcher reads and writes them there.
@@ -697,6 +709,8 @@ pub struct Cpu {
     /// The last SIGUSR1 (`DUMP`) this CPU reported for.
     dumped: u64,
     trace: Trace,
+    /// Fastmem windows (`CRATE_JIT_FASTMEM=1`, see `fastmem`).
+    pub(crate) fm: Option<Box<crate::fastmem::Fastmem>>,
 }
 
 // SAFETY: a Cpu is driven by one thread at a time; the board and machine it
@@ -705,6 +719,7 @@ unsafe impl Send for Cpu {}
 
 impl Cpu {
     pub fn new(mem: Arc<GuestMemory>) -> Box<Self> {
+        let fm = crate::fastmem::Fastmem::new(&mem);
         let mut cpu = Box::new(Cpu {
             state: CpuState::new(),
             mem,
@@ -739,7 +754,11 @@ impl Cpu {
             masked_at: None,
             dumped: 0,
             trace: Trace::from_env(),
+            fm,
         });
+        if let Some(fm) = cpu.fm.as_deref_mut() {
+            cpu.state.fm_base = fm.select(None);
+        }
         cpu.state.epilogue = epilogue_addr();
         let ptr: *mut Cpu = &mut *cpu;
         cpu.state.cpu_ptr = ptr as u64;
@@ -806,9 +825,18 @@ impl Cpu {
                     continue;
                 }
             }
+            // A fastmem fault finds its slow path through `cache_ptr`.
+            if self.fm.is_some() {
+                self.cache_ptr = &mut *cache;
+                crate::fastmem::set_current(self);
+            }
             // SAFETY: the state is a stable heap box; the enter trampoline runs
             // the block at `target` and returns the exit code.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
+            if self.fm.is_some() {
+                crate::fastmem::set_current(std::ptr::null_mut());
+                self.cache_ptr = std::ptr::null_mut();
+            }
             let missed = self.take_pending_chain(cache, epoch);
             match Exit::from_u32(code) {
                 Some(Exit::Branch) | Some(Exit::WaitForInterrupt) | Some(Exit::WaitForEvent) => {
@@ -910,6 +938,7 @@ impl Cpu {
             stubs: *cache.stubs(),
             mpidr: self.mpidr,
             guard_slots: None,
+            fastmem: el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok),
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -1145,6 +1174,49 @@ impl Cpu {
 
     // ---------------------------------------------------------------- TLB and jump cache
 
+    /// A fault at host `addr` from translated code at host `pc` (the fastmem
+    /// handler, on this CPU's thread while its translated code runs): where
+    /// the code resumes -- `pc` again once the page is mapped, or the
+    /// access's slow path -- or `None` if the fault is not a fastmem one.
+    pub(crate) fn fastmem_fault(&mut self, pc: u64, addr: u64) -> Option<u64> {
+        let fm = self.fm.as_deref()?;
+        if !fm.owns(addr) {
+            return None;
+        }
+        // SAFETY: set while translated code runs, which is where we are.
+        let slow = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
+        let va = fm.va_of(addr);
+        let repeat = fm.last_fault == (pc, addr);
+        let debug = self.debug_active();
+        let mut mapped = false;
+        if let (Some(va), false, false) = (va, repeat, debug) {
+            // SAFETY: `pc` is a word of translated code (found among the
+            // cache's fastmem sites).
+            let word = unsafe { std::ptr::read(pc as *const u32) };
+            let acc = if crate::fastmem::host_insn_writes(word) {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            let regs = self.state.mmu;
+            if let Ok(t) = mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) {
+                let fm = self.fm.as_deref_mut().unwrap();
+                mapped = !t.global && fm.map(va, t.pa, t.writable, t.size_shift);
+            }
+        }
+        let fm = self.fm.as_deref_mut().unwrap();
+        fm.stats.faults += 1;
+        if mapped {
+            fm.stats.fault_maps += 1;
+            fm.last_fault = (pc, addr);
+            Some(pc)
+        } else {
+            fm.stats.redirects += 1;
+            fm.last_fault = (0, 0);
+            Some(slow)
+        }
+    }
+
     /// Empties the jump cache for `el`.
     fn jc_flush(&mut self, el: usize) {
         self.jc_clear(el);
@@ -1239,6 +1311,9 @@ impl Cpu {
         for t in 0..4 {
             self.tlb_empty(t);
         }
+        if let Some(fm) = self.fm.as_deref_mut() {
+            fm.invalidate_all();
+        }
         self.fetch.clear();
         self.walk.clear();
         self.jc_flush(0);
@@ -1305,6 +1380,13 @@ impl Cpu {
             }
         };
         self.state.jc_key[0] = el0_jc_key(ctx);
+        if let Some(fm) = self.fm.as_deref_mut() {
+            // A window serves EL0 when the MMU is on and the guest's user
+            // range is at most the window's (T0SZ >= 64 - WIN_BITS).
+            let t0sz = (self.state.mmu.tcr_el1 & 0x3f) as u32;
+            fm.va_ok = t0sz >= 64 - crate::fastmem::WIN_BITS;
+            self.state.fm_base = fm.select(on.then_some(key));
+        }
     }
 
     /// Retires the context numbers of address space `asid` (every one with
@@ -1324,6 +1406,9 @@ impl Cpu {
     /// code in the jump cache goes by retiring its context numbers.
     fn flush_user(&mut self, asid: u16) {
         self.counters.jc_flush_reason[2] += 1;
+        if let Some(fm) = self.fm.as_deref_mut() {
+            fm.invalidate_asid(asid);
+        }
         if self.asid.is_none_or(|running| running == asid) {
             self.tlb_empty(2);
             self.tlb_empty(3);
@@ -1366,6 +1451,9 @@ impl Cpu {
         // granule.
         let page_shift = mmu::page_shift_of(&self.state.mmu, va);
         let first = va >> page_shift << page_shift;
+        if let Some(fm) = self.fm.as_deref_mut() {
+            fm.invalidate_va(va, asid, page_shift);
+        }
         for t in 0..4 {
             let el0 = t == tlb_index(0, TlbKind::Load) || t == tlb_index(0, TlbKind::Store);
             if other && el0 && !self.tlbs.shared[t] {
@@ -1651,8 +1739,14 @@ impl Cpu {
             // Translated code may look blocks up in it (`jc_lookup`); the
             // dispatcher does not touch it meanwhile.
             self.cache_ptr = &mut *cache;
+            if self.fm.is_some() {
+                crate::fastmem::set_current(self);
+            }
             // SAFETY: the state is a stable heap box for the whole dispatch run.
             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
+            if self.fm.is_some() {
+                crate::fastmem::set_current(std::ptr::null_mut());
+            }
             self.cache_ptr = std::ptr::null_mut();
             smp.leave(self.cpu);
             let missed = self.take_pending_chain(cache, epoch);
@@ -2802,6 +2896,14 @@ impl Cpu {
                     ]
                     .map(|n| n.load(Ordering::Relaxed))
                 });
+                if let Some(fm) = self.fm.as_deref() {
+                    eprintln!(
+                        "crate: cpu{} fastmem {:?} mapped={}",
+                        self.cpu,
+                        fm.stats,
+                        fm.mapped()
+                    );
+                }
                 eprintln!(
                     "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} scounts={:?} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
                     self.cpu,
@@ -3021,7 +3123,7 @@ impl Cpu {
             (0b0011 | 0b0111 | 0b0001, 0) => Remote::FlushAll, // VMALLE1
             (0b0011 | 0b0111 | 0b0001, 1 | 5) => Remote::FlushVa(va, Some(asid), op2 == 5), // VA(L)E1
             (0b0011 | 0b0111 | 0b0001, 3 | 7) => Remote::FlushVa(va, None, op2 == 7), // VAA(L)E1
-            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid), // ASIDE1
+            (0b0011 | 0b0111 | 0b0001, 2) => Remote::FlushUser(asid),                 // ASIDE1
             _ => Remote::FlushAll, // range forms and the rest: everything
         };
         (op, broadcast)
@@ -3751,9 +3853,16 @@ mod tests {
             cpu.state.banked.sp_el0 = 0x7000;
             cpu.state.sp = 0x9000;
             assert_eq!(cpu.run(&mut cache), Stop::Brk(9));
-            assert_eq!(cpu.state.x[1], 0x15 << 26 | 1 << 25 | 5, "ESR: SVC64, IL, imm");
+            assert_eq!(
+                cpu.state.x[1],
+                0x15 << 26 | 1 << 25 | 5,
+                "ESR: SVC64, IL, imm"
+            );
             assert_eq!(cpu.state.x[2], RAM + 0x40c, "ELR: after the SVC");
-            assert_eq!(cpu.state.x[3], 0x6000_0000, "SPSR: Z and C (equal), EL0t, DAIF clear");
+            assert_eq!(
+                cpu.state.x[3], 0x6000_0000,
+                "SPSR: Z and C (equal), EL0t, DAIF clear"
+            );
             assert_eq!(cpu.state.x[5], 0x9000, "SP_EL1 again");
             assert_eq!(cpu.state.banked.sp_el0, 0x7000);
             assert_eq!(cpu.state.pstate & 0x3cf, 0x3c5, "EL1h, DAIF masked");
@@ -4423,5 +4532,366 @@ mod tests {
         assert_eq!(unsafe { *(host as *const u64) }, 0x55);
         cpu.flush_va(va + 0x123, None);
         assert_eq!(cpu.state.tlb[0].entries[i].tag, TLB_INVALID);
+    }
+}
+
+/// Fastmem (see `fastmem`) against the guest's tables: loads and stores
+/// through the windows, the faults they turn into, TLB maintenance, address
+/// spaces, and addresses that try to leave the window.
+#[cfg(all(test, target_os = "linux"))]
+mod fastmem_tests {
+    use super::*;
+    use crate::asm;
+    use crate_core::memory::RamBlock;
+
+    const RAM: u64 = 0x4000_0000;
+    const CODE: u64 = 0x40_0000;
+    const D1: u64 = 0x10_0000;
+    const D2: u64 = 0x10_1000;
+    const TOP: u64 = 0x7f_ffff_f000;
+    const BLOCK: u64 = 0x60_0000;
+    const RW: u64 = 1 << 6;
+    const RO: u64 = 3 << 6;
+
+    /// Guest page tables (T0SZ 25: three levels from level 1), allocated
+    /// from guest RAM upwards of `next`.
+    struct Tables {
+        mem: Arc<GuestMemory>,
+        root: u64,
+        next: u64,
+    }
+
+    impl Tables {
+        fn new(mem: &Arc<GuestMemory>, at: u64) -> Self {
+            Tables {
+                mem: mem.clone(),
+                root: at,
+                next: at + 0x1000,
+            }
+        }
+
+        fn table(&mut self, slot: u64) -> u64 {
+            let d = self.mem.read_u64(slot).unwrap();
+            if d & 3 == 3 {
+                return d & 0x0000_ffff_ffff_f000;
+            }
+            let t = self.next;
+            self.next += 0x1000;
+            self.mem.fill(t, 0x1000, 0).unwrap();
+            self.mem.write_u64(slot, t | 3).unwrap();
+            t
+        }
+
+        /// A 4 KiB page: AF, `ap`, not global.
+        fn page(&mut self, va: u64, pa: u64, ap: u64) {
+            let l1 = self.root + ((va >> 30) & 0x1ff) * 8;
+            let l2t = self.table(l1);
+            let l3t = self.table(l2t + ((va >> 21) & 0x1ff) * 8);
+            let d = if pa == 0 {
+                0
+            } else {
+                pa | 3 | 1 << 10 | 1 << 11 | ap
+            };
+            self.mem
+                .write_u64(l3t + ((va >> 12) & 0x1ff) * 8, d)
+                .unwrap();
+        }
+
+        /// A 2 MiB block at level 2.
+        fn block(&mut self, va: u64, pa: u64, ap: u64) {
+            let l2t = self.table(self.root + ((va >> 30) & 0x1ff) * 8);
+            let d = pa | 1 | 1 << 10 | 1 << 11 | ap;
+            self.mem
+                .write_u64(l2t + ((va >> 21) & 0x1ff) * 8, d)
+                .unwrap();
+        }
+    }
+
+    struct Machine {
+        cpu: Box<Cpu>,
+        cache: CodeCache,
+        mem: Arc<GuestMemory>,
+    }
+
+    impl Machine {
+        fn switch(&mut self, t: &Tables, asid: u64) {
+            self.cpu.state.mmu.ttbr0_el1 = t.root | asid << 48;
+            self.cpu.context_changed();
+            self.cpu.flush_low();
+        }
+
+        /// Runs the program at `off` in the code page with x1, x2.
+        fn run(&mut self, off: u64, x1: u64, x2: u64) -> (Stop, u64) {
+            let cpu = &mut self.cpu;
+            cpu.state.pstate = 0; // EL0t
+            cpu.state.x[0] = 0;
+            cpu.state.x[1] = x1;
+            cpu.state.x[2] = x2;
+            cpu.state.pc = CODE + off;
+            let stop = cpu.run(&mut self.cache);
+            (stop, cpu.state.x[0])
+        }
+
+        fn stats(&self) -> crate::fastmem::FmStats {
+            self.cpu.fm.as_ref().unwrap().stats
+        }
+    }
+
+    fn machine() -> (Machine, Tables, Tables) {
+        let ram = crate_host::ram::MemfdRam::new(0x100_0000).unwrap();
+        let block: Arc<dyn RamBlock> = Arc::new(ram);
+        let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
+        let code: [(u64, &[u32]); 9] = [
+            (0x000, &[asm::ldr_imm(3, 0, 1, 0), asm::brk(1)]),
+            (
+                0x010,
+                &[
+                    asm::str_imm(3, 2, 1, 8),
+                    asm::ldr_imm(3, 0, 1, 8),
+                    asm::brk(2),
+                ],
+            ),
+            (
+                0x020,
+                &[
+                    asm::ldp(3, 4, 1, 16),
+                    asm::add_reg(true, 0, 3, 4, asm::LSL, 0),
+                    asm::brk(3),
+                ],
+            ),
+            (
+                0x040,
+                &[
+                    asm::ldr_imm(3, 3, 1, 0),
+                    asm::ldr_imm(3, 4, 1, 8),
+                    asm::str_imm(3, 4, 1, 24),
+                    asm::add_reg(true, 0, 3, 4, asm::LSL, 0),
+                    asm::brk(4),
+                ],
+            ),
+            // LDXR x0, [x1]; STXR w3, x2, [x1]; mov x0... (x0 = old value)
+            (0x060, &[0xc85f_7c20, 0xc803_7c22, asm::brk(5)]),
+            // DC ZVA, x1
+            (0x070, &[0xd50b_7421, asm::brk(6)]),
+            // LDUR x0, [x1, #-8]
+            (0x080, &[0xf85f_8020, asm::brk(7)]),
+            // LDR x0, [x1, x2]
+            (0x090, &[0xf862_6820, asm::brk(8)]),
+            // STR x2, [x1]
+            (0x0a0, &[asm::str_imm(3, 2, 1, 0), asm::brk(9)]),
+        ];
+        let code_pa = RAM + 0x10_0000;
+        for (off, words) in code {
+            for (i, &w) in words.iter().enumerate() {
+                mem.write_u32(code_pa + off + 4 * i as u64, w).unwrap();
+            }
+        }
+        let mut t1 = Tables::new(&mem, RAM + 0x1000);
+        let mut t2 = Tables::new(&mem, RAM + 0x8_0000);
+        for t in [&mut t1, &mut t2] {
+            t.page(CODE, code_pa, RW);
+        }
+        t1.page(D1, RAM + 0x20_0000, RW);
+        t1.page(D2, RAM + 0x20_1000, RO);
+        t1.page(TOP, RAM + 0x20_2000, RW);
+        t1.block(BLOCK, RAM + 0x40_0000, RW);
+        t2.page(D1, RAM + 0x30_0000, RW);
+        let mut cpu = Cpu::new(mem.clone());
+        cpu.fm = crate::fastmem::Fastmem::create(&mem);
+        assert!(cpu.fm.is_some());
+        cpu.state.mmu = MmuRegs {
+            sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
+            tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0
+            ..Default::default()
+        };
+        let cache = CodeCache::with_mode(1 << 20, true).unwrap();
+        let mut m = Machine { cpu, cache, mem };
+        m.switch(&t1, 1);
+        (m, t1, t2)
+    }
+
+    #[test]
+    fn loads_and_stores_go_through_the_window() {
+        let (mut m, _t1, _t2) = machine();
+        m.mem.write_u64(RAM + 0x20_0000, 0x1111).unwrap();
+        m.mem.write_u64(RAM + 0x20_0010, 5).unwrap();
+        m.mem.write_u64(RAM + 0x20_0018, 7).unwrap();
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 0x1111));
+        let first = m.stats();
+        assert_eq!(first.fault_maps, 1, "{first:?}");
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 0x1111));
+        assert_eq!(
+            m.stats().faults,
+            first.faults,
+            "mapped: no fault the second time"
+        );
+        assert_eq!(m.run(0x010, D1, 0xabcd), (Stop::Brk(2), 0xabcd));
+        assert_eq!(m.mem.read_u64(RAM + 0x20_0008).unwrap(), 0xabcd);
+        assert_eq!(m.run(0x020, D1, 0), (Stop::Brk(3), 12));
+        // A group: two loads and a store off x1.
+        assert_eq!(m.run(0x040, D1, 0), (Stop::Brk(4), 0x1111 + 0xabcd));
+        assert_eq!(m.mem.read_u64(RAM + 0x20_0018).unwrap(), 0xabcd);
+        // Exclusives.
+        assert_eq!(m.run(0x060, D1, 0x77), (Stop::Brk(5), 0x1111));
+        assert_eq!(m.cpu.state.x[3], 0, "the store-exclusive succeeded");
+        assert_eq!(m.mem.read_u64(RAM + 0x20_0000).unwrap(), 0x77);
+        // DC ZVA.
+        assert_eq!(m.run(0x070, D1 + 0x40, 0).0, Stop::Brk(6));
+        assert_eq!(m.mem.read_u64(RAM + 0x20_0040).unwrap(), 0);
+        // A register offset, and a negative one.
+        m.mem.write_u64(RAM + 0x20_0100, 0x2222).unwrap();
+        assert_eq!(m.run(0x090, D1, 0x100), (Stop::Brk(8), 0x2222));
+        assert_eq!(m.run(0x080, D1 + 0x108, 0), (Stop::Brk(7), 0x2222));
+        assert!(m.stats().redirects == 0, "{:?}", m.stats());
+    }
+
+    #[test]
+    fn faults_are_the_guests() {
+        let (mut m, mut t1, _t2) = machine();
+        // Nothing mapped there.
+        assert_eq!(m.run(0x000, 0x20_0000, 0).0, Stop::Exception);
+        assert_eq!(m.cpu.state.exception_far, 0x20_0000);
+        // Read-only: loads work, a store faults and changes nothing.
+        m.mem.write_u64(RAM + 0x20_1008, 9).unwrap();
+        assert_eq!(m.run(0x000, D2 + 8, 0), (Stop::Brk(1), 9));
+        assert_eq!(m.run(0x010, D2, 0x55).0, Stop::Exception);
+        assert_eq!(m.cpu.state.exception_far, D2 + 8);
+        assert_eq!(m.mem.read_u64(RAM + 0x20_1008).unwrap(), 9);
+        // Made writable (and invalidated): the store goes through.
+        t1.page(D2, RAM + 0x20_1000, RW);
+        m.cpu.flush_va(D2, Some(1));
+        assert_eq!(m.run(0x010, D2, 0x55), (Stop::Brk(2), 0x55));
+        // Made read-only again: the window must not let the store through.
+        t1.page(D2, RAM + 0x20_1000, RO);
+        m.cpu.flush_va(D2, Some(1));
+        assert_eq!(m.run(0x0a0, D2, 0x66).0, Stop::Exception);
+        assert_eq!(m.mem.read_u64(RAM + 0x20_1000).unwrap(), 0);
+        // Unmapped (and invalidated): a load faults.
+        t1.page(D1, 0, RW);
+        m.cpu.flush_va(D1, None);
+        assert_eq!(m.run(0x000, D1, 0).0, Stop::Exception);
+    }
+
+    #[test]
+    fn tlb_maintenance_and_address_spaces() {
+        let (mut m, mut t1, t2) = machine();
+        m.mem.write_u64(RAM + 0x20_0000, 1).unwrap();
+        m.mem.write_u64(RAM + 0x30_0000, 2).unwrap();
+        m.mem.write_u64(RAM + 0x20_3000, 3).unwrap();
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 1));
+        m.switch(&t2, 2);
+        assert_eq!(
+            m.run(0x000, D1, 0),
+            (Stop::Brk(1), 2),
+            "the other address space"
+        );
+        m.switch(&t1, 1);
+        let before = m.stats().faults;
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 1), "back");
+        assert_eq!(m.stats().faults, before, "its window kept its page");
+        // Remapped with a TLBI of the address for ASID 1.
+        t1.page(D1, RAM + 0x20_3000, RW);
+        m.cpu.flush_va(D1, Some(1));
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 3), "remapped");
+        // A TLBI for another ASID leaves it (a stale entry is what a TLB
+        // may keep), and one for the ASID drops it.
+        t1.page(D1, RAM + 0x20_0000, RW);
+        m.cpu.flush_user(2);
+        m.cpu.flush_user(1);
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 1), "ASID flush");
+        // A 2 MiB block: pieces mapped, a TLBI inside drops all of them.
+        m.mem.write_u64(RAM + 0x40_1000, 0x41).unwrap();
+        m.mem.write_u64(RAM + 0x40_5000, 0x45).unwrap();
+        assert_eq!(m.run(0x000, BLOCK + 0x1000, 0), (Stop::Brk(1), 0x41));
+        assert_eq!(m.run(0x000, BLOCK + 0x5000, 0), (Stop::Brk(1), 0x45));
+        t1.block(BLOCK, RAM + 0x60_0000, RW);
+        m.mem.write_u64(RAM + 0x60_1000, 0x61).unwrap();
+        m.cpu.flush_va(BLOCK + 0x5000, Some(1));
+        assert_eq!(
+            m.run(0x000, BLOCK + 0x1000, 0),
+            (Stop::Brk(1), 0x61),
+            "the whole block went"
+        );
+        // More address spaces than windows: each still sees its own.
+        let mut spaces = Vec::new();
+        for k in 0..12u64 {
+            let mut t = Tables::new(&m.mem, RAM + 0xa0_0000 + k * 0x1_0000);
+            t.page(CODE, RAM + 0x10_0000, RW);
+            t.page(D1, RAM + 0xe0_0000 + k * 0x1000, RW);
+            m.mem
+                .write_u64(RAM + 0xe0_0000 + k * 0x1000, 100 + k)
+                .unwrap();
+            spaces.push(t);
+        }
+        for round in 0..2 {
+            for (k, t) in spaces.iter().enumerate() {
+                m.switch(t, 10 + k as u64);
+                assert_eq!(
+                    m.run(0x000, D1, 0),
+                    (Stop::Brk(1), 100 + k as u64),
+                    "{round} {k}"
+                );
+            }
+        }
+        assert!(m.stats().evictions > 0);
+        // VMALLE1.
+        m.switch(&t1, 1);
+        t1.page(D1, RAM + 0x20_3000, RW);
+        m.cpu.flush_all();
+        assert_eq!(m.run(0x000, D1, 0), (Stop::Brk(1), 3));
+    }
+
+    #[test]
+    fn addresses_that_try_to_leave_the_window() {
+        let (mut m, _t1, _t2) = machine();
+        m.mem.write_u64(RAM + 0x20_2ff8, 0x70).unwrap();
+        m.mem.write_u64(RAM + 0x20_0000, 0x10).unwrap();
+        // The last word of the window, then one past it (the guard).
+        assert_eq!(m.run(0x000, TOP + 0xff8, 0), (Stop::Brk(1), 0x70));
+        assert_eq!(m.run(0x010, TOP + 0xff8, 1).0, Stop::Exception);
+        assert_eq!(m.cpu.state.exception_far, 1 << 39);
+        assert_eq!(
+            m.run(0x020, TOP + 0xff8, 0).0,
+            Stop::Exception,
+            "a pair past the end"
+        );
+        // Addresses outside the guest's 39-bit range: the guest's MMU faults
+        // them. A strict window faults them too; the plain one may reach the
+        // same window's page of the low bits (the guest's own memory, never
+        // the host's). Either way the host survives.
+        let strict = crate::fastmem::strict();
+        for va in [
+            1u64 << 39 | D1,
+            1 << 45 | D1,
+            0xffff_ff80_0000_0000 | D1,
+            0x00ff_0000_0000_0000 | D1,
+            u64::MAX - 7,
+            0x8000_0000_0000_0000 | D1,
+        ] {
+            let (stop, x0) = m.run(0x000, va, 0);
+            let tbi = va >> 56 != 0 && va & crate::fastmem::BAD_BITS == 0;
+            if strict || tbi {
+                if tbi {
+                    assert_eq!(
+                        (stop, x0),
+                        (Stop::Brk(1), 0x10),
+                        "{va:#x}: top byte ignored"
+                    );
+                } else {
+                    assert_eq!(stop, Stop::Exception, "{va:#x}");
+                }
+            } else {
+                assert!(
+                    stop == Stop::Exception || x0 == 0x10 || x0 == 0x70,
+                    "{va:#x}: {stop:?} {x0:#x}"
+                );
+            }
+        }
+        // A register index that wraps the address round.
+        let (stop, x0) = m.run(0x090, D1, 0u64.wrapping_sub(D1).wrapping_add(TOP + 0xff8));
+        assert!(stop == Stop::Exception || x0 == 0x70, "{stop:?}");
+        // Past the window's end is its guard: the probes there faulted into
+        // the slow path (a strict window tests the address before).
+        assert!(strict || m.stats().redirects > 0);
     }
 }

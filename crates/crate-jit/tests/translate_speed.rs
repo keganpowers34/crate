@@ -70,6 +70,7 @@ fn translation_speed() {
                     stubs: *cache.stubs(),
                     mpidr: 0,
                     guard_slots: None,
+                    fastmem: false,
                 };
                 if let Some(o) = &mut other {
                     let ctx = Ctx {

@@ -223,6 +223,15 @@ impl VirtMachine {
             initrd.as_ref().map(|i| i.len() as u64),
         )?;
 
+        // The JIT's fastmem (Linux, `CRATE_JIT_FASTMEM=1`) maps guest pages a
+        // second time, from a file.
+        #[cfg(target_os = "linux")]
+        let ram: Arc<dyn RamBlock> = if std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1") {
+            Arc::new(crate_host::ram::MemfdRam::new(config.memory as usize)?)
+        } else {
+            Arc::new(AnonymousRam::new(config.memory as usize)?)
+        };
+        #[cfg(not(target_os = "linux"))]
         let ram: Arc<dyn RamBlock> = Arc::new(AnonymousRam::new(config.memory as usize)?);
         let window = (venus == 1)
             .then(|| HostWindow::new(GPU_WINDOW_BASE, GPU_WINDOW_SIZE))

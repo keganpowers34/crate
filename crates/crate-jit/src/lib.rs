@@ -12,6 +12,7 @@ pub mod backend;
 pub mod cache;
 pub mod decode;
 pub mod emit;
+mod fastmem;
 mod mem;
 pub mod mmu;
 pub mod smp;
