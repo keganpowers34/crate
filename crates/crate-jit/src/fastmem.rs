@@ -215,7 +215,7 @@ const CHECK_NS: u64 = 3_000_000;
 const REST_MIN_NS: u64 = 20_000_000;
 const REST_MAX_NS: u64 = 640_000_000;
 
-/// `CRATE_JIT_FASTMEM_MAX_MAPS=N` (default 5; 0: no limit): the pages a ms
+/// `CRATE_JIT_FASTMEM_MAX_MAPS=N` (default 20; 0: no limit): the pages a ms
 /// an address space may map into its window before it rests (see `tick`).
 pub(crate) fn max_maps() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -223,7 +223,7 @@ pub(crate) fn max_maps() -> u64 {
         std::env::var("CRATE_JIT_FASTMEM_MAX_MAPS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5)
+            .unwrap_or(20)
     })
 }
 
@@ -237,9 +237,10 @@ struct Space {
     /// Runs fastmem code (not resting).
     active: bool,
     /// The run time the current check started at, and the pages mapped
-    /// since.
+    /// and the lookups that left translated code since.
     from: u64,
     maps: u64,
+    misses: u64,
     /// The current rest, and the run time it ends at.
     rest: u64,
     until: u64,
@@ -251,7 +252,24 @@ impl Space {
         self.active = true;
         self.from = self.ns;
         self.maps = 0;
+        self.misses = 0;
     }
+}
+
+/// `CRATE_JIT_FASTMEM_MAX_MISSES=N` (default 50; 0: no gate): an address
+/// space starts (or, after a rest, resumes) running fastmem code only when,
+/// over the last few ms of its run time, its EL0 lookups left translated code
+/// fewer than N times a ms. A program starting or importing runs new code
+/// all the time (every block is new to its jump cache), and touches new
+/// memory as it goes; a loop runs the same blocks.
+pub(crate) fn max_misses() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_MAX_MISSES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50)
+    })
 }
 
 #[derive(Default)]
@@ -288,10 +306,13 @@ pub(crate) struct Fastmem {
     contexts: HashMap<(u16, u64), Space, BuildHasherDefault<FastHasher>>,
     running: Option<(u16, u64)>,
     since: std::time::Instant,
-    /// Pages mapped since the last `account`.
+    /// Pages mapped, and EL0 lookups that left translated code, since the
+    /// last `account`.
     maps_now: u64,
-    /// `max_maps` (0 in tests: no limit).
+    misses_now: u64,
+    /// `max_maps`, `max_misses` (0 in tests: no limit).
     pub max_maps: u64,
+    pub max_misses: u64,
     /// Run time needed (`after_ns`; 0 in tests: at once).
     pub after: u64,
     /// Samples a guest code page (physical page number) needs to be hot
@@ -418,7 +439,9 @@ impl Fastmem {
             running: None,
             since: std::time::Instant::now(),
             maps_now: 0,
+            misses_now: 0,
             max_maps: max_maps(),
+            max_misses: max_misses(),
             after: after_ns(),
             hot_need: hot_samples(),
             samples: HashMap::default(),
@@ -479,9 +502,11 @@ impl Fastmem {
         self.running = key.filter(|_| self.va_ok);
         let promoted = match self.running {
             Some(k) => {
-                let after = self.after;
+                let (after, gate) = (self.after, self.max_misses != 0);
                 let e = self.contexts.entry(k).or_default();
-                if !e.promoted && e.ns >= after {
+                // With the gate on, only `tick` promotes (it needs a
+                // stretch of the space's run time to judge).
+                if !gate && !e.promoted && e.ns >= after {
                     e.promote();
                     self.stats.promotions += 1;
                 }
@@ -499,10 +524,12 @@ impl Fastmem {
         let ns = now.duration_since(self.since).as_nanos() as u64;
         self.since = now;
         let maps = std::mem::take(&mut self.maps_now);
+        let misses = std::mem::take(&mut self.misses_now);
         if let Some(k) = self.running {
             if let Some(e) = self.contexts.get_mut(&k) {
                 e.ns = e.ns.saturating_add(ns);
                 e.maps += maps;
+                e.misses += misses;
             }
         }
     }
@@ -530,42 +557,57 @@ impl Fastmem {
     pub fn tick(&mut self, fm_base: &mut u64) -> Option<(u16, u64)> {
         let k = self.running?;
         self.account();
-        let (after, max, check) = (self.after, self.max_maps, CHECK_NS);
+        let (after, max, misses, check) = (self.after, self.max_maps, self.max_misses, CHECK_NS);
         let e = self.contexts.get_mut(&k)?;
-        if !e.promoted {
-            if e.ns < after {
-                return None;
-            }
-            *fm_base = self.switch(Some(k));
-            return Some(k);
-        }
-        if e.active {
-            let span = e.ns.saturating_sub(e.from);
-            if max == 0 || span < check {
-                return None;
-            }
-            // Over the last few ms of its own run time.
-            let over = e.maps * 1_000_000 > max * span;
+        let span = e.ns.saturating_sub(e.from);
+        // Over the last few ms of its own run time: few lookups that left
+        // translated code (a jump-cache miss is code this address space has
+        // not run yet, or has not run for long), and few pages mapped.
+        let calm = |e: &Space| misses == 0 || e.misses * 1_000_000 <= misses * span;
+        let restart = |e: &mut Space| {
             e.from = e.ns;
             e.maps = 0;
-            if !over {
-                e.rest = (e.rest / 2).max(REST_MIN_NS);
+            e.misses = 0;
+        };
+        if !e.promoted || !e.active {
+            if e.ns < after.max(e.until) || (misses != 0 && span < check) {
                 return None;
             }
-            e.active = false;
-            e.rest = (e.rest * 2).clamp(REST_MIN_NS, REST_MAX_NS);
-            e.until = e.ns + e.rest;
-            self.stats.rests += 1;
+            let go = calm(e);
+            restart(e);
+            if !go {
+                return None;
+            }
+            if !e.promoted {
+                e.promote();
+                self.stats.promotions += 1;
+                *fm_base = self.select(Some(k));
+            } else {
+                e.active = true;
+                self.stats.wakes += 1;
+            }
             return Some(k);
         }
-        if e.ns < e.until {
+        if max == 0 || span < check {
             return None;
         }
-        e.active = true;
-        e.from = e.ns;
-        e.maps = 0;
-        self.stats.wakes += 1;
+        let over = e.maps * 1_000_000 > max * span;
+        restart(e);
+        if !over {
+            e.rest = (e.rest / 2).max(REST_MIN_NS);
+            return None;
+        }
+        e.active = false;
+        e.rest = (e.rest * 2).clamp(REST_MIN_NS, REST_MAX_NS);
+        e.until = e.ns + e.rest;
+        self.stats.rests += 1;
         Some(k)
+    }
+
+    /// A lookup of EL0 code left translated code (the dispatcher's, or a
+    /// jump-cache miss's): counted for the running address space.
+    pub fn note_miss(&mut self) {
+        self.misses_now += 1;
     }
 
     /// Forgets every address space's run time (VMALLE1: ASIDs may be reused

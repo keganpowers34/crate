@@ -962,6 +962,11 @@ impl Cpu {
             },
         };
         ctx.fastmem = self.fm_code(el, pa);
+        if el == 0 {
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.note_miss();
+            }
+        }
         // Fastmem translations are blocks of their own (mode bit 3): address
         // spaces not promoted to fastmem keep running the others, and so do
         // promoted ones in code that is not hot (`Fastmem::hot`).
@@ -1132,6 +1137,11 @@ impl Cpu {
             },
         };
         let fastmem = self.fm_code(el, pa);
+        if el == 0 {
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.note_miss();
+            }
+        }
         let mode = el | (fastmem as u32) << 3;
         let Some(entry) = cache.lookup(&BlockKey { pa, mode }) else {
             return 0;
@@ -4987,6 +4997,7 @@ mod fastmem_tests {
         fm.after = 0;
         fm.hot_need = 0;
         fm.max_maps = 0;
+        fm.max_misses = 0;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0
