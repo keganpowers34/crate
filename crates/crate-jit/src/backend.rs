@@ -757,7 +757,7 @@ impl Cpu {
             fm,
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
-            cpu.state.fm_base = fm.select(None);
+            cpu.state.fm_base = fm.switch(None);
         }
         cpu.state.epilogue = epilogue_addr();
         let ptr: *mut Cpu = &mut *cpu;
@@ -938,7 +938,7 @@ impl Cpu {
             stubs: *cache.stubs(),
             mpidr: self.mpidr,
             guard_slots: None,
-            fastmem: el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok),
+            fastmem: el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok && f.promoted()),
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -957,9 +957,11 @@ impl Cpu {
                 Err(f) => return self.fetch_fault(cache, pc, f.fsc, ctx),
             },
         };
+        // Fastmem translations are blocks of their own (mode bit 3): address
+        // spaces not promoted to fastmem keep running the others.
         let key = BlockKey {
             pa,
-            mode: el | (debug as u32) << 2,
+            mode: el | (debug as u32) << 2 | (ctx.fastmem as u32) << 3,
         };
         let entry = match cache.lookup(&key) {
             Some(e) => e,
@@ -1117,7 +1119,9 @@ impl Cpu {
                 Err(_) => return 0,
             },
         };
-        let Some(entry) = cache.lookup(&BlockKey { pa, mode: el }) else {
+        let fastmem = el == 0 && self.fm.as_ref().is_some_and(|f| f.va_ok && f.promoted());
+        let mode = el | (fastmem as u32) << 3;
+        let Some(entry) = cache.lookup(&BlockKey { pa, mode }) else {
             return 0;
         };
         let el_i = el.min(1) as usize;
@@ -1202,6 +1206,27 @@ impl Cpu {
             if let Ok(t) = mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) {
                 let fm = self.fm.as_deref_mut().unwrap();
                 mapped = !t.global && fm.map(va, t.pa, t.writable, t.size_shift);
+            }
+        }
+        let n = crate::fastmem::around();
+        if let (true, Some(va)) = (mapped && n > 1, va) {
+            // Its neighbours the guest's tables already allow, while the
+            // walk of their table is fresh.
+            let regs = self.state.mmu;
+            let first = va & !(n * 4096 - 1);
+            for v in (first..first + n * 4096).step_by(4096) {
+                if v == va & !0xfff || self.fm.as_deref().unwrap().has(v) {
+                    continue;
+                }
+                let Ok(t) =
+                    mmu::translate_cached(&self.mem, &regs, 0, v, Access::Read, &mut self.walk)
+                else {
+                    continue;
+                };
+                let fm = self.fm.as_deref_mut().unwrap();
+                if !t.global && fm.map(v, t.pa, t.writable, t.size_shift) {
+                    fm.stats.around_maps += 1;
+                }
             }
         }
         let fm = self.fm.as_deref_mut().unwrap();
@@ -1313,6 +1338,7 @@ impl Cpu {
         }
         if let Some(fm) = self.fm.as_deref_mut() {
             fm.invalidate_all();
+            fm.forget_contexts();
         }
         self.fetch.clear();
         self.walk.clear();
@@ -1385,7 +1411,7 @@ impl Cpu {
             // range is at most the window's (T0SZ >= 64 - WIN_BITS).
             let t0sz = (self.state.mmu.tcr_el1 & 0x3f) as u32;
             fm.va_ok = t0sz >= 64 - crate::fastmem::WIN_BITS;
-            self.state.fm_base = fm.select(on.then_some(key));
+            self.state.fm_base = fm.switch(on.then_some(key));
         }
     }
 
@@ -1673,6 +1699,16 @@ impl Cpu {
             }
             if kicked {
                 chain = None;
+                // An address space that has run long enough gets its window
+                // and fastmem code: its jump-cache entries go, so the next
+                // lookups find (or make) the fastmem blocks.
+                let promoted = self
+                    .fm
+                    .as_deref_mut()
+                    .and_then(|fm| fm.tick(&mut self.state.fm_base));
+                if let Some((asid, _)) = promoted {
+                    self.retire_contexts(Some(asid));
+                }
                 self.apply_remote(cache);
                 self.service_timer(board);
                 self.dump_if_requested();
@@ -4698,7 +4734,8 @@ mod fastmem_tests {
         t2.page(D1, RAM + 0x30_0000, RW);
         let mut cpu = Cpu::new(mem.clone());
         cpu.fm = crate::fastmem::Fastmem::create(&mem);
-        assert!(cpu.fm.is_some());
+        // Every address space at once.
+        cpu.fm.as_deref_mut().unwrap().after = 0;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0

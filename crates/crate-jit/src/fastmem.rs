@@ -93,6 +93,37 @@ pub(crate) fn x18() -> bool {
     })
 }
 
+/// `CRATE_JIT_FASTMEM_AROUND=N` (a power of two, default 16; 0 or 1: off):
+/// a fault that maps a page also maps the other pages of its aligned group
+/// of N that the guest's tables let EL0 read now, saving their own faults.
+pub(crate) fn around() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_AROUND")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(16)
+            .next_power_of_two()
+            .min(512)
+    })
+}
+
+/// `CRATE_JIT_FASTMEM_AFTER_MS=N` (default 20): an address space runs code
+/// translated with fastmem only once it has run N ms of host time. Before,
+/// it runs the software-TLB translation and has no window, so a short-lived
+/// process (a fork, an exec of a small tool) never pays for mapping pages:
+/// a page costs a fault (~1.4 us), a map (~2.5 us) and its share of the
+/// window's clearing (~3.5 us) where the software TLB fills it in ~0.15 us.
+pub(crate) fn after_ns() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_AFTER_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(20_000_000, |ms| (ms * 1e6) as u64)
+    })
+}
+
 /// Host pages mapped into windows, over every CPU, and the most there may be
 /// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -120,6 +151,8 @@ pub(crate) struct FmStats {
     /// slow path, pages mapped by a slow-path fill.
     pub faults: u64,
     pub fault_maps: u64,
+    /// Pages mapped around a fault's (`around`).
+    pub around_maps: u64,
     pub redirects: u64,
     pub fill_maps: u64,
     /// Pages unmapped by TLBIs, windows emptied, windows taken from another
@@ -128,6 +161,8 @@ pub(crate) struct FmStats {
     pub clears: u64,
     pub evictions: u64,
     pub selects: u64,
+    /// Address spaces that ran long enough to get a window.
+    pub promotions: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -161,6 +196,13 @@ pub(crate) struct Fastmem {
     /// The last fault the handler mapped a page for, so one that repeats
     /// (the mapping did not help) goes to the slow path.
     pub last_fault: (u64, u64),
+    /// Host run time per address space (`after_ns`), and whether it has
+    /// been promoted to fastmem code; the running one and since when.
+    contexts: HashMap<(u16, u64), (u64, bool), BuildHasherDefault<FastHasher>>,
+    running: Option<(u16, u64)>,
+    since: std::time::Instant,
+    /// Run time needed (`after_ns`; 0 in tests: at once).
+    pub after: u64,
 }
 
 // SAFETY: the reservation is this value's own; a Cpu moves between threads
@@ -248,6 +290,10 @@ impl Fastmem {
             va_ok: false,
             stats: FmStats::default(),
             last_fault: (0, 0),
+            contexts: HashMap::default(),
+            running: None,
+            since: std::time::Instant::now(),
+            after: after_ns(),
         }))
     }
 
@@ -255,9 +301,76 @@ impl Fastmem {
         self.base + i as u64 * STRIDE
     }
 
+    /// The address space `key` runs from now (`None`: the MMU is off): the
+    /// base translated code uses, a window if it is promoted, else the dead
+    /// one.
+    pub fn switch(&mut self, key: Option<(u16, u64)>) -> u64 {
+        self.account();
+        if self.contexts.len() > 4096 {
+            // Many short-lived ones since the last VMALLE1: keep the
+            // promoted.
+            self.contexts.retain(|_, e| e.1);
+        }
+        self.running = key.filter(|_| self.va_ok);
+        let promoted = match self.running {
+            Some(k) => {
+                let after = self.after;
+                let e = self.contexts.entry(k).or_insert((0, false));
+                if !e.1 && e.0 >= after {
+                    e.1 = true;
+                    self.stats.promotions += 1;
+                }
+                e.1
+            }
+            None => false,
+        };
+        self.select(if promoted { self.running } else { None })
+    }
+
+    /// Adds the time since the last switch to the running address space.
+    fn account(&mut self) {
+        let now = std::time::Instant::now();
+        let ns = now.duration_since(self.since).as_nanos() as u64;
+        self.since = now;
+        if let Some(k) = self.running {
+            if let Some(e) = self.contexts.get_mut(&k) {
+                e.0 = e.0.saturating_add(ns);
+            }
+        }
+    }
+
+    /// Whether the running address space runs fastmem code.
+    pub fn promoted(&self) -> bool {
+        self.running
+            .and_then(|k| self.contexts.get(&k))
+            .is_some_and(|e| e.1)
+    }
+
+    /// From the dispatcher, now and then: the running address space if it
+    /// has just run long enough to be promoted (its new base is then in
+    /// `fm_base`, and the caller makes its jump-cache entries go).
+    pub fn tick(&mut self, fm_base: &mut u64) -> Option<(u16, u64)> {
+        let k = self.running?;
+        if self.promoted() {
+            return None;
+        }
+        self.account();
+        if self.contexts.get(&k).is_some_and(|e| e.0 >= self.after) {
+            *fm_base = self.switch(Some(k));
+            return Some(k);
+        }
+        None
+    }
+
+    /// Forgets every address space's run time (VMALLE1: ASIDs may be reused
+    /// for other address spaces from now on).
+    pub fn forget_contexts(&mut self) {
+        self.contexts.clear();
+    }
+
     /// The base translated code uses while the address space `key` runs
     /// (`None`: no window serves, the MMU is off).
-    pub fn select(&mut self, key: Option<(u16, u64)>) -> u64 {
+    fn select(&mut self, key: Option<(u16, u64)>) -> u64 {
         self.stats.selects += 1;
         let Some(key) = key.filter(|_| self.va_ok) else {
             self.current = self.nwin;
@@ -344,7 +457,9 @@ impl Fastmem {
                 at as *mut libc::c_void,
                 PAGE as usize,
                 prot,
-                libc::MAP_SHARED | libc::MAP_FIXED,
+                // Populated: the access that wanted it does not take a host
+                // fault of its own after the mapping.
+                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
                 fd,
                 (foff + (pa - gbase)) as libc::off_t,
             )
@@ -447,6 +562,11 @@ impl Fastmem {
         w.pages.clear();
         w.blocks.clear();
         w.block_shifts = 0;
+    }
+
+    /// Whether the running window has the page at `va`.
+    pub fn has(&self, va: u64) -> bool {
+        self.current < self.nwin && self.wins[self.current].pages.contains_key(&(va >> 12))
     }
 
     /// Pages mapped in this CPU's windows.
