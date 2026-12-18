@@ -1,4 +1,4 @@
-# fastmem: EL0 guest accesses checked by the host MMU (kegan-fastmem2)
+# fastmem: EL0 guest accesses checked by the host MMU (kegan-fastmem2, kegan-fastmem3)
 
 `kegan-fastmem2` is based on `kegan9-wip` (3c6816b). It carries the prototype from `kegan-fastmem` (f1745c8..cdfc4c4,
 ported) plus the hardening below. Fastmem is off by default; `CRATE_JIT_FASTMEM=1` turns it on (Linux only). It needs a
@@ -6,6 +6,54 @@ guest kernel with 39-bit user VAs (`CONFIG_ARM64_VA_BITS_39`: `vmlinuz-va39` in 
 With the stock 48/52-bit kernel it stays inert (`va_ok`): safe, no gain. iOS port plan: [FASTMEM-IOS.md](FASTMEM-IOS.md).
 CI support (the `kernel`, `shmem_thp` and custom-initrd inputs, `out=` capture, `ci/fmbench.c`) lives on
 `kegan-fastmem-ci`.
+
+## kegan-fastmem3: launches no longer pay for fastmem
+
+`kegan-fastmem3` (from kegan-fastmem2 86215c0) fixes the launch regression below by deciding, per address space and
+from its behaviour, *when* it runs fastmem code. Full numbers: `bench/fastmem/RESULTS3.md` (rico).
+
+**What the launch cost was** (measured, not assumed; runs 50237207749, 50240064205, 50241916318):
+- promoted but never running fastmem code (`_HOT=1e6`) = never promoted = kegan9-wip. The bookkeeping (windows,
+  switches, TLBI fan-out) is free; the cost is fastmem *code* running in a phase that touches new memory and new code:
+  window faults, maps and unmaps (~7 µs a page over its life against 0.15 µs for a software-TLB fill), plus the second
+  translation of every block it runs;
+- python's import and start-up run new code continuously (every block is new to the process's jump cache), gzip's and
+  python's compute loops do not.
+
+**The design (792a201):**
+1. A process gets its window after 20 ms (`_AFTER_MS`) as before, but runs fastmem code only once a check of 8 ms of
+   its own run time (`_CHECK_MS`, at the timer kicks) found fewer than 50 EL0 lookups a ms leaving translated code
+   (`_MAX_MISSES`: dispatcher block lookups and jump-cache misses). Start-up, imports, a shell spawning tools never
+   pass; a loop passes in one check.
+2. While it runs fastmem code, it *rests* (back to software-TLB code; doubling rests from 20 ms, `_REST_MS`) whenever it
+   maps more than 20 pages a ms into its window (`_MAX_MAPS`), and resumes only through the same miss check.
+3. Every switch of kind retires the space's jump-cache contexts, so its lookups find the other kind's blocks. (Keeping
+   them at a rest was tried, 22eaeb4: the space kept running fastmem code and mapping pages, pyimp2 +45%; reverted.)
+4. A chain within a page (unguarded, shared by every process) is never patched from a block of one kind into a block
+   of the other (`CodeCache::is_fm_code`), so a process never ends up in the other kind's code through a shared chain.
+5. With software-TLB code running, a TLB fill no longer maps the page into the window (13k maps + 6k unmaps per pyimp2
+   boot for code that never looks there).
+
+**Tried and not kept as default:**
+- *Lazy per-page fastmem code* (`_HOT=N`, 91b8377): fastmem translations only for guest code pages a timer kick found N
+  times. It removes the retranslation (pyimp2 boot 88k blocks instead of 98k) and keeps gz's gain, but kicks (~4 ms)
+  are far too coarse for python's flat interpreter profile: py per repeat lost all of its gain. Kept as a knob.
+- *Rest on map rate alone* (aeebd19): launches still +10%, and below 20 pages/ms it also stops python's compute loop.
+- Fault-around 1/4/16 and the rest length 80 ms: no difference with the gate.
+
+**Numbers (native arm64 runner, va39 kernel for both, medians; guest s has 10 ms resolution):** full table in
+`bench/fastmem/RESULTS3.md`. 1 vCPU (run 50251862966, n=7, and 50249511817/50249515547, n=5):
+- python start/import and sqlite: guest s pystart1 0.16 / 0.17, pystart2 0.21 / 0.21, pyimp1 0.34 / 0.35, pyimp2
+  0.52 / 0.52, sql1 0.07 / 0.08 (kegan9-wip / fastmem3; every range overlaps); CPU minus boot −2..+7%. With a warm
+  pcache: 0.15/0.16, 0.19/0.20, 0.30/0.31, 0.48/0.47, 0.05/0.05. (kegan-fastmem2: pyimp2 0.48 → 0.60.)
+- fork1000 / exec300 / pipe5000 / spawn: guest s 0.13/0.14, 0.17/0.17, 0.06/0.07, 0.16/0.16; CPU minus boot +2..4%
+  (pipe +9 ms, inside the boot noise).
+- compute per repeat: gz 0.50 → 0.28 s (**1.79x**), py 0.36 → 0.25 s (**1.44x**): all of kegan-fastmem2's gain.
+- 4 vCPUs (50250720380, 50250725473, 50250730285): launches equal in guest time (pystart1 0.08/0.09, sql1 0.03/0.04,
+  the rest equal); gz per repeat 1.73x, py 1.29x.
+- Boot is still +40–50 ms on this runner (memfd RAM without shmem THP; unchanged, Linux-only).
+
+**Safety:** unchanged in substance; point 5 of the safety argument below covers the mixing of kinds.
 
 ## Commits on top of kegan9-wip
 
@@ -200,6 +248,17 @@ twice as much.
      `fmstress switch` and `threads` at 4 vCPUs.
    - A PTE changed without a TLBI may stay mapped, as a TLB may hold it, and it is still guest RAM.
    - Balloon and discard punch holes in the memfd, so windows read zeros there.
+5. **Which code runs (kegan-fastmem3) is a speed choice only.** The activity gate (promotion, rests, wakes), the lazy
+   hot-page mode and the chain-kind rule decide whether a lookup returns a block's fastmem or its software-TLB
+   translation. Neither choice can break 1–4:
+   - a software-TLB block never touches a window;
+   - a fastmem block is correct in any address space: where `W` is the dead window (not promoted) every access faults
+     and the handler sends it to its slow path (3); where `W` is a resting space's window, that window is still kept
+     exactly as in 4 (a rest changes only which blocks lookups return; TLBIs, switches and remote operations still
+     reach the window), so its pages are as current as a TLB's;
+   - `fm_base`/X18 is still written only by Rust, to this CPU's windows or the dead one.
+   So mixing kinds in one address space (fastmem blocks reached through stale return addresses or chains after a
+   rest, software-TLB blocks after a promotion) costs speed at worst, never isolation.
 
 ## Knobs
 
@@ -207,18 +266,26 @@ twice as much.
 |---|---|
 | `CRATE_JIT_FASTMEM=1` | on (Linux) |
 | `_AFTER_MS` | per-address-space promotion threshold, default 20 |
+| `_MAX_MISSES` | (fastmem3) promote or wake only while EL0 lookups leave translated code < N/ms over the last check, default 50; 0: no gate |
+| `_MAX_MAPS` | (fastmem3) rest while the space maps > N pages/ms into its window, default 20; 0: never rest |
+| `_CHECK_MS` | (fastmem3) length of a check (the space's own run time), default 8 |
+| `_REST_MS` | (fastmem3) first rest, doubling per rest up to 32x, halving per good check, default 20 |
+| `_HOT` | (fastmem3) lazy mode: fastmem code only in guest code pages a timer kick found N times; default 0 (off) |
 | `_AROUND` | fault-around pages, default 16 |
 | `_WINDOWS` | windows per CPU, default 8 |
 | `_PAGES` | mapped-page budget |
 | `_X18=1` | window base in X18 (Linux only) |
 | `_MASK=1` | the old aliasing mask; measurements only |
+| `CRATE_JIT_STATS=1` | (fastmem3) also prints rests/wakes and ms in the fault handler, maps and unmaps |
 | `CRATE_RAM_THP=0` | no THP request for the memfd RAM |
 | `CRATE_RAM_PWRITE=1` | load images with `pwrite` even with THP |
 
 ## Remaining blockers before shipping
 
-0. **The launch regression** (above): python start/import 15–25% slower. That is a user-visible regression for app
-   launches, against 1.4–1.7x faster long compute. Lazy fastmem translation is the proposed fix.
+0. **The launch regression: fixed on kegan-fastmem3** (the activity gate at the top of this file); python
+   start/import 15–25% slower on kegan-fastmem2, equal within noise on kegan-fastmem3, compute gain kept. The gate's
+   thresholds (50 misses/ms, 20 maps/ms, 8 ms checks) were tuned on Linux costs; on iOS, Mach VM costs per page
+   differ, so they need a device check.
 1. **The iOS port**, per [FASTMEM-IOS.md](FASTMEM-IOS.md): Mach memory entries, thread exception ports under the
    debugger, 16 KiB pages, and a VA budget measured on the iPad. Then a device A/B.
 2. **A guest kernel** with user VA ≤ the window: VA_BITS_39 here, and VA_BITS_36 with 16 KiB pages, or a
