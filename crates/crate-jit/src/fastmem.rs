@@ -135,38 +135,6 @@ pub(crate) fn after_ns() -> u64 {
     })
 }
 
-/// `CRATE_JIT_FASTMEM_MAX_FILLS=N` (fills per ms, default 40; 0: no test):
-/// an address space that has run `after_ns` is promoted only once it also
-/// fills the software TLB at EL0 less often than this, measured over its
-/// last 5 ms of run time or more. A process still touching new pages at a
-/// high rate (starting up, importing, mapping libraries) would pay a window
-/// fault and map (about 4 us, and an unmap later) per page where a fill
-/// costs 0.15 us; it is promoted when it settles.
-pub(crate) fn max_fill_rate() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("CRATE_JIT_FASTMEM_MAX_FILLS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(40)
-    })
-}
-
-/// An address space's run time and promotion (`Fastmem::contexts`).
-#[derive(Default, Clone, Copy)]
-struct Run {
-    ns: u64,
-    promoted: bool,
-    /// EL0 software-TLB fills while it ran.
-    fills: u64,
-    /// Run time and fills when its fill rate was last looked at.
-    mark_ns: u64,
-    mark_fills: u64,
-}
-
-/// The shortest stretch of run time a fill rate is taken over.
-const RATE_NS: u64 = 5_000_000;
-
 /// Host pages mapped into windows, over every CPU, and the most there may be
 /// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -246,12 +214,7 @@ pub(crate) struct Fastmem {
     pub last_fault: (u64, u64),
     /// Host run time per address space (`after_ns`), and whether it has
     /// been promoted to fastmem code; the running one and since when.
-    contexts: HashMap<(u16, u64), Run, BuildHasherDefault<FastHasher>>,
-    /// Software-TLB fills at EL0 since the last `account` (`note_fill`).
-    fills: u64,
-    /// Promotion also needs the fill rate under this (fills per ms of run
-    /// time over the last stretch; `max_fill_rate`), 0: no such test.
-    pub max_rate: u64,
+    contexts: HashMap<(u16, u64), (u64, bool), BuildHasherDefault<FastHasher>>,
     running: Option<(u16, u64)>,
     since: std::time::Instant,
     /// Run time needed (`after_ns`; 0 in tests: at once).
@@ -344,8 +307,6 @@ impl Fastmem {
             stats: FmStats::default(),
             last_fault: (0, 0),
             contexts: HashMap::default(),
-            fills: 0,
-            max_rate: max_fill_rate(),
             running: None,
             since: std::time::Instant::now(),
             after: after_ns(),
@@ -364,51 +325,22 @@ impl Fastmem {
         if self.contexts.len() > 4096 {
             // Many short-lived ones since the last VMALLE1: keep the
             // promoted.
-            self.contexts.retain(|_, e| e.promoted);
+            self.contexts.retain(|_, e| e.1);
         }
         self.running = key.filter(|_| self.va_ok);
         let promoted = match self.running {
             Some(k) => {
-                let (after, max_rate) = (self.after, self.max_rate);
-                let e = self.contexts.entry(k).or_default();
-                if !e.promoted && Self::ready(e, after, max_rate) {
-                    e.promoted = true;
+                let after = self.after;
+                let e = self.contexts.entry(k).or_insert((0, false));
+                if !e.1 && e.0 >= after {
+                    e.1 = true;
                     self.stats.promotions += 1;
                 }
-                e.promoted
+                e.1
             }
             None => false,
         };
         self.select(if promoted { self.running } else { None })
-    }
-
-    /// Whether an address space that is not promoted should be: it has run
-    /// `after` ns, and (with `max_rate`) its fill rate over the stretch
-    /// since its mark is low. A stretch of at least `RATE_NS` with a high
-    /// rate moves the mark, so the next look is at what follows.
-    fn ready(e: &mut Run, after: u64, max_rate: u64) -> bool {
-        if e.ns < after {
-            return false;
-        }
-        if max_rate == 0 {
-            return true;
-        }
-        let ns = e.ns - e.mark_ns;
-        if ns < RATE_NS {
-            return false;
-        }
-        let fills = e.fills - e.mark_fills;
-        if fills.saturating_mul(1_000_000) <= max_rate.saturating_mul(ns) {
-            return true;
-        }
-        e.mark_ns = e.ns;
-        e.mark_fills = e.fills;
-        false
-    }
-
-    /// An EL0 software-TLB fill of the running address space.
-    pub fn note_fill(&mut self) {
-        self.fills += 1;
     }
 
     /// Adds the time since the last switch to the running address space.
@@ -416,11 +348,9 @@ impl Fastmem {
         let now = std::time::Instant::now();
         let ns = now.duration_since(self.since).as_nanos() as u64;
         self.since = now;
-        let fills = std::mem::take(&mut self.fills);
         if let Some(k) = self.running {
             if let Some(e) = self.contexts.get_mut(&k) {
-                e.ns = e.ns.saturating_add(ns);
-                e.fills += fills;
+                e.0 = e.0.saturating_add(ns);
             }
         }
     }
@@ -429,7 +359,7 @@ impl Fastmem {
     pub fn promoted(&self) -> bool {
         self.running
             .and_then(|k| self.contexts.get(&k))
-            .is_some_and(|e| e.promoted)
+            .is_some_and(|e| e.1)
     }
 
     /// From the dispatcher, now and then: the running address space if it
@@ -441,12 +371,7 @@ impl Fastmem {
             return None;
         }
         self.account();
-        let (after, max_rate) = (self.after, self.max_rate);
-        if self
-            .contexts
-            .get_mut(&k)
-            .is_some_and(|e| Self::ready(e, after, max_rate))
-        {
+        if self.contexts.get(&k).is_some_and(|e| e.0 >= self.after) {
             *fm_base = self.switch(Some(k));
             return Some(k);
         }

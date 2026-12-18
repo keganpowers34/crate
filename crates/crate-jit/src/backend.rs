@@ -4929,7 +4929,6 @@ mod fastmem_tests {
         cpu.fm = crate::fastmem::Fastmem::create(&mem);
         // Every address space at once.
         cpu.fm.as_deref_mut().unwrap().after = 0;
-        cpu.fm.as_deref_mut().unwrap().max_rate = 0;
         cpu.state.mmu = MmuRegs {
             sctlr_el1: 1 | 1 << 14, // the MMU, DC ZVA at EL0
             tcr_el1: 25 | 1 << 37,  // T0SZ 25, TG0 4 KiB, TBI0, ASIDs in TTBR0
