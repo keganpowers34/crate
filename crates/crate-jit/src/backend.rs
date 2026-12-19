@@ -714,6 +714,12 @@ pub struct Cpu {
     trace: Trace,
     /// Fastmem windows (`CRATE_JIT_FASTMEM=1`, see `fastmem`).
     pub(crate) fm: Option<Box<crate::fastmem::Fastmem>>,
+    /// Guest code pages whose EL1 code the fault handler found taking the
+    /// slow path through kernel-window faults, to demote (translate without
+    /// the kernel window) at the next dispatcher visit; and redirects so far
+    /// per code page.
+    fm_demote: Vec<u64>,
+    fm_redirects: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
 }
 
 // SAFETY: a Cpu is driven by one thread at a time; the board and machine it
@@ -758,6 +764,8 @@ impl Cpu {
             dumped: 0,
             trace: Trace::from_env(),
             fm,
+            fm_demote: Vec::new(),
+            fm_redirects: HashMap::default(),
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
@@ -933,6 +941,12 @@ impl Cpu {
     /// wrote meanwhile is then made visible to instruction fetch, at once,
     /// for the translated code to run next.
     fn next_block(&mut self, cache: &mut CodeCache, chain: Option<(u64, u64)>) -> (u64, bool) {
+        let chain = if self.fm_demote.is_empty() {
+            chain
+        } else {
+            self.fm_take_demotions(cache);
+            None
+        };
         let next = self.find_block(cache, chain);
         self.forget_chains(cache);
         cache.sync();
@@ -971,7 +985,7 @@ impl Cpu {
             },
         };
         ctx.fastmem = self.fm_code(el, pa);
-        ctx.fastmem_el1 = el == 1 && self.fm_el1();
+        ctx.fastmem_el1 = el == 1 && self.fm_el1() && !crate::fastmem::demoted(pa);
         if el == 0 {
             if let Some(fm) = self.fm.as_deref_mut() {
                 fm.note_miss();
@@ -1155,7 +1169,7 @@ impl Cpu {
                 fm.note_miss();
             }
         }
-        let fm1 = el == 1 && self.fm_el1();
+        let fm1 = el == 1 && self.fm_el1() && !crate::fastmem::demoted(pa);
         let mode = el | (fastmem as u32) << 3 | (fm1 as u32) << 4;
         let Some(entry) = cache.lookup(&BlockKey { pa, mode }) else {
             return 0;
@@ -1224,9 +1238,9 @@ impl Cpu {
             return None;
         }
         // SAFETY: set while translated code runs, which is where we are.
-        let slow = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
+        let (slow, code_pa) = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
         if let Some(kva) = fm.kva_of(addr) {
-            return Some(self.fm_kernel_fault(pc, addr, kva, slow));
+            return Some(self.fm_kernel_fault(pc, addr, kva, slow, code_pa));
         }
         let va = fm.va_of(addr);
         let h = fm.hpage();
@@ -1339,7 +1353,12 @@ impl Cpu {
     /// `pc` to run the access again; else `slow`, which does the access
     /// through the checked path (device memory, a fault for the guest, a
     /// repeat).
-    fn fm_kernel_fault(&mut self, pc: u64, addr: u64, va: u64, slow: u64) -> u64 {
+    ///
+    /// Code that keeps coming here only to be sent to its slow path (device
+    /// memory, pages the guest keeps remapping, accesses it expects to
+    /// fault) is demoted: its guest code page (`code_pa`) is translated
+    /// without the kernel window from the next dispatcher visit on.
+    fn fm_kernel_fault(&mut self, pc: u64, addr: u64, va: u64, slow: u64, code_pa: u64) -> u64 {
         let repeat = self.fm.as_deref().unwrap().last_fault == (pc, addr);
         let debug = self.debug_active();
         let mut mapped = false;
@@ -1366,8 +1385,37 @@ impl Cpu {
             if not_ram {
                 fm.stats.knot_ram += 1;
             }
+            let churny = fm.kernel_churny(va);
             fm.last_fault = (0, 0);
+            if self.fm_redirects.len() > 4096 {
+                self.fm_redirects.clear();
+            }
+            let n = self.fm_redirects.entry(code_pa).or_insert(0);
+            *n += 1;
+            if (not_ram || churny || *n >= 4) && !self.fm_demote.contains(&code_pa) {
+                self.fm_demote.push(code_pa);
+                // To the dispatcher soon, which demotes it.
+                self.state.kick();
+            }
             slow
+        }
+    }
+
+    /// Demotes the code pages `fm_kernel_fault` collected: their EL1 code is
+    /// translated without the kernel window from now on, and the code of
+    /// each is dropped here and on every CPU (as for the guest's IC IVAU),
+    /// so nothing runs its kernel-window blocks any more.
+    fn fm_take_demotions(&mut self, cache: &mut CodeCache) {
+        for pa in std::mem::take(&mut self.fm_demote) {
+            if crate::fastmem::demoted(pa) {
+                continue;
+            }
+            crate::fastmem::demote(pa);
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.stats.kdemoted += 1;
+            }
+            self.fm_redirects.remove(&pa);
+            self.maintain(Remote::CodePage(pa), true, cache);
         }
     }
 
@@ -1383,7 +1431,7 @@ impl Cpu {
             return (false, false);
         };
         let ps = t.page_shift;
-        if !t.global || (1u64 << ps) < h || mmu::tagged(va) {
+        if !t.global || (1u64 << ps) < h || mmu::tagged(va) || self.fm.as_deref().unwrap().kernel_churny(va) {
             return (false, false);
         }
         let page = 1u64 << ps;
@@ -1407,7 +1455,7 @@ impl Cpu {
                 pages.push((v, fpa, wr, block));
             } else if fm.kernel_has(v).is_none() {
                 if let Ok(n) = mmu::translate_cached(&self.mem, &regs, 1, v, Access::Read, &mut self.walk) {
-                    if n.global && n.page_shift == ps && !mmu::tagged(v) {
+                    if n.global && n.page_shift == ps && !mmu::tagged(v) && !fm.kernel_churny(v) {
                         let npa = n.pa >> ps << ps;
                         if fm.is_ram(npa, page) {
                             pages.push((v, npa, n.writable, (n.size_shift > ps).then_some(n.size_shift)));
@@ -5254,10 +5302,16 @@ mod fastmem_tests {
     /// 25, 4 KiB): the code page at KCODE, K1 read/write, KRO read-only,
     /// KNG not global, KDEV outside RAM, KLOW below the window, KTOP the
     /// top page, KBLK a 2 MiB block.
-    fn kmachine() -> (Machine, Tables, Tables) {
+    fn kmachine(slot: u64) -> (Machine, Tables, Tables) {
         let (mut m, t1, _t2) = machine();
         let mut k = Tables::new(&m.mem, RAM + 0xc_0000);
-        let code_pa = RAM + 0x10_0000;
+        // A copy of the code page of the test's own (demotions are by
+        // physical page, for every machine of the process).
+        let code_pa = RAM + 0xd0_0000 + slot * 0x1000;
+        for i in (0..0x1000).step_by(4) {
+            let w = m.mem.read_u32(RAM + 0x10_0000 + i).unwrap();
+            m.mem.write_u32(code_pa + i, w).unwrap();
+        }
         k.kpage(KCODE, code_pa, KR);
         k.kpage(K1, RAM + 0x70_0000, KW);
         k.kpage(KRO, RAM + 0x70_1000, KR);
@@ -5288,7 +5342,7 @@ mod fastmem_tests {
 
     #[test]
     fn el1_loads_and_stores_go_through_the_kernel_window() {
-        let (mut m, _t1, _k) = kmachine();
+        let (mut m, _t1, _k) = kmachine(0);
         let pa = RAM + 0x70_0000;
         m.mem.write_u64(pa, 0x1111).unwrap();
         m.mem.write_u64(pa + 0x10, 5).unwrap();
@@ -5329,7 +5383,7 @@ mod fastmem_tests {
 
     #[test]
     fn el1_accesses_the_window_cannot_serve_take_the_slow_path() {
-        let (mut m, _t1, _k) = kmachine();
+        let (mut m, _t1, _k) = kmachine(1);
         for (i, va) in [KNG, KLOW, KTOP].into_iter().enumerate() {
             let pa = RAM + 0x70_2000 + 0x1000 * i as u64;
             m.mem.write_u64(pa + 0xff8, 0x100 + i as u64).unwrap();
@@ -5361,9 +5415,31 @@ mod fastmem_tests {
         assert_eq!(m.run_el1(0x000, K1 & !(0xa5 << 56), 0).0, Stop::Exception);
     }
 
+    /// Code that only faults its way to the slow path (device memory here)
+    /// is demoted: its page is translated with the software TLB from the
+    /// next dispatcher visit on, and faults no more.
+    #[test]
+    fn el1_code_that_keeps_faulting_to_the_slow_path_is_demoted() {
+        let (mut m, _t1, _k) = kmachine(3);
+        let code_pa = RAM + 0xd0_3000;
+        assert!(!crate::fastmem::demoted(code_pa));
+        // Outside RAM, no board: the guest's external abort.
+        assert_eq!(m.run_el1(0x000, KDEV, 0).0, Stop::Exception);
+        let s = m.stats();
+        assert_eq!((s.kfaults, s.knot_ram), (1, 1), "{s:?}");
+        m.mem.write_u64(RAM + 0x70_0000, 0x42).unwrap();
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0x42));
+        assert!(crate::fastmem::demoted(code_pa));
+        assert_eq!(m.stats().kdemoted, 1);
+        assert_eq!(m.run_el1(0x000, KDEV, 0).0, Stop::Exception);
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0x42));
+        let s2 = m.stats();
+        assert_eq!(s2.kfaults, s.kfaults, "the software TLB now: {s2:?}");
+    }
+
     #[test]
     fn el1_kernel_window_follows_tlb_maintenance() {
-        let (mut m, _t1, mut k) = kmachine();
+        let (mut m, _t1, mut k) = kmachine(2);
         let (a, b) = (RAM + 0x70_0000, RAM + 0x71_0000);
         m.mem.write_u64(a, 0xa).unwrap();
         m.mem.write_u64(b, 0xb).unwrap();

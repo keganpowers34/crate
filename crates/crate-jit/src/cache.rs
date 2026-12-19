@@ -119,10 +119,12 @@ pub struct CodeCache {
     own_chains: bool,
     /// Fastmem accesses (see `fastmem`): the host address of each word that
     /// may fault in a window, to the slow path such a fault goes to.
-    fm_sites: FastMap<u64, u64>,
+    /// The value: (the slow path, the guest physical page of the block's
+    /// code).
+    fm_sites: FastMap<u64, (u64, u64)>,
     /// The shared code's cache: its sites are also kept here, where every
     /// CPU's fault handler finds them (`SharedCode::fm_sites`).
-    fm_shared: Option<Arc<Mutex<FastMap<u64, u64>>>>,
+    fm_shared: Option<Arc<Mutex<FastMap<u64, (u64, u64)>>>>,
     /// The code of fastmem blocks (offsets, start to end, of their code
     /// and of their cold code), so a chain from a block of one kind is
     /// never patched into a block of the other (see `is_fm_code`).
@@ -216,7 +218,7 @@ pub struct SharedCode {
     /// `inner` when a block is placed (before it is published) or the
     /// region emptied for reuse (after no CPU runs it), read by any CPU's
     /// fault handler. Never held while waiting for another CPU.
-    pub(crate) fm_sites: Arc<Mutex<FastMap<u64, u64>>>,
+    pub(crate) fm_sites: Arc<Mutex<FastMap<u64, (u64, u64)>>>,
     /// Bumped once new code is visible to every CPU's instruction cache.
     published: AtomicU64,
     /// Guard slots handed out (stored before `published` moves).
@@ -322,7 +324,7 @@ impl SharedCode {
         smp: Option<Arc<crate::smp::Smp>>,
     ) -> Arc<Self> {
         let mut cache = CodeCache::with_region_for(region, helper, fast, false);
-        let fm_sites: Arc<Mutex<FastMap<u64, u64>>> = Default::default();
+        let fm_sites: Arc<Mutex<FastMap<u64, (u64, u64)>>> = Default::default();
         cache.fm_shared = Some(fm_sites.clone());
         let stubs_end = cache.cursor;
         let base = cache.exec(0);
@@ -1431,7 +1433,7 @@ impl CodeCache {
         }
         let at = |cold: bool, o: u32| if cold { cold_at } else { code_at } + o as u64;
         for (c, o, to_cold, to) in e.fm_sites() {
-            self.add_fm_site(at(c, o), at(to_cold, to));
+            self.add_fm_site(at(c, o), at(to_cold, to), key.pa);
         }
         self.add_entries(key, off, e.entries());
         Ok(self.exec(off))
@@ -1553,6 +1555,7 @@ impl CodeCache {
             self.add_fm_site(
                 at.wrapping_add(moved_in(at_cold)),
                 to.wrapping_add(moved_in(to_cold)),
+                key.pa,
             );
         }
         self.add_entries(key, off, t.entries.iter().copied());
@@ -1593,7 +1596,7 @@ impl CodeCache {
         for s in &block.fm_sites {
             let (to_cold, to) = asm.label_pos(s.slow);
             for w in (s.start..s.end).step_by(4) {
-                self.add_fm_site(at(s.cold, w), at(to_cold, to));
+                self.add_fm_site(at(s.cold, w), at(to_cold, to), key.pa);
                 if keep.is_some() {
                     fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
                 }
@@ -2013,7 +2016,9 @@ impl CodeCache {
     }
 
     /// The slow path of the fastmem access whose word is at host `pc`.
-    pub fn fm_slow_site(&self, pc: u64) -> Option<u64> {
+    /// And the guest physical page of the code the access was translated
+    /// from.
+    pub fn fm_slow_site(&self, pc: u64) -> Option<(u64, u64)> {
         if let Some(&s) = self.fm_sites.get(&pc) {
             return Some(s);
         }
@@ -2027,10 +2032,11 @@ impl CodeCache {
 
     /// Records a fastmem access's word at host `at` and its slow path `to`
     /// (also for every CPU's handler, in the shared code's cache).
-    fn add_fm_site(&mut self, at: u64, to: u64) {
-        self.fm_sites.insert(at, to);
+    fn add_fm_site(&mut self, at: u64, to: u64, code_pa: u64) {
+        let v = (to, code_pa & !0xfff);
+        self.fm_sites.insert(at, v);
         if let Some(m) = &self.fm_shared {
-            m.lock().unwrap_or_else(|e| e.into_inner()).insert(at, to);
+            m.lock().unwrap_or_else(|e| e.into_inner()).insert(at, v);
         }
     }
 
@@ -2119,7 +2125,7 @@ mod tests {
         assert!(cache.is_fm_code(fm) && cache.is_fm_code(fm + 8));
         assert!(!cache.is_fm_code(tlb2));
         // Its slow paths (cold code) too.
-        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap();
+        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap().0;
         assert!(cache.is_fm_code(slow));
         cache.reset();
         assert!(!cache.is_fm_code(fm));

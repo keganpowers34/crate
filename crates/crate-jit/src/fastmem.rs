@@ -168,6 +168,41 @@ pub(crate) fn kbits() -> u32 {
     })
 }
 
+/// Guest code pages (physical, hashed into a bitmap: a collision only costs
+/// a page its kernel-window code) whose EL1 code is translated without the
+/// kernel window from now on: their accesses kept going to the slow path
+/// through faults (device memory, pages the guest remaps all the time such
+/// as fixmap slots, accesses the guest expects to fault), each a host
+/// fault, where the software TLB's inline check is cheap. Never cleared.
+static DEMOTED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn demoted_bit(pa: u64) -> (usize, u64) {
+    let h = ((pa >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
+    (h >> 6, 1 << (h & 63))
+}
+
+/// Translates the EL1 code of guest physical page `pa` without the kernel
+/// window from now on (the caller drops its current code).
+pub(crate) fn demote(pa: u64) {
+    let (i, b) = demoted_bit(pa);
+    DEMOTED[i].fetch_or(b, Ordering::Relaxed);
+}
+
+/// Whether EL1 code of guest physical page `pa` uses no kernel window.
+pub(crate) fn demoted(pa: u64) -> bool {
+    let (i, b) = demoted_bit(pa);
+    DEMOTED[i].load(Ordering::Relaxed) & b != 0
+}
+
+/// A kernel VA page whose window mapping TLBIs removed this many times is
+/// not mapped again (`KWin::no_map`).
+const CHURN: u32 = 8;
+
+fn dbg() -> bool {
+    static B: OnceLock<bool> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_EL1_DEBUG").is_ok())
+}
+
 fn ksize() -> u64 {
     1 << kbits()
 }
@@ -408,6 +443,10 @@ pub(crate) struct FmStats {
     pub knot_ram: u64,
     pub kunmaps: u64,
     pub kclears: u64,
+    /// Kernel VA pages left to the slow path for churning, and guest code
+    /// pages demoted to the software TLB (`demote`).
+    pub kchurny: u64,
+    pub kdemoted: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -531,6 +570,10 @@ struct KWin {
     /// every run in it.
     blocks: FastSet,
     block_shifts: u64,
+    /// Times a TLBI removed a mapping of each kernel VA page (VA >> 12), and
+    /// the pages that churned so (`CHURN`): those are left to the slow path.
+    churn: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
+    no_map: FastSet,
 }
 
 /// A RAM region of the guest: guest base, size, what maps it (a file
@@ -862,6 +905,10 @@ static DELIVERY: AtomicU8 = AtomicU8::new(0);
 /// address space for the windows. Every outcome is logged and kept for
 /// `status`. Call before the machine's RAM and CPUs are made.
 pub fn configure(want: bool, cpus: usize, memory: u64) -> bool {
+    // Another machine: other guest physical pages.
+    for w in &DEMOTED {
+        w.store(0, Ordering::Relaxed);
+    }
     // A previous machine's unused reservations.
     for at in POOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         os_release(at, stride());
@@ -1061,6 +1108,8 @@ impl Fastmem {
                 runs: Default::default(),
                 blocks: FastSet::default(),
                 block_shifts: 0,
+                churn: Default::default(),
+                no_map: FastSet::default(),
             });
             if k.is_none() {
                 crate_core::warn!(
@@ -1636,6 +1685,8 @@ impl Fastmem {
             runs: Default::default(),
             blocks: FastSet::default(),
             block_shifts: 0,
+            churn: Default::default(),
+            no_map: FastSet::default(),
         });
     }
 
@@ -1745,6 +1796,12 @@ impl Fastmem {
             // The next fault there is a new one, not a repeat.
             self.last_fault = (0, 0);
         }
+        if dbg() && !gone.is_empty() {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                crate_core::info!("kunmap {lo:#x}..{hi:#x}: {:?} bt={}", gone, std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("crate_jit")).take(6).collect::<Vec<_>>().join(" | "));
+            }
+        }
         for (start, len) in gone {
             k.runs.remove(&start);
             reserve(k.base + start, len);
@@ -1785,7 +1842,29 @@ impl Fastmem {
                 k.blocks.remove(&key);
             }
         }
+        let before = self.stats.kunmaps;
         self.kunmap_range(lo, hi.min(ksize()));
+        if self.stats.kunmaps != before {
+            let k = self.kwin.as_mut().unwrap();
+            if k.churn.len() > 65536 {
+                k.churn.clear();
+            }
+            let page = va >> 12;
+            let n = k.churn.entry(page).or_insert(0);
+            *n += 1;
+            if *n >= CHURN && k.no_map.len() < 65536 {
+                k.no_map.insert(page);
+                self.stats.kchurny += 1;
+            }
+        }
+    }
+
+    /// Whether the kernel VA page of `va` churned (TLBIs keep removing its
+    /// mapping): it is not mapped again.
+    pub fn kernel_churny(&self, va: u64) -> bool {
+        self.kwin
+            .as_ref()
+            .is_some_and(|k| !k.no_map.is_empty() && k.no_map.contains(&(va >> 12)))
     }
 
     /// Empties the kernel window.
@@ -1835,7 +1914,7 @@ impl Drop for Fastmem {
         if s.kfaults > 0 {
             crate_core::info!(
                 "fastmem: a CPU's kernel window: {} faults: {} mapped ({} runs, {} host pages), {} to the slow \
-                 path ({} not RAM); {} runs unmapped, emptied {} times",
+                 path ({} not RAM); {} runs unmapped, emptied {} times; {} churning pages, {} code pages demoted",
                 s.kfaults,
                 s.kfault_maps,
                 s.kruns,
@@ -1843,7 +1922,9 @@ impl Drop for Fastmem {
                 s.kredirects,
                 s.knot_ram,
                 s.kunmaps,
-                s.kclears
+                s.kclears,
+                s.kchurny,
+                s.kdemoted
             );
         }
         MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
