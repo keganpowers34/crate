@@ -5307,6 +5307,10 @@ mod fastmem_tests {
     /// KNG not global, KDEV outside RAM, KLOW below the window, KTOP the
     /// top page, KBLK a 2 MiB block.
     fn kmachine(slot: u64) -> (Machine, Tables, Tables) {
+        kmachine_with(slot, true)
+    }
+
+    fn kmachine_with(slot: u64, kwin: bool) -> (Machine, Tables, Tables) {
         let (mut m, t1, _t2) = machine();
         let mut k = Tables::new(&m.mem, RAM + 0xc_0000);
         // A copy of the code page of the test's own (demotions are by
@@ -5335,7 +5339,9 @@ mod fastmem_tests {
             k.kpage(KRUN + i * 0x1000, RAM + 0x78_0000 + i * 0x1000, KW);
         }
         let fm = m.cpu.fm.as_deref_mut().unwrap();
-        fm.add_kernel_window();
+        if kwin {
+            fm.add_kernel_window();
+        }
         m.cpu.state.fk_base = fm.kernel_base();
         m.cpu.state.mmu.ttbr1_el1 = k.root;
         // T1SZ 25, TG1 4 KiB, besides what `machine` set.
@@ -5438,6 +5444,106 @@ mod fastmem_tests {
         assert_eq!(m.cpu.fm.as_deref().unwrap().kernel_has(KDEV), None);
         // A tagged kernel pointer (no TBI1): the slow path, the guest's fault.
         assert_eq!(m.run_el1(0x000, K1 & !(0xa5 << 56), 0).0, Stop::Exception);
+    }
+
+    /// Random EL1 loads and stores (sizes, signed/unsigned, scaled and
+    /// unscaled offsets, pre/post-index, pairs, register offsets, across
+    /// two pages, one of them read-only, a group of each) through the
+    /// kernel window give the same registers and memory as through the
+    /// software TLB.
+    #[test]
+    fn el1_random_accesses_match_the_software_tlb() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut completed = 0;
+        for round in 0..24u64 {
+            let mut words = Vec::new();
+            for _ in 0..40 {
+                let r = rnd();
+                let rt = 3 + (r % 8) as u32;
+                let rt2 = 3 + ((r >> 4) % 8) as u32;
+                let size = ((r >> 8) % 4) as u32;
+                let store = (r >> 10) & 1 == 1;
+                let base = if (r >> 11) & 1 == 1 { 1 } else { 2 };
+                let w = match (r >> 12) % 6 {
+                    // LDR/STR (unsigned offset), within the first page.
+                    0 => {
+                        let imm = ((r >> 16) % (2048 >> size)) as u32;
+                        let opc = if store { 0 } else { 1 };
+                        0x3900_0000 | size << 30 | opc << 22 | imm << 10 | base << 5 | rt
+                    }
+                    // Signed loads (LDRSB/H/W to X).
+                    1 => {
+                        let size = size.min(2);
+                        let imm = ((r >> 16) % (2048 >> size)) as u32;
+                        0x3980_0000 | size << 30 | imm << 10 | base << 5 | rt
+                    }
+                    // LDUR/STUR, unaligned, across into the second page.
+                    2 => {
+                        let imm = ((r >> 16) % 256) as u32;
+                        let opc = if store { 0 } else { 1 };
+                        0x3800_0000 | size << 30 | opc << 22 | imm << 12 | base << 5 | rt
+                    }
+                    // LDP/STP X (signed offset), anywhere in the first page.
+                    3 if rt != rt2 || store => {
+                        let imm = ((r >> 16) % 64) as u32;
+                        let l = if store { 0 } else { 1 };
+                        0xa900_0000 | l << 22 | imm << 15 | rt2 << 10 | base << 5 | rt
+                    }
+                    // LDR Xt, [Xbase, X11] (register offset).
+                    4 => {
+                        let opc = if store { 0 } else { 1 };
+                        0x3820_6800 | 3 << 30 | opc << 22 | 11 << 16 | base << 5 | rt
+                    }
+                    // Post-indexed by 8 (and back by the next one).
+                    _ => {
+                        let opc = if store { 0 } else { 1 };
+                        0x3800_0400 | 3 << 30 | opc << 22 | 8 << 12 | base << 5 | rt
+                    }
+                };
+                words.push(w);
+            }
+            words.push(asm::brk(0x77));
+            let run = |kwin: bool| {
+                let (mut m, _t1, _k) = kmachine_with(10 + round * 2 + kwin as u64, kwin);
+                let code = RAM + 0xd0_0000 + (10 + round * 2 + kwin as u64) * 0x1000;
+                for (i, &w) in words.iter().enumerate() {
+                    m.mem.write_u32(code + 0x200 + 4 * i as u64, w).unwrap();
+                }
+                for i in 0..0x2000u64 / 8 {
+                    let pa = RAM + 0x70_0000 + i * 8;
+                    m.mem.write_u64(pa, i.wrapping_mul(0x0101_0101_0101_0101) ^ round).unwrap();
+                }
+                m.cpu.state.x[11] = 0x18;
+                for r in 3..11 {
+                    m.cpu.state.x[r] = 0x1111 * r as u64;
+                }
+                m.cpu.state.pstate = 0x3c5;
+                m.cpu.state.x[1] = K1 + 0x40;
+                m.cpu.state.x[2] = K1 + 0xc00;
+                m.cpu.state.pc = KCODE + 0x200;
+                let stop = m.cpu.run(&mut m.cache);
+                let regs: Vec<u64> = (1..12).map(|r| m.cpu.state.x[r]).collect();
+                let mem: Vec<u64> =
+                    (0..0x2000u64 / 8).map(|i| m.mem.read_u64(RAM + 0x70_0000 + i * 8).unwrap()).collect();
+                let faults = m.stats().kfaults;
+                (stop, regs, mem, faults)
+            };
+            let (s0, r0, m0, f0) = run(false);
+            let (s1, r1, m1, f1) = run(true);
+            assert_eq!(f0, 0);
+            assert!(f1 > 0, "round {round}: the window was used");
+            assert_eq!(s0, s1, "round {round}");
+            assert_eq!(r0, r1, "round {round}");
+            assert!(m0 == m1, "round {round}: memory differs");
+            completed += (s1 == Stop::Brk(0x77)) as u32;
+        }
+        assert!(completed >= 4, "only {completed} rounds ran to their end");
     }
 
     /// Code that only faults its way to the slow path (device memory here)
