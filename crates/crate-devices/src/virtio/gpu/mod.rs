@@ -59,6 +59,7 @@ use super::{Activation, F_VERSION_1, Interrupt, Queue, VirtioDevice, read_config
 
 pub mod edid;
 pub mod format;
+pub mod stats;
 
 pub const ID_GPU: u32 = 16;
 
@@ -358,6 +359,9 @@ impl Gpu {
                     control_waiting: false,
                     read_error: None,
                     trace: std::env::var_os("CRATE_GPU_TRACE").is_some(),
+                    stats: stats::GpuStats::enabled().then(stats::GpuStats::new),
+                    coalesce_cursor: std::env::var("CRATE_GPU_CURSOR_COALESCE")
+                        .map_or(true, |v| v != "0"),
                 };
                 worker.run();
             })
@@ -682,6 +686,11 @@ struct Worker {
     read_error: Option<String>,
     /// CRATE_GPU_TRACE: log every control command.
     trace: bool,
+    /// The frame-timing lines (stats.rs), unless CRATE_GPU_STATS=0.
+    stats: Option<stats::GpuStats>,
+    /// Several cursor moves read in one go make one frame, of where the
+    /// cursor ends up, unless CRATE_GPU_CURSOR_COALESCE=0.
+    coalesce_cursor: bool,
 }
 
 impl Worker {
@@ -748,6 +757,7 @@ impl Worker {
             if let Some(activation) = activation {
                 self.activate(activation);
             }
+            let busy_from = self.stats.is_some().then(Instant::now);
             self.retire();
             if notified & 1 != 0 {
                 self.control_waiting = true;
@@ -766,6 +776,13 @@ impl Worker {
                 }
             }
             self.retire_fences();
+            if let (Some(from), Some(stats)) = (busy_from, &mut self.stats) {
+                let now = Instant::now();
+                stats.busy += now - from;
+                if let Some(line) = stats.take_line(now) {
+                    info!("{line}");
+                }
+            }
         }
     }
 
@@ -1033,6 +1050,8 @@ impl Worker {
 
     fn run_cursor(&mut self) {
         let mut used = false;
+        // Scanouts whose cursor moved (MAX_SCANOUTS bits).
+        let mut moved = 0u32;
         loop {
             if self.shared.parking.load(Ordering::Acquire) {
                 self.shared.poke(|w| w.notified |= 2);
@@ -1054,7 +1073,20 @@ impl Worker {
                 used = true;
             }
             if let Some(request) = parse(&bytes) {
-                self.cursor_command(&request);
+                if let Some(scanout) = self.cursor_command(&request) {
+                    if self.coalesce_cursor {
+                        moved |= 1 << scanout;
+                    } else {
+                        self.show_cursor(scanout);
+                    }
+                }
+            }
+        }
+        // The frames after the queue is read: a burst of moves (a trackpad
+        // reports faster than frames go out) is one frame, of the last.
+        for scanout in 0..self.scanouts.len() {
+            if moved & (1 << scanout) != 0 {
+                self.show_cursor(scanout);
             }
         }
         if used && self.cursor.as_ref().is_some_and(|q| q.needs_interrupt()) {
@@ -1062,11 +1094,22 @@ impl Worker {
         }
     }
 
-    fn cursor_command(&mut self, r: &Request) {
+    fn show_cursor(&mut self, scanout: usize) {
+        let frames = self.stats.as_ref().map(|s| s.sink.count());
+        self.show(scanout, Rect::default());
+        if let (Some(before), Some(stats)) = (frames, &mut self.stats) {
+            if stats.sink.count() > before {
+                stats.cursor_frames += 1;
+            }
+        }
+    }
+
+    /// Moves or changes the cursor; the scanout whose frame must show it.
+    fn cursor_command(&mut self, r: &Request) -> Option<usize> {
         let scanout = r.u32(0) as usize;
         let (x, y) = (r.u32(4) as i32, r.u32(8) as i32);
         if scanout >= self.scanouts.len() {
-            return;
+            return None;
         }
         if r.kind == CMD_UPDATE_CURSOR {
             let resource = r.u32(16);
@@ -1077,12 +1120,15 @@ impl Worker {
             cursor.image = image;
             debug!("virtio-gpu: cursor {resource} at {x},{y}, hot spot {hot_x},{hot_y}");
         } else if r.kind != CMD_MOVE_CURSOR {
-            return;
+            return None;
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.cursor_moves += 1;
         }
         let cursor = &mut self.scanouts[scanout].cursor;
         cursor.x = x;
         cursor.y = y;
-        self.show(scanout, Rect::default());
+        Some(scanout)
     }
 
     fn cursor_image(&mut self, resource: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -1179,6 +1225,14 @@ impl Worker {
             }
             CMD_RESOURCE_UNMAP_BLOB if self.negotiated(F_RESOURCE_BLOB) => {
                 self.unmap_blob(r.u32(0))
+            }
+            CMD_SUBMIT_3D if self.stats.is_some() => {
+                let from = Instant::now();
+                let status = self.command_3d(r);
+                if let Some(stats) = &mut self.stats {
+                    stats.submit.add(from.elapsed());
+                }
+                status
             }
             CMD_CTX_CREATE..=CMD_SUBMIT_3D => self.command_3d(r),
             _ => {
@@ -1333,6 +1387,9 @@ impl Worker {
         if !self.resources.contains_key(&id) {
             return Err(RESP_ERR_INVALID_RESOURCE_ID);
         }
+        if let Some(stats) = &mut self.stats {
+            stats.flushes += 1;
+        }
         for index in 0..self.scanouts.len() {
             let scanout = &mut self.scanouts[index];
             if scanout.resource != id {
@@ -1376,8 +1433,18 @@ impl Worker {
         self.show(index, Rect::new(0, 0, rect.width, rect.height));
     }
 
-    /// Copies `area` (in the resource) of the scanout's resource to its screen.
+    /// Copies `area` (in the resource) of the scanout's resource to its
+    /// screen, timed for the stats.
     fn update(&mut self, index: usize, area: Rect) {
+        let from = self.stats.is_some().then(Instant::now);
+        self.update_untimed(index, area);
+        if let (Some(from), Some(stats)) = (from, &mut self.stats) {
+            stats.read.add(from.elapsed());
+            stats.read_bytes += area.width as u64 * area.height as u64 * 4;
+        }
+    }
+
+    fn update_untimed(&mut self, index: usize, area: Rect) {
         let scanout = &mut self.scanouts[index];
         let Some(resource) = self.resources.get(&scanout.resource) else {
             return;
@@ -1502,6 +1569,7 @@ impl Worker {
                 }
             }
         }
+        let from = self.stats.is_some().then(Instant::now);
         self.sink.frame(&Frame {
             width,
             height,
@@ -1509,6 +1577,9 @@ impl Worker {
             pixels: &scanout.screen,
             dirty,
         });
+        if let (Some(from), Some(stats)) = (from, &mut self.stats) {
+            stats.sink.add(from.elapsed());
+        }
         if !under.is_empty() {
             let row = cursor.width as usize * 4;
             for (line, saved) in under.chunks_exact(row).enumerate() {

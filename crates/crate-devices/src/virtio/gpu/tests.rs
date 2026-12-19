@@ -400,6 +400,66 @@ fn shows_a_2d_resource_with_its_cursor() {
 }
 
 #[test]
+fn cursor_moves_read_together_make_one_frame_of_the_last() {
+    let mut m = machine(None);
+    let pixels: Vec<u8> = (0..32u8).flat_map(|n| [20 + n, 10 + n, n, 255]).collect();
+    m.resource(1, 8, 4, &pixels, DATA + 0x10000);
+    m.send_ok(CMD_SET_SCANOUT, &[0, 0, 8, 4, 0, 1]);
+    m.send_ok(CMD_RESOURCE_FLUSH, &[0, 0, 8, 4, 1, 0]);
+    let mut cursor = vec![0u8; 16];
+    cursor[0..4].copy_from_slice(&[255, 255, 255, 255]);
+    m.resource(2, 2, 2, &cursor, DATA + 0x20000);
+    m.cursor(CMD_UPDATE_CURSOR, 0, 0, 2);
+    let (_, _, _, before) = m.frame(2);
+    // Three moves offered before the device looks: one frame, at the last.
+    for (i, (x, y)) in [(2u32, 0u32), (4, 1), (6, 2)].into_iter().enumerate() {
+        let mut r = header(CMD_MOVE_CURSOR, 0, 0);
+        r.extend(words(&[0, x, y, 0, 2, 0, 0, 0]));
+        let at = DATA + 0x8000 + 0x100 * i as u64;
+        m.memory.write(at, &r).unwrap();
+        m.cursor.offer(&[(at, r.len() as u32, false)]);
+    }
+    m.gpu.notify(1);
+    for _ in 0..3 {
+        wait_used(&mut m.cursor).expect("the cursor command back");
+    }
+    let (_, _, dirty, frame) = m.frame(3);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        m.screen.frames.lock().unwrap().len(),
+        3,
+        "one frame for three moves"
+    );
+    assert_eq!(
+        dirty,
+        Rect::new(0, 0, 8, 4),
+        "where it was drawn and where it is"
+    );
+    let at = |x: usize, y: usize| (y * 8 + x) * 4;
+    assert_eq!(
+        &before[at(0, 0)..at(0, 0) + 4],
+        &[255, 255, 255, 255],
+        "drawn first at 0,0"
+    );
+    assert_eq!(
+        &frame[at(6, 2)..at(6, 2) + 4],
+        &[255, 255, 255, 255],
+        "drawn at the last place"
+    );
+    let rgba = |n: u8| [n, 10 + n, 20 + n, 255];
+    assert_eq!(
+        &frame[at(0, 0)..at(0, 0) + 4],
+        &rgba(0),
+        "the first place put back"
+    );
+    assert_eq!(
+        &frame[at(4, 1)..at(4, 1) + 4],
+        &rgba(12),
+        "never drawn in between"
+    );
+}
+
+#[test]
 fn refuses_bad_commands() {
     let mut m = machine(None);
     let status = |answer: Vec<u8>| u32::from_le_bytes(answer[0..4].try_into().unwrap());
