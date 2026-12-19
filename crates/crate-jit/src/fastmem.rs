@@ -153,19 +153,50 @@ pub(crate) fn el1() -> bool {
         }
 }
 
-/// log2 of the kernel window: it serves kernel VAs from -2^kbits up (36:
-/// all of the fast-memory kernel's half; a 39-bit kernel's top 64 GiB).
-/// `CRATE_JIT_FASTMEM_EL1_BITS` (30..=39) for measurements; read once,
-/// before any code is translated (translated code tests against it).
+/// log2 of the kernel window (0: not chosen yet). 36 (`KHALF`): all of the
+/// 36-bit fast-memory kernel's half (a 39-bit kernel's top 64 GiB), tested
+/// with EON. Less (`kbottom`): only the bottom 2^kbits of a 36-bit kernel's
+/// half, where its linear map has guest RAM (iOS, whose address space
+/// cannot hold 64 GiB windows), tested with EOR + LSR; the rest of the
+/// kernel's accesses (image, vmalloc, vmemmap, fixmap) take the software
+/// TLB's inline check. `configure` picks it (Apple: from the RAM size), or
+/// `CRATE_JIT_FASTMEM_EL1_BITS` (30..=36); set before any CPU exists.
+static KBITS: AtomicU32 = AtomicU32::new(0);
+
+/// log2 of the kernel half the kernel window's offsets count from: window
+/// offset `va + 2^KHALF` holds kernel VA `va`.
+pub(crate) const KHALF: u32 = 36;
+
+fn env_kbits() -> Option<u32> {
+    std::env::var("CRATE_JIT_FASTMEM_EL1_BITS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|b| (30..=KHALF).contains(b))
+}
+
 pub(crate) fn kbits() -> u32 {
-    static B: OnceLock<u32> = OnceLock::new();
-    *B.get_or_init(|| {
-        std::env::var("CRATE_JIT_FASTMEM_EL1_BITS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|b| (30..=39).contains(b))
-            .unwrap_or(36)
-    })
+    match KBITS.load(Ordering::Relaxed) {
+        0 => {
+            let b = env_kbits().unwrap_or(KHALF);
+            let _ = KBITS.compare_exchange(0, b, Ordering::Relaxed, Ordering::Relaxed);
+            KBITS.load(Ordering::Relaxed)
+        }
+        b => b,
+    }
+}
+
+/// Whether the kernel window serves only the bottom of the kernel half.
+pub(crate) fn kbottom() -> bool {
+    kbits() < KHALF
+}
+
+/// `EOR`'s logical immediate for the bottom mode: bits 63..36.
+pub(crate) const KHALF_MASK: u64 = !((1u64 << KHALF) - 1);
+
+/// The kernel window offset of kernel VA `va` (wrapping: anything at or
+/// above `ksize()` is outside).
+fn koff(va: u64) -> u64 {
+    va.wrapping_add(1 << KHALF)
 }
 
 /// Guest code pages (physical, hashed into a bitmap: a collision only costs
@@ -788,6 +819,8 @@ fn reserve(at: u64, len: u64) {
 /// window reservations made by `configure` for the next machine's CPUs.
 static DEAD: OnceLock<u64> = OnceLock::new();
 static POOL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Kernel window reservations `configure` made for the next machine's CPUs.
+static KPOOL: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// Windows per CPU for the next machine (0: `CRATE_JIT_FASTMEM_WINDOWS` or
 /// 8).
 static NWIN: AtomicUsize = AtomicUsize::new(0);
@@ -913,6 +946,9 @@ pub fn configure(want: bool, cpus: usize, memory: u64) -> bool {
     for at in POOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         os_release(at, stride());
     }
+    for (at, len) in KPOOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        os_release(at, len);
+    }
     if !want {
         STATE.store(1, Ordering::Release);
         set_status("off: not asked for".into());
@@ -983,6 +1019,40 @@ fn setup(cpus: usize, memory: u64) -> Result<String, String> {
     }
     let fixed = BITS_FIXED.load(Ordering::Acquire).then(win_bits);
     let have_dead = DEAD.get().is_some();
+    // EL1: the kernel windows first (the user windows have smaller layouts
+    // to fall back to, and the fast-memory kernel keeps processes in 4 GiB).
+    // Where the address space is small (Apple systems), only the linear
+    // map's RAM: 2^kbits >= the machine's RAM.
+    if el1() {
+        let want = env_kbits().unwrap_or(if cfg!(target_vendor = "apple") {
+            (64 - memory.max(1 << 30).saturating_sub(1).leading_zeros()).clamp(30, KHALF)
+        } else {
+            KHALF
+        });
+        KBITS.store(want, Ordering::Relaxed);
+        let len = (1u64 << want) + GUARD;
+        let mut got = Vec::new();
+        for _ in 0..cpus {
+            match os_reserve(None, len) {
+                Some(at) => got.push((at, len)),
+                None => break,
+            }
+        }
+        if got.len() == cpus {
+            notes.push(format!(
+                "kernel windows of {} GiB ({}) x {cpus}",
+                (1u64 << want) >> 30,
+                if want < KHALF { "the linear map's RAM" } else { "the whole kernel half" }
+            ));
+            *KPOOL.lock().unwrap_or_else(|e| e.into_inner()) = got;
+        } else {
+            for (at, len) in got {
+                os_release(at, len);
+            }
+            notes.push("no room for kernel windows: EL1 fastmem off".into());
+            EL1_STATE.store(1, Ordering::Release);
+        }
+    }
     // Room left for the machine's RAM, the JIT region, GPU buffers and the
     // app itself after the windows (Apple systems: the address space is
     // small there).
@@ -1103,7 +1173,13 @@ impl Fastmem {
         install_handler();
         let nwin = wins.len();
         let kwin = if el1() {
-            let k = os_reserve(None, ksize() + GUARD).map(|base| KWin {
+            let pooled = KPOOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .filter(|&(_, len)| len == ksize() + GUARD)
+                .map(|(at, _)| at);
+            let k = pooled.or_else(|| os_reserve(None, ksize() + GUARD)).map(|base| KWin {
                 base,
                 runs: Default::default(),
                 blocks: FastSet::default(),
@@ -1694,9 +1770,14 @@ impl Fastmem {
     /// the kernel window's base + 2^kbits, so that `fk_base + va` (wrapping)
     /// is the window offset `va + 2^kbits`; else the dead window.
     pub fn kernel_base(&self) -> u64 {
-        self.kwin
-            .as_ref()
-            .map_or(self.dead, |k| k.base.wrapping_add(ksize()))
+        self.kwin.as_ref().map_or(self.dead, |k| {
+            if kbottom() {
+                // `EOR` of the address with bits 63..36 is the offset.
+                k.base
+            } else {
+                k.base.wrapping_add(1 << KHALF)
+            }
+        })
     }
 
     /// The kernel VA a fault at host `addr` is for, if it is inside the
@@ -1704,7 +1785,7 @@ impl Fastmem {
     pub fn kva_of(&self, addr: u64) -> Option<u64> {
         let k = self.kwin.as_ref()?;
         let off = addr.wrapping_sub(k.base);
-        (off < ksize()).then(|| off.wrapping_sub(ksize()))
+        (off < ksize()).then(|| off.wrapping_sub(1 << KHALF))
     }
 
     /// Whether `pa .. pa + len` lies in one RAM region the windows map.
@@ -1718,7 +1799,7 @@ impl Fastmem {
     /// so whether writable.
     pub fn kernel_has(&self, va: u64) -> Option<bool> {
         let k = self.kwin.as_ref()?;
-        let off = va.wrapping_add(ksize());
+        let off = koff(va);
         let (&start, &(len, _, w)) = k.runs.range(..=off).next_back()?;
         (off - start < len).then_some(w)
     }
@@ -1731,7 +1812,7 @@ impl Fastmem {
     /// if EL1 may write each). Returns whether it is mapped.
     pub fn kmap(&mut self, va: u64, pa: u64, len: u64, writable: bool, block: Option<u32>) -> bool {
         let h = self.hpage();
-        let off = va.wrapping_add(ksize());
+        let off = koff(va);
         if self.kwin.is_none()
             || len == 0
             || off >= ksize()
@@ -1819,7 +1900,7 @@ impl Fastmem {
         if k.runs.is_empty() {
             return;
         }
-        let off = va.wrapping_add(ksize());
+        let off = koff(va);
         if off >= ksize() {
             return;
         }

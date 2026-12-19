@@ -1581,11 +1581,15 @@ impl Block {
         let fm = fm0 || fm1;
         let mut window = b;
         let mut window_off = c;
+        // A kernel-window access whose address is outside the window takes
+        // the software TLB's inline check instead (in the cold section).
+        let kfail = self.asm.label();
+        let join = self.asm.label();
         let indexed = if fm {
             // The window: W + (va & WIN_MASK), then the access, which faults
             // in the window unless the page is there (see `fastmem`).
             let (wb, off) = if fm1 {
-                self.emit_kernel_window_address(va, b, c, slow)
+                self.emit_kernel_window_address(va, b, c, kfail)
             } else {
                 self.emit_window_address(va, b, c, slow)
             };
@@ -1637,6 +1641,7 @@ impl Block {
                 slow,
             });
         }
+        self.asm.bind(join);
         self.emit_writeback(&m, va, c, free);
         self.asm.bind(resume);
         self.slow.push(SlowSite {
@@ -1648,6 +1653,33 @@ impl Block {
             regs,
             pinned: self.pinned,
         });
+        if fm1 {
+            // Outside the kernel window (the lower half, the rest of the
+            // kernel half with a window for its bottom only, a tagged
+            // pointer): the software TLB's check and the access at the host
+            // address it gives (a miss: the slow path), then back to the
+            // writeback, with the registers as the window's access leaves
+            // them. In the cold section; inside a stretch's copy (already
+            // cold), jumped over.
+            let was_cold = self.asm.is_cold();
+            let over = self.asm.label();
+            if was_cold {
+                self.asm.b(over);
+            }
+            self.asm.set_cold(true);
+            self.asm.bind(kfail);
+            self.emit_tlb_check(m.total, crosses, tlb_index(el, kind), va, b, c, slow);
+            let ix = matches!(m.kind, MemKind::Gpr | MemKind::Vec);
+            if !ix {
+                self.asm.emit(add_reg(true, b, b, va, LSL, 0));
+            }
+            self.emit_access(&m, va, b, c, free, ix);
+            self.asm.b(join);
+            self.asm.set_cold(was_cold);
+            if was_cold {
+                self.asm.bind(over);
+            }
+        }
     }
 
     /// An access of a group (see `Group`): the group's check before its
@@ -1784,12 +1816,21 @@ impl Block {
             // stretch's copy); the span (under 64 KiB) ends in the guard at
             // worst, also where the guest's address wraps past 2^64.
             let fail = self.asm.label();
-            self.asm
-                .emit(eon_asr_zr(b, anchor, crate::fastmem::kbits()));
-            self.asm.cbnz(true, b, fail);
+            let off = if crate::fastmem::kbottom() {
+                self.asm
+                    .emit(eor_imm(true, b, anchor, crate::fastmem::KHALF_MASK));
+                self.asm.emit(lsr_imm(hb, b, crate::fastmem::kbits()));
+                self.asm.cbnz(true, hb, fail);
+                b
+            } else {
+                self.asm
+                    .emit(eon_asr_zr(b, anchor, crate::fastmem::KHALF));
+                self.asm.cbnz(true, b, fail);
+                anchor
+            };
             self.group_fail = Some((fail, self.cache));
             self.asm.emit(ldr_imm(3, hb, SP, offsets::FK_BASE));
-            self.asm.emit(add_reg(true, hb, hb, anchor, LSL, 0));
+            self.asm.emit(add_reg(true, hb, hb, off, LSL, 0));
             if g.lo != 0 {
                 self.asm.emit_all(add_const(hb, hb, -g.lo, b));
             }
@@ -1955,8 +1996,22 @@ impl Block {
     /// exactly for the others (no flags: the host's hold the guest's). Then
     /// `fk_base + va` (wrapping) is `kwin + (va + 2^kbits)`, inside the
     /// window.
+    ///
+    /// With a window for the bottom of the kernel half only
+    /// (`fastmem::kbottom`): `EOR c, va, #bits 63..36` is the window offset
+    /// (zero high bits exactly for the kernel half), and `LSR b, c, #kbits`
+    /// + `CBNZ` sends any `va` outside the window's 2^kbits to `slow`; then
+    /// `[fk_base, c]`.
     fn emit_kernel_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> (Reg, Reg) {
-        self.asm.emit(eon_asr_zr(c, va, crate::fastmem::kbits()));
+        if crate::fastmem::kbottom() {
+            self.asm
+                .emit(eor_imm(true, c, va, crate::fastmem::KHALF_MASK));
+            self.asm.emit(lsr_imm(b, c, crate::fastmem::kbits()));
+            self.asm.cbnz(true, b, slow);
+            self.asm.emit(ldr_imm(3, b, SP, offsets::FK_BASE));
+            return (b, c);
+        }
+        self.asm.emit(eon_asr_zr(c, va, crate::fastmem::KHALF));
         self.asm.cbnz(true, c, slow);
         self.asm.emit(ldr_imm(3, b, SP, offsets::FK_BASE));
         (b, va)

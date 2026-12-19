@@ -5257,15 +5257,19 @@ mod fastmem_tests {
 
     // ------------------------------------------------------------ EL1 (kernel window)
 
-    const KCODE: u64 = 0xffff_fff8_0040_0000;
-    const K1: u64 = 0xffff_fff8_0010_0000;
-    const KRO: u64 = 0xffff_fff8_0010_1000;
-    const KNG: u64 = 0xffff_fff8_0010_2000;
-    const KDEV: u64 = 0xffff_fff8_0010_3000;
+    // In the bottom 4 GiB of a 36-bit kernel half: inside the kernel window
+    // either way (`fastmem::kbottom`: run the tests again with
+    // CRATE_JIT_FASTMEM_EL1_BITS=32).
+    const KCODE: u64 = 0xffff_fff0_0040_0000;
+    const K1: u64 = 0xffff_fff0_0010_0000;
+    const KRO: u64 = 0xffff_fff0_0010_1000;
+    const KNG: u64 = 0xffff_fff0_0010_2000;
+    const KDEV: u64 = 0xffff_fff0_0010_3000;
     const KLOW: u64 = 0xffff_ff90_0000_0000;
+    /// The top page: in the window only when it is the whole half.
     const KTOP: u64 = 0xffff_ffff_ffff_f000;
-    const KBLK: u64 = 0xffff_fff8_0060_0000;
-    const KRUN: u64 = 0xffff_fff8_0080_0000;
+    const KBLK: u64 = 0xffff_fff0_0060_0000;
+    const KRUN: u64 = 0xffff_fff0_0080_0000;
     /// EL1 read-only (AP 0b10), EL1 read/write (AP 0b00).
     const KR: u64 = 2 << 6;
     const KW: u64 = 0;
@@ -5393,9 +5397,30 @@ mod fastmem_tests {
         }
         let s = m.stats();
         // KNG (not global) faults and is never mapped; KLOW is below the
-        // window (its test sends it to the slow path); KTOP is mapped.
-        assert_eq!(s.kfault_maps, 1, "{s:?}");
+        // window (its test sends it to the software TLB); KTOP is mapped,
+        // or with a window for the bottom only, goes to the software TLB.
+        let top = !crate::fastmem::kbottom() as u64;
+        assert_eq!(s.kfault_maps, top, "{s:?}");
         assert_eq!(s.kredirects, 2, "{s:?}");
+        // Outside the window, a group (its stretch's copy takes the software
+        // TLB, access by access), a pair and an exclusive pair of accesses.
+        for va in [KLOW, KTOP] {
+            let pa = if va == KLOW { RAM + 0x70_3000 } else { RAM + 0x70_4000 };
+            m.mem.write_u64(pa, 0x10).unwrap();
+            m.mem.write_u64(pa + 8, 0x20).unwrap();
+            m.mem.write_u64(pa + 0x10, 3).unwrap();
+            m.mem.write_u64(pa + 0x18, 4).unwrap();
+            assert_eq!(m.run_el1(0x040, va, 0), (Stop::Brk(4), 0x30));
+            assert_eq!(m.mem.read_u64(pa + 0x18).unwrap(), 0x20);
+            assert_eq!(m.run_el1(0x020, va, 0), (Stop::Brk(3), 3 + 0x20));
+            for _ in 0..2 {
+                m.mem.write_u64(pa, 0x11).unwrap();
+                assert_eq!(m.run_el1(0x060, va, 0x99), (Stop::Brk(5), 0x11));
+                assert_eq!(m.cpu.state.x[3], 0);
+                assert_eq!(m.mem.read_u64(pa).unwrap(), 0x99);
+            }
+        }
+        let s = m.stats();
         // The lower half at EL1 (TTBR0, a plain load): the slow path.
         m.mem.write_u64(RAM + 0x20_0000, 0x4444).unwrap();
         assert_eq!(m.run_el1(0x000, D1, 0), (Stop::Brk(1), 0x4444));

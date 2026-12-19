@@ -298,6 +298,11 @@ pub fn orr_imm(sf: bool, rd: Reg, rn: Reg, value: u64) -> u32 {
     (sf as u32) << 31 | 0x3200_0000 | f << 10 | rn << 5 | rd
 }
 
+pub fn eor_imm(sf: bool, rd: Reg, rn: Reg, value: u64) -> u32 {
+    let f = logical_imm(value, sf).expect("not a logical immediate");
+    (sf as u32) << 31 | 0x5200_0000 | f << 10 | rn << 5 | rd
+}
+
 /// UBFM; LSR, LSL and UBFX are aliases of it.
 pub fn ubfm(sf: bool, rd: Reg, rn: Reg, immr: u32, imms: u32) -> u32 {
     (sf as u32) << 31 | 0x5300_0000 | (sf as u32) << 22 | immr << 16 | imms << 10 | rn << 5 | rd
