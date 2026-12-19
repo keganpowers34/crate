@@ -100,6 +100,9 @@ pub struct Config {
     /// host's MMU (off unless asked for; it turns itself off if the host
     /// lacks anything it needs).
     pub(crate) jit_fastmem: bool,
+    /// `crate_config_set_jit_fastmem_el1`: the guest kernel's own accesses
+    /// too (None: `CRATE_JIT_FASTMEM_EL1` decides; off by default).
+    pub(crate) jit_fastmem_el1: Option<bool>,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
     pub(crate) cmdline: String,
@@ -198,6 +201,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         jit_size: None,
         jit_cache: None,
         jit_fastmem: false,
+        jit_fastmem_el1: None,
         kernel: None,
         initrd: None,
         cmdline: String::new(),
@@ -426,6 +430,22 @@ pub unsafe extern "C" fn crate_config_set_jit_fastmem(config: *mut Config, on: b
     unsafe {
         with(config, |c| {
             c.jit_fastmem = on;
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_config_set_jit_fastmem_el1`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_jit_fastmem_el1(config: *mut Config, on: bool) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            c.jit_fastmem_el1 = Some(on);
             Status::Ok
         })
     }

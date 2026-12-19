@@ -168,6 +168,9 @@ fn backend(config: &Config) -> Result<(Box<dyn CpuBackend + Send>, bool), Status
     };
     // Before the RAM and the CPUs exist: it decides what they are made of.
     // Off (and logged why) whenever anything it needs is missing.
+    if let Some(on) = config.jit_fastmem_el1 {
+        crate_jit::fastmem_set_el1(on);
+    }
     let fastmem = crate_jit::fastmem_configure(config.jit_fastmem, config.cpus, config.memory);
     let jit = Jit::new().in_region(region);
     Ok((

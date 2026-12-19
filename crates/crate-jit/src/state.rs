@@ -336,6 +336,13 @@ pub struct CpuState {
     /// `va` at `fm_base + (va & fastmem::WIN_MASK)`. A window that is never
     /// mapped when no window serves (the MMU off, a VA too wide).
     pub fm_base: u64,
+    /// The kernel window's base for EL1 code translated with fastmem
+    /// (`fastmem::el1`): guest VA `va` with bits 63..kbits all set is at
+    /// `fk_base + va` (wrapping), i.e. `kwin + (va + 2^kbits)`. A window
+    /// that is never mapped when the CPU has none.
+    pub fk_base: u64,
+    /// Keeps `v` 16-byte aligned.
+    pub fk_pad: u64,
 
     /// Guest V0..V31, 16 bytes each.
     pub v: [[u8; 16]; 32],
@@ -581,6 +588,7 @@ pub mod offsets {
     pub const PENDING_SITE: u32 = at(offset_of!(CpuState, pending_site));
     pub const PENDING_HOST: u32 = at(offset_of!(CpuState, pending_host));
     pub const FM_BASE: u32 = at(offset_of!(CpuState, fm_base));
+    pub const FK_BASE: u32 = at(offset_of!(CpuState, fk_base));
 
     /// The offset of `jc_key` for code at `el`.
     pub const fn jc_key(el: u32) -> u32 {
@@ -685,6 +693,7 @@ mod tests {
             offsets::SP_EL0,
             offsets::x(30),
             offsets::FM_BASE,
+            offsets::FK_BASE,
         ] {
             assert_eq!(off % 8, 0, "offset {off} not 8-aligned");
             assert!(off < 32 * 1024, "offset {off} out of LDR range");

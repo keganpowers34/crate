@@ -77,6 +77,16 @@ pub struct Ctx {
     /// EL0 loads and stores go through the host MMU (see `fastmem`), not the
     /// software TLB.
     pub fastmem: bool,
+    /// EL1 loads and stores of the kernel's half (bits 63..kbits set) go
+    /// through the CPU's kernel window (`fastmem::el1`); others take the
+    /// software TLB's slow path.
+    pub fastmem_el1: bool,
+}
+
+/// `EON Xd, XZR, Xm, ASR #shift`: `!(m >> shift)` (arithmetic), zero
+/// exactly when bits 63..shift of `m` are all set. Sets no flags.
+pub(crate) fn eon_asr_zr(rd: Reg, rm: Reg, shift: u32) -> u32 {
+    0xca20_0000 | 2 << 22 | rm << 16 | (shift & 63) << 10 | 31 << 5 | rd
 }
 
 /// A fastmem access (see `fastmem`): the words from `start` to `end` of its
@@ -1564,13 +1574,21 @@ impl Block {
             TlbKind::Store
         };
         let crosses = m.total > 1 && m.align < m.total;
-        let fm = self.ctx.fastmem && el == 0 && !m.unprivileged;
+        let fm0 = self.ctx.fastmem && el == 0 && !m.unprivileged;
+        // EL1's own accesses (not LDTR/STTR, which are EL0's: `el` is 0
+        // for them) through the kernel window.
+        let fm1 = self.ctx.fastmem_el1 && el == 1;
+        let fm = fm0 || fm1;
         let mut window = b;
         let mut window_off = c;
         let indexed = if fm {
             // The window: W + (va & WIN_MASK), then the access, which faults
             // in the window unless the page is there (see `fastmem`).
-            let (wb, off) = self.emit_window_address(va, b, c, slow);
+            let (wb, off) = if fm1 {
+                self.emit_kernel_window_address(va, b, c, slow)
+            } else {
+                self.emit_window_address(va, b, c, slow)
+            };
             let gpr = matches!(m.kind, MemKind::Gpr | MemKind::Pair);
             let pair = matches!(m.kind, MemKind::Pair | MemKind::VecPair);
             let x18 = gpr && (m.rt == 18 || (pair && m.rt2 == 18));
@@ -1651,7 +1669,7 @@ impl Block {
         let hb = g.hb;
         // With fastmem, each access has its own slow path, which a fault the
         // window cannot serve goes to: the group's check cannot fail.
-        let fm = self.ctx.fastmem && self.ctx.el == 0;
+        let fm = self.fm_any();
         let fm_site = fm.then(|| {
             (
                 self.cache,
@@ -1760,6 +1778,23 @@ impl Block {
                 c
             }
         };
+        if self.fm_kernel() {
+            // hb = K + anchor - lo once the lowest address is known to be in
+            // the kernel window's range (bits 63..kbits set; else the
+            // stretch's copy); the span (under 64 KiB) ends in the guard at
+            // worst, also where the guest's address wraps past 2^64.
+            let fail = self.asm.label();
+            self.asm
+                .emit(eon_asr_zr(b, anchor, crate::fastmem::kbits()));
+            self.asm.cbnz(true, b, fail);
+            self.group_fail = Some((fail, self.cache));
+            self.asm.emit(ldr_imm(3, hb, SP, offsets::FK_BASE));
+            self.asm.emit(add_reg(true, hb, hb, anchor, LSL, 0));
+            if g.lo != 0 {
+                self.asm.emit_all(add_const(hb, hb, -g.lo, b));
+            }
+            return;
+        }
         if self.ctx.fastmem && self.ctx.el == 0 {
             // hb = W + anchor - lo, once the lowest address is known to be in
             // the window (bits 63..39 clear; else the stretch's copy, whose
@@ -1911,6 +1946,30 @@ impl Block {
         } else {
             (base, va)
         }
+    }
+
+    /// A kernel-window address (`fastmem::el1`): (base register, offset
+    /// register) for EL1's access at `va`. Any `va` whose bits 63..kbits are
+    /// not all set (the lower half, an address below the window, a tagged
+    /// pointer) goes to `slow` first: `EON c, XZR, va, ASR #kbits` is zero
+    /// exactly for the others (no flags: the host's hold the guest's). Then
+    /// `fk_base + va` (wrapping) is `kwin + (va + 2^kbits)`, inside the
+    /// window.
+    fn emit_kernel_window_address(&mut self, va: Reg, b: Reg, c: Reg, slow: Label) -> (Reg, Reg) {
+        self.asm.emit(eon_asr_zr(c, va, crate::fastmem::kbits()));
+        self.asm.cbnz(true, c, slow);
+        self.asm.emit(ldr_imm(3, b, SP, offsets::FK_BASE));
+        (b, va)
+    }
+
+    /// Whether this block's accesses go through a window: EL0 code with
+    /// fastmem, or EL1 code with the kernel window.
+    fn fm_any(&self) -> bool {
+        (self.ctx.fastmem && self.ctx.el == 0) || self.fm_kernel()
+    }
+
+    fn fm_kernel(&self) -> bool {
+        self.ctx.fastmem_el1 && self.ctx.el == 1
     }
 
     /// The software-TLB lookup for `total` bytes at the address in `va`: on a
@@ -2119,9 +2178,13 @@ impl Block {
             r => self.asm.emit(and_imm(true, a, r, !63)),
         }
         // A 64-byte aligned block never crosses a page.
-        let fm = self.ctx.fastmem && self.ctx.el == 0;
+        let fm = self.fm_any();
         if fm {
-            let (wb, off) = self.emit_window_address(a, b, c, slow);
+            let (wb, off) = if self.fm_kernel() {
+                self.emit_kernel_window_address(a, b, c, slow)
+            } else {
+                self.emit_window_address(a, b, c, slow)
+            };
             self.asm.emit(add_reg(true, b, wb, off, LSL, 0));
         } else {
             let tlb = tlb_index(self.ctx.el, TlbKind::Store);
@@ -3418,6 +3481,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            fastmem_el1: false,
         };
         Block::new(ctx, 0x4000_0000, Spare::default())
     }

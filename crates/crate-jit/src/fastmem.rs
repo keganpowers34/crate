@@ -124,6 +124,69 @@ fn env_asked() -> bool {
     std::env::var("CRATE_JIT_FASTMEM").is_ok_and(|v| v == "1")
 }
 
+/// EL1 fastmem (`CRATE_JIT_FASTMEM_EL1=1`, or `set_el1`; default off): the
+/// kernel's own loads and stores of its half of the address space (bits
+/// 63..`kbits()` all set: the linear map, vmalloc, the kernel image,
+/// vmemmap, fixmap with the 36-bit fast-memory kernel) go through a kernel
+/// window of each CPU, `kwin`, instead of the software TLB. Kernel pages are
+/// global and the kernel half is the same in every address space, so the
+/// window belongs to no ASID: it follows TLBIs of kernel VAs (any ASID), and
+/// VMALLE1 or an MMU/TCR/TTBR1-table change empties it. Only global pages
+/// of guest RAM that a walk at EL1 allows are mapped (writable only if
+/// EL1 may write them); everything else (device memory, unmapped, faults)
+/// takes the access's slow path. 0: the environment decides, 1 off, 2 on.
+static EL1_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Turns EL1 fastmem on or off for machines made from now on (it needs
+/// fastmem itself on). For the app, before `configure`.
+pub fn set_el1(want: bool) {
+    EL1_STATE.store(if want { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether CPUs get a kernel window (see `EL1_STATE`).
+pub(crate) fn el1() -> bool {
+    enabled()
+        && match EL1_STATE.load(Ordering::Acquire) {
+            2 => true,
+            1 => false,
+            _ => std::env::var("CRATE_JIT_FASTMEM_EL1").is_ok_and(|v| v == "1"),
+        }
+}
+
+/// log2 of the kernel window: it serves kernel VAs from -2^kbits up (36:
+/// all of the fast-memory kernel's half; a 39-bit kernel's top 64 GiB).
+/// `CRATE_JIT_FASTMEM_EL1_BITS` (30..=39) for measurements; read once,
+/// before any code is translated (translated code tests against it).
+pub(crate) fn kbits() -> u32 {
+    static B: OnceLock<u32> = OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_EL1_BITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|b| (30..=39).contains(b))
+            .unwrap_or(36)
+    })
+}
+
+fn ksize() -> u64 {
+    1 << kbits()
+}
+
+/// Bytes a kernel-window fault maps around the faulting page (guest pages
+/// the walk allows, in physically contiguous runs, one host mapping each):
+/// `CRATE_JIT_FASTMEM_EL1_AROUND`, a power of two, default 1 MiB.
+pub(crate) fn el1_around() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_EL1_AROUND")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1 << 20)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 25)
+    })
+}
+
 /// What `configure` found, for logs and the app (`crate_jit_fastmem_status`).
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
@@ -192,10 +255,12 @@ pub(crate) fn dead_window() -> Option<u64> {
 /// its window size and host page.
 pub(crate) fn fingerprint() -> String {
     format!(
-        "fastmem={} bits={} hshift={}",
+        "fastmem={} bits={} hshift={} el1={} kbits={}",
         enabled(),
         win_bits(),
-        host_shift()
+        host_shift(),
+        el1(),
+        kbits()
     )
 }
 
@@ -332,6 +397,17 @@ pub(crate) struct FmStats {
     /// fast), and ran fastmem code again after.
     pub rests: u64,
     pub wakes: u64,
+    /// The kernel window: faults, of them mapped (and runs mapped with
+    /// the pages in them), sent to the slow path (of those, not guest RAM),
+    /// runs unmapped by TLBIs, times emptied.
+    pub kfaults: u64,
+    pub kfault_maps: u64,
+    pub kruns: u64,
+    pub kpages: u64,
+    pub kredirects: u64,
+    pub knot_ram: u64,
+    pub kunmaps: u64,
+    pub kclears: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -443,6 +519,20 @@ impl Win {
     }
 }
 
+/// A CPU's kernel window (see `el1`): `ksize()` bytes and a guard at `base`;
+/// window offset `va + 2^kbits` (wrapping) holds kernel VA `va`.
+struct KWin {
+    base: u64,
+    /// Mapped runs, by window offset of their first byte: (bytes, guest
+    /// physical address, writable). One host mapping each.
+    runs: std::collections::BTreeMap<u64, (u64, u64, bool)>,
+    /// Guest block mappings runs were mapped from (log2 size << 56 | offset
+    /// >> size), and the sizes among them: a TLBI of any page of one drops
+    /// every run in it.
+    blocks: FastSet,
+    block_shifts: u64,
+}
+
 /// A RAM region of the guest: guest base, size, what maps it (a file
 /// descriptor on Linux, a memory entry port on Apple systems), offset.
 type Region = (u64, u64, u64, u64);
@@ -470,6 +560,8 @@ pub(crate) struct Fastmem {
     /// with matching pages (most host pages hold guest pages that are not
     /// one physical run, so they fault every time and take the slow path).
     pub small_pages: bool,
+    /// The kernel window (EL1 fastmem), if this CPU has one.
+    kwin: Option<KWin>,
     pub stats: FmStats,
     /// The last fault the handler mapped a page for, so one that repeats
     /// (the mapping did not help) goes to the slow path.
@@ -591,6 +683,33 @@ fn os_map(at: u64, len: u64, handle: u64, off: u64, writable: bool) -> bool {
     {
         let _ = (at, len, handle, off, writable);
         false
+    }
+}
+
+/// `os_map` without populating the mapping (Linux: no `MAP_POPULATE`; the
+/// first touch of each host page then takes a minor fault of the host's own,
+/// and pages never touched get no host memory).
+fn os_map_lazy(at: u64, len: u64, handle: u64, off: u64, writable: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+        // SAFETY: as `os_map`: inside our own window, replaced by pages of
+        // the guest RAM file inside a RAM region.
+        let p = unsafe {
+            libc::mmap(
+                at as *mut libc::c_void,
+                len as usize,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                handle as i32,
+                off as libc::off_t,
+            )
+        };
+        p != libc::MAP_FAILED
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        os_map(at, len, handle, off, writable)
     }
 }
 
@@ -936,6 +1055,23 @@ impl Fastmem {
         }
         install_handler();
         let nwin = wins.len();
+        let kwin = if el1() {
+            let k = os_reserve(None, ksize() + GUARD).map(|base| KWin {
+                base,
+                runs: Default::default(),
+                blocks: FastSet::default(),
+                block_shifts: 0,
+            });
+            if k.is_none() {
+                crate_core::warn!(
+                    "fastmem: reserving the {} GiB kernel window failed; EL1 fastmem off for this CPU",
+                    ksize() >> 30
+                );
+            }
+            k
+        } else {
+            None
+        };
         Some(Box::new(Fastmem {
             wins,
             nwin,
@@ -946,6 +1082,7 @@ impl Fastmem {
             hshift,
             va_ok: false,
             small_pages: std::env::var("CRATE_JIT_FASTMEM_SMALL_PAGES").is_ok_and(|v| v == "1"),
+            kwin,
             stats: FmStats::default(),
             last_fault: (0, 0),
             contexts: HashMap::default(),
@@ -1197,7 +1334,12 @@ impl Fastmem {
     /// dead window.
     pub fn owns(&self, addr: u64) -> bool {
         let s = stride();
-        addr.wrapping_sub(self.dead) < s || self.wins.iter().any(|w| addr.wrapping_sub(w.base) < s)
+        addr.wrapping_sub(self.dead) < s
+            || self.wins.iter().any(|w| addr.wrapping_sub(w.base) < s)
+            || self
+                .kwin
+                .as_ref()
+                .is_some_and(|k| addr.wrapping_sub(k.base) < ksize() + GUARD)
     }
 
     /// The guest VA a fault at host `addr` is for, if it is inside the
@@ -1309,7 +1451,12 @@ impl Fastmem {
     /// A TLBI of `va` (its whole guest page of 2^`page_shift` bytes) for
     /// `asid` (`None`: every address space).
     pub fn invalidate_va(&mut self, va: u64, asid: Option<u16>, page_shift: u32) {
-        if va >> 55 & 1 != 0 || va >= win_size() {
+        if va >> 55 & 1 != 0 {
+            // The kernel's half: global pages, whatever the ASID.
+            self.kinvalidate(va, page_shift);
+            return;
+        }
+        if va >= win_size() {
             return;
         }
         let h = self.hpage();
@@ -1437,6 +1584,7 @@ impl Fastmem {
         for i in 0..self.nwin {
             self.clear(i);
         }
+        self.kclear();
     }
 
     /// Empties window `i` (its address space stays its own).
@@ -1471,6 +1619,192 @@ impl Fastmem {
                 .contains_key(&(va >> self.hshift))
     }
 
+    // ------------------------------------------------- the kernel window (EL1)
+
+    /// Whether this CPU has a kernel window (its EL1 code may be translated
+    /// with `Ctx::fastmem_el1`).
+    pub fn has_kernel_window(&self) -> bool {
+        self.kwin.is_some()
+    }
+
+    /// Gives this CPU a kernel window whatever the environment says (tests).
+    #[cfg(test)]
+    pub fn add_kernel_window(&mut self) {
+        let base = os_reserve(None, ksize() + GUARD).expect("a kernel window");
+        self.kwin = Some(KWin {
+            base,
+            runs: Default::default(),
+            blocks: FastSet::default(),
+            block_shifts: 0,
+        });
+    }
+
+    /// The base EL1 fastmem code adds to a kernel VA (`CpuState::fk_base`):
+    /// the kernel window's base + 2^kbits, so that `fk_base + va` (wrapping)
+    /// is the window offset `va + 2^kbits`; else the dead window.
+    pub fn kernel_base(&self) -> u64 {
+        self.kwin
+            .as_ref()
+            .map_or(self.dead, |k| k.base.wrapping_add(ksize()))
+    }
+
+    /// The kernel VA a fault at host `addr` is for, if it is inside the
+    /// kernel window (not its guard).
+    pub fn kva_of(&self, addr: u64) -> Option<u64> {
+        let k = self.kwin.as_ref()?;
+        let off = addr.wrapping_sub(k.base);
+        (off < ksize()).then(|| off.wrapping_sub(ksize()))
+    }
+
+    /// Whether `pa .. pa + len` lies in one RAM region the windows map.
+    pub fn is_ram(&self, pa: u64, len: u64) -> bool {
+        self.regions
+            .iter()
+            .any(|&(b, s, _, _)| pa >= b && pa.saturating_add(len) <= b + s)
+    }
+
+    /// Whether the kernel window maps the byte at kernel VA `va`, and if
+    /// so whether writable.
+    pub fn kernel_has(&self, va: u64) -> Option<bool> {
+        let k = self.kwin.as_ref()?;
+        let off = va.wrapping_add(ksize());
+        let (&start, &(len, _, w)) = k.runs.range(..=off).next_back()?;
+        (off - start < len).then_some(w)
+    }
+
+    /// Maps `len` bytes at kernel VA `va` (host-page aligned, inside the
+    /// window) to guest RAM at `pa` (contiguous, inside one RAM region), one
+    /// host mapping, replacing whatever the window has there; `block`: the
+    /// guest mapping's log2 size when it is a block larger than its page.
+    /// The caller walked every page at EL1 (global, allowed; `writable` only
+    /// if EL1 may write each). Returns whether it is mapped.
+    pub fn kmap(&mut self, va: u64, pa: u64, len: u64, writable: bool, block: Option<u32>) -> bool {
+        let h = self.hpage();
+        let off = va.wrapping_add(ksize());
+        if self.kwin.is_none()
+            || len == 0
+            || off >= ksize()
+            || len > ksize() - off
+            || (off | pa | len) & (h - 1) != 0
+        {
+            return false;
+        }
+        let Some(&(gbase, _, handle, foff)) = self
+            .regions
+            .iter()
+            .find(|&&(b, s, _, _)| pa >= b && pa + len <= b + s)
+        else {
+            return false;
+        };
+        self.kunmap_range(off, off + len);
+        // A host mapping in a reservation splits it: count two.
+        if MAPPED.load(Ordering::Relaxed) + 2 > budget() {
+            self.kclear();
+            if MAPPED.load(Ordering::Relaxed) + 2 > budget() {
+                return false;
+            }
+        }
+        let k = self.kwin.as_mut().unwrap();
+        let at = k.base + off;
+        // Inside our own kernel window (off + len <= ksize()), replaced by
+        // pages of the guest RAM object inside a RAM region. Not populated:
+        // the run's other pages may never be touched (no host memory for
+        // guest pages nobody uses).
+        let ok = timed(&MAP_NS, || {
+            os_map_lazy(at, len, handle, foff + (pa - gbase), writable)
+        });
+        if !ok {
+            reserve(at, len);
+            return false;
+        }
+        k.runs.insert(off, (len, pa, writable));
+        if let Some(s) = block.filter(|&s| s < 64) {
+            k.blocks.insert((s as u64) << 56 | off >> s);
+            k.block_shifts |= 1 << s;
+        }
+        MAPPED.fetch_add(2, Ordering::Relaxed);
+        self.stats.kruns += 1;
+        self.stats.kpages += len >> self.hshift;
+        true
+    }
+
+    /// Unmaps every run of the kernel window that overlaps window offsets
+    /// `lo .. hi` (whole runs: re-reserved inaccessible in one step each).
+    fn kunmap_range(&mut self, lo: u64, hi: u64) {
+        let Some(k) = self.kwin.as_mut() else {
+            return;
+        };
+        let mut gone = Vec::new();
+        for (&start, &(len, _, _)) in k.runs.range(..hi).rev() {
+            if start + len <= lo {
+                break;
+            }
+            gone.push((start, len));
+        }
+        if !gone.is_empty() {
+            // The next fault there is a new one, not a repeat.
+            self.last_fault = (0, 0);
+        }
+        for (start, len) in gone {
+            k.runs.remove(&start);
+            reserve(k.base + start, len);
+            MAPPED.fetch_sub(2, Ordering::Relaxed);
+            self.stats.kunmaps += 1;
+        }
+    }
+
+    /// A TLBI of kernel VA `va` (its guest page of 2^`page_shift` bytes,
+    /// and every block mapping a run was made from that holds it).
+    fn kinvalidate(&mut self, va: u64, page_shift: u32) {
+        let Some(k) = self.kwin.as_ref() else {
+            return;
+        };
+        if k.runs.is_empty() {
+            return;
+        }
+        let off = va.wrapping_add(ksize());
+        if off >= ksize() {
+            return;
+        }
+        let first = off >> page_shift << page_shift;
+        let (mut lo, mut hi) = (first, first + (1 << page_shift));
+        let mut shifts = k.block_shifts;
+        let mut hit = Vec::new();
+        while shifts != 0 {
+            let s = shifts.trailing_zeros();
+            shifts &= shifts - 1;
+            let key = (s as u64) << 56 | off >> s;
+            if k.blocks.contains(&key) {
+                hit.push(key);
+                lo = lo.min(off >> s << s);
+                hi = hi.max((off >> s << s) + (1 << s));
+            }
+        }
+        if let Some(k) = self.kwin.as_mut() {
+            for key in hit {
+                k.blocks.remove(&key);
+            }
+        }
+        self.kunmap_range(lo, hi.min(ksize()));
+    }
+
+    /// Empties the kernel window.
+    fn kclear(&mut self) {
+        let Some(k) = self.kwin.as_mut() else {
+            return;
+        };
+        if k.runs.is_empty() && k.blocks.is_empty() {
+            return;
+        }
+        MAPPED.fetch_sub(2 * k.runs.len(), Ordering::Relaxed);
+        k.runs.clear();
+        k.blocks.clear();
+        k.block_shifts = 0;
+        reserve(k.base, ksize());
+        self.stats.kclears += 1;
+        self.last_fault = (0, 0);
+    }
+
     /// Host pages mapped in this CPU's windows.
     pub fn mapped(&self) -> usize {
         self.wins.iter().map(|w| w.pages.len()).sum()
@@ -1498,10 +1832,28 @@ impl Drop for Fastmem {
                 s.clears
             );
         }
+        if s.kfaults > 0 {
+            crate_core::info!(
+                "fastmem: a CPU's kernel window: {} faults: {} mapped ({} runs, {} host pages), {} to the slow \
+                 path ({} not RAM); {} runs unmapped, emptied {} times",
+                s.kfaults,
+                s.kfault_maps,
+                s.kruns,
+                s.kpages,
+                s.kredirects,
+                s.knot_ram,
+                s.kunmaps,
+                s.kclears
+            );
+        }
         MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
         for w in &self.wins {
             // Our own reservations; no translated code of this CPU runs.
             os_release(w.base, stride());
+        }
+        if let Some(k) = &self.kwin {
+            MAPPED.fetch_sub(2 * k.runs.len(), Ordering::Relaxed);
+            os_release(k.base, ksize() + GUARD);
         }
     }
 }

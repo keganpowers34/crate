@@ -175,6 +175,12 @@ crate_status crate_config_set_jit_cache(crate_config *config, const char *path,
  * environment variable CRATE_JIT_FASTMEM=1 turns it on for crate-run. */
 crate_status crate_config_set_jit_fastmem(crate_config *config, bool on);
 
+/* Fast memory for the guest kernel's own loads and stores too (experimental,
+ * off by default; needs fast memory on and a kernel window of 64 GiB of
+ * address space per CPU, else it stays off). The environment variable
+ * CRATE_JIT_FASTMEM_EL1=1 turns it on for crate-run. */
+crate_status crate_config_set_jit_fastmem_el1(crate_config *config, bool on);
+
 /* What fast memory did for the last machine created: a line starting "on:"
  * (window size, fault delivery, the guest kernel once it booted) or "off:"
  * and why. Writes at most `len` bytes, NUL included, to `buf` (NULL with

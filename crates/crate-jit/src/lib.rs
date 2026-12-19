@@ -22,4 +22,4 @@ pub mod state;
 pub mod translate;
 
 /// Fastmem for the next machine, and what it found (see `fastmem`).
-pub use fastmem::{configure as fastmem_configure, status as fastmem_status};
+pub use fastmem::{configure as fastmem_configure, set_el1 as fastmem_set_el1, status as fastmem_status};

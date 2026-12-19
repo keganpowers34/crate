@@ -120,6 +120,9 @@ pub struct CodeCache {
     /// Fastmem accesses (see `fastmem`): the host address of each word that
     /// may fault in a window, to the slow path such a fault goes to.
     fm_sites: FastMap<u64, u64>,
+    /// The shared code's cache: its sites are also kept here, where every
+    /// CPU's fault handler finds them (`SharedCode::fm_sites`).
+    fm_shared: Option<Arc<Mutex<FastMap<u64, u64>>>>,
     /// The code of fastmem blocks (offsets, start to end, of their code
     /// and of their cold code), so a chain from a block of one kind is
     /// never patched into a block of the other (see `is_fm_code`).
@@ -209,6 +212,11 @@ pub struct SharedCode {
     /// The region's executable range.
     base: u64,
     end: u64,
+    /// The fastmem sites of the shared blocks (EL1 fastmem): written under
+    /// `inner` when a block is placed (before it is published) or the
+    /// region emptied for reuse (after no CPU runs it), read by any CPU's
+    /// fault handler. Never held while waiting for another CPU.
+    pub(crate) fm_sites: Arc<Mutex<FastMap<u64, u64>>>,
     /// Bumped once new code is visible to every CPU's instruction cache.
     published: AtomicU64,
     /// Guard slots handed out (stored before `published` moves).
@@ -313,7 +321,9 @@ impl SharedCode {
         fast: bool,
         smp: Option<Arc<crate::smp::Smp>>,
     ) -> Arc<Self> {
-        let cache = CodeCache::with_region_for(region, helper, fast, false);
+        let mut cache = CodeCache::with_region_for(region, helper, fast, false);
+        let fm_sites: Arc<Mutex<FastMap<u64, u64>>> = Default::default();
+        cache.fm_shared = Some(fm_sites.clone());
         let stubs_end = cache.cursor;
         let base = cache.exec(0);
         let end = cache.exec(cache.capacity);
@@ -334,6 +344,7 @@ impl SharedCode {
             }),
             base,
             end,
+            fm_sites,
             published: AtomicU64::new(0),
             slots: Default::default(),
             full: Default::default(),
@@ -963,6 +974,7 @@ impl CodeCache {
             own_chains,
             pcache: None,
             fm_sites: FastMap::default(),
+            fm_shared: None,
             fm_code: Default::default(),
         };
         cache.cold = cache.segment;
@@ -1178,7 +1190,8 @@ impl CodeCache {
                 // Words read without noting it (tests): as of now.
                 _ => code.page_gen(key.pa),
             };
-            if key.mode == 1 && !ctx.debug && ctx.fast {
+            // EL1, with or without fastmem (mode bit 4, `Ctx::fastmem_el1`).
+            if key.mode & !16 == 1 && !ctx.debug && ctx.fast {
                 if let Some(entry) = code.get(key, pc, words, ctx, seen_gen) {
                     self.shared_views += 1;
                     if self.views.insert(key, entry).is_none() {
@@ -1418,7 +1431,7 @@ impl CodeCache {
         }
         let at = |cold: bool, o: u32| if cold { cold_at } else { code_at } + o as u64;
         for (c, o, to_cold, to) in e.fm_sites() {
-            self.fm_sites.insert(at(c, o), at(to_cold, to));
+            self.add_fm_site(at(c, o), at(to_cold, to));
         }
         self.add_entries(key, off, e.entries());
         Ok(self.exec(off))
@@ -1537,7 +1550,7 @@ impl CodeCache {
                     code_at.wrapping_sub(t.code_at)
                 }
             };
-            self.fm_sites.insert(
+            self.add_fm_site(
                 at.wrapping_add(moved_in(at_cold)),
                 to.wrapping_add(moved_in(to_cold)),
             );
@@ -1580,7 +1593,7 @@ impl CodeCache {
         for s in &block.fm_sites {
             let (to_cold, to) = asm.label_pos(s.slow);
             for w in (s.start..s.end).step_by(4) {
-                self.fm_sites.insert(at(s.cold, w), at(to_cold, to));
+                self.add_fm_site(at(s.cold, w), at(to_cold, to));
                 if keep.is_some() {
                     fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
                 }
@@ -1933,6 +1946,9 @@ impl CodeCache {
         self.views.clear();
         self.view_pages.clear();
         self.fm_sites.clear();
+        if let Some(m) = &self.fm_shared {
+            m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.fm_code.clear();
         if !self.guard_set.is_empty() {
             self.forget_shared_guards();
@@ -1998,7 +2014,24 @@ impl CodeCache {
 
     /// The slow path of the fastmem access whose word is at host `pc`.
     pub fn fm_slow_site(&self, pc: u64) -> Option<u64> {
-        self.fm_sites.get(&pc).copied()
+        if let Some(&s) = self.fm_sites.get(&pc) {
+            return Some(s);
+        }
+        // Kernel code every CPU runs (EL1 fastmem, `Ctx::fastmem_el1`).
+        let code = self.scode.as_ref()?;
+        if !(code.base..code.end).contains(&pc) {
+            return None;
+        }
+        code.fm_sites.lock().unwrap_or_else(|e| e.into_inner()).get(&pc).copied()
+    }
+
+    /// Records a fastmem access's word at host `at` and its slow path `to`
+    /// (also for every CPU's handler, in the shared code's cache).
+    fn add_fm_site(&mut self, at: u64, to: u64) {
+        self.fm_sites.insert(at, to);
+        if let Some(m) = &self.fm_shared {
+            m.lock().unwrap_or_else(|e| e.into_inner()).insert(at, to);
+        }
     }
 
     pub fn block_count(&self) -> usize {
@@ -2045,6 +2078,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            fastmem_el1: false,
         };
         // add x0, x0, #1 (500 times); br x1: a long block, whose exit branch
         // to the stubs lies well past the cursor.
@@ -2072,6 +2106,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem,
+            fastmem_el1: false,
         };
         // ldr x0, [x1] ; ldr x2, [x3, #8] ; b +8 (a chain within the page) ;
         // (skipped) ; br x4
@@ -2102,6 +2137,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            fastmem_el1: false,
         };
         // add x0, x0, #1 ; bl +8 ; add x0, x0, #2 ; ret ; add x0, x0, #3
         let words = [
@@ -2139,6 +2175,7 @@ mod tests {
             mpidr,
             guard_slots: None,
             fastmem: false,
+            fastmem_el1: false,
         }
     }
 

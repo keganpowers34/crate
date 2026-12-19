@@ -761,10 +761,12 @@ impl Cpu {
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
+            cpu.state.fk_base = fm.kernel_base();
         } else if let Some(dead) = crate::fastmem::dead_window() {
             // Fastmem code never runs here, but if it did its accesses must
             // land in a window that is never mapped.
             cpu.state.fm_base = dead;
+            cpu.state.fk_base = dead;
         }
         cpu.state.epilogue = epilogue_addr();
         let ptr: *mut Cpu = &mut *cpu;
@@ -949,6 +951,7 @@ impl Cpu {
             mpidr: self.mpidr,
             guard_slots: None,
             fastmem: false,
+            fastmem_el1: false,
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -968,6 +971,7 @@ impl Cpu {
             },
         };
         ctx.fastmem = self.fm_code(el, pa);
+        ctx.fastmem_el1 = el == 1 && self.fm_el1();
         if el == 0 {
             if let Some(fm) = self.fm.as_deref_mut() {
                 fm.note_miss();
@@ -978,7 +982,10 @@ impl Cpu {
         // promoted ones in code that is not hot (`Fastmem::hot`).
         let key = BlockKey {
             pa,
-            mode: el | (debug as u32) << 2 | (ctx.fastmem as u32) << 3,
+            mode: el
+                | (debug as u32) << 2
+                | (ctx.fastmem as u32) << 3
+                | (ctx.fastmem_el1 as u32) << 4,
         };
         let entry = match cache.lookup(&key) {
             Some(e) => e,
@@ -1148,7 +1155,8 @@ impl Cpu {
                 fm.note_miss();
             }
         }
-        let mode = el | (fastmem as u32) << 3;
+        let fm1 = el == 1 && self.fm_el1();
+        let mode = el | (fastmem as u32) << 3 | (fm1 as u32) << 4;
         let Some(entry) = cache.lookup(&BlockKey { pa, mode }) else {
             return 0;
         };
@@ -1217,6 +1225,9 @@ impl Cpu {
         }
         // SAFETY: set while translated code runs, which is where we are.
         let slow = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
+        if let Some(kva) = fm.kva_of(addr) {
+            return Some(self.fm_kernel_fault(pc, addr, kva, slow));
+        }
         let va = fm.va_of(addr);
         let h = fm.hpage();
         let repeat = fm.last_fault == (pc, addr);
@@ -1309,8 +1320,135 @@ impl Cpu {
     fn fastmem_unavailable(&mut self) {
         if let Some(fm) = self.fm.as_deref() {
             self.state.fm_base = fm.dead_base();
+            self.state.fk_base = fm.dead_base();
         }
         self.fm = None;
+    }
+
+    /// Whether this CPU's EL1 code is translated with the kernel window
+    /// (`fastmem::el1`): blocks of mode bit 4, fixed for the CPU's life
+    /// (`fastmem_unavailable` comes before any code runs).
+    fn fm_el1(&self) -> bool {
+        self.fm.as_ref().is_some_and(|f| f.has_kernel_window())
+    }
+
+    /// A fault in the kernel window at host `addr` (kernel VA `va`) from the
+    /// fastmem access at host `pc` (slow path `slow`): maps the guest page
+    /// (and its neighbours the tables allow, `fastmem::el1_around`) if a walk
+    /// at EL1 allows the access to a global page of guest RAM, and returns
+    /// `pc` to run the access again; else `slow`, which does the access
+    /// through the checked path (device memory, a fault for the guest, a
+    /// repeat).
+    fn fm_kernel_fault(&mut self, pc: u64, addr: u64, va: u64, slow: u64) -> u64 {
+        let repeat = self.fm.as_deref().unwrap().last_fault == (pc, addr);
+        let debug = self.debug_active();
+        let mut mapped = false;
+        let mut not_ram = false;
+        if !repeat && !debug {
+            // SAFETY: `pc` is a word of translated code (one of the fastmem
+            // sites `fm_slow_site` found).
+            let word = unsafe { std::ptr::read(pc as *const u32) };
+            let acc = if crate::fastmem::host_insn_writes(word) {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            (mapped, not_ram) = self.fm_kernel_map(va, acc);
+        }
+        let fm = self.fm.as_deref_mut().unwrap();
+        fm.stats.kfaults += 1;
+        if mapped {
+            fm.stats.kfault_maps += 1;
+            fm.last_fault = (pc, addr);
+            pc
+        } else {
+            fm.stats.kredirects += 1;
+            if not_ram {
+                fm.stats.knot_ram += 1;
+            }
+            fm.last_fault = (0, 0);
+            slow
+        }
+    }
+
+    /// Maps the guest page at kernel VA `va` into the kernel window if a walk
+    /// at EL1 allows `acc` there to a global page of guest RAM, with the
+    /// pages around it the walk allows (read; writable where allowed), in
+    /// physically contiguous runs of one mapping each. Returns (mapped, the
+    /// page is not guest RAM).
+    fn fm_kernel_map(&mut self, va: u64, acc: Access) -> (bool, bool) {
+        let regs = self.state.mmu;
+        let h = self.fm.as_deref().unwrap().hpage();
+        let Ok(t) = mmu::translate_cached(&self.mem, &regs, 1, va, acc, &mut self.walk) else {
+            return (false, false);
+        };
+        let ps = t.page_shift;
+        if !t.global || (1u64 << ps) < h || mmu::tagged(va) {
+            return (false, false);
+        }
+        let page = 1u64 << ps;
+        let fva = va >> ps << ps;
+        let fpa = t.pa >> ps << ps;
+        let fm = self.fm.as_deref().unwrap();
+        if !fm.is_ram(fpa, page) {
+            return (false, true);
+        }
+        let block = (t.size_shift > ps).then_some(t.size_shift);
+        // The faulting page's run first (replacing a read-only one when a
+        // store needs it writable): the neighbours are a bonus.
+        let around = crate::fastmem::el1_around().max(page);
+        let lo = fva & !(around - 1);
+        let hi = lo.wrapping_add(around);
+        let wr = t.writable;
+        let mut pages: Vec<(u64, u64, bool, Option<u32>)> = Vec::with_capacity((around / page) as usize);
+        let mut v = lo;
+        while v != hi {
+            if v == fva {
+                pages.push((v, fpa, wr, block));
+            } else if fm.kernel_has(v).is_none() {
+                if let Ok(n) = mmu::translate_cached(&self.mem, &regs, 1, v, Access::Read, &mut self.walk) {
+                    if n.global && n.page_shift == ps && !mmu::tagged(v) {
+                        let npa = n.pa >> ps << ps;
+                        if fm.is_ram(npa, page) {
+                            pages.push((v, npa, n.writable, (n.size_shift > ps).then_some(n.size_shift)));
+                        }
+                    }
+                }
+            }
+            v = v.wrapping_add(page);
+        }
+        // Runs: consecutive VAs, contiguous PAs, one permission, one block.
+        let fm = self.fm.as_deref_mut().unwrap();
+        let mut mapped = false;
+        let mut i = 0;
+        while i < pages.len() {
+            let (v0, p0, w0, b0) = pages[i];
+            let mut j = i + 1;
+            while j < pages.len() {
+                let (v, p, w, b) = pages[j];
+                let k = (j - i) as u64 * page;
+                if v != v0.wrapping_add(k) || p != p0 + k || w != w0 || b != b0 || !fm.is_ram(p0, k + page) {
+                    break;
+                }
+                j += 1;
+            }
+            let len = (j - i) as u64 * page;
+            let has_fault = fva.wrapping_sub(v0) < len;
+            let ok = fm.kmap(v0, p0, len, w0, b0);
+            if has_fault {
+                mapped = ok;
+                if !ok {
+                    // Not as part of a run: on its own.
+                    mapped = fm.kmap(fva, fpa, page, wr, block);
+                }
+            }
+            i = j;
+        }
+        // A store needs it writable.
+        if mapped && matches!(acc, Access::Write) && fm.kernel_has(va) != Some(true) {
+            mapped = false;
+        }
+        (mapped, false)
     }
 
     /// Whether the block for code at physical `pa`, run at `el` now, is the
@@ -5066,6 +5204,214 @@ mod fastmem_tests {
         let mut m = Machine { cpu, cache, mem };
         m.switch(&t1, 1);
         (m, t1, t2)
+    }
+
+
+    // ------------------------------------------------------------ EL1 (kernel window)
+
+    const KCODE: u64 = 0xffff_fff8_0040_0000;
+    const K1: u64 = 0xffff_fff8_0010_0000;
+    const KRO: u64 = 0xffff_fff8_0010_1000;
+    const KNG: u64 = 0xffff_fff8_0010_2000;
+    const KDEV: u64 = 0xffff_fff8_0010_3000;
+    const KLOW: u64 = 0xffff_ff90_0000_0000;
+    const KTOP: u64 = 0xffff_ffff_ffff_f000;
+    const KBLK: u64 = 0xffff_fff8_0060_0000;
+    const KRUN: u64 = 0xffff_fff8_0080_0000;
+    /// EL1 read-only (AP 0b10), EL1 read/write (AP 0b00).
+    const KR: u64 = 2 << 6;
+    const KW: u64 = 0;
+
+    impl Tables {
+        /// A global 4 KiB page.
+        fn kpage(&mut self, va: u64, pa: u64, ap: u64) {
+            self.page(va, pa, ap);
+            let l1 = self.root + ((va >> 30) & 0x1ff) * 8;
+            let l2t = self.table(l1);
+            let l3t = self.table(l2t + ((va >> 21) & 0x1ff) * 8);
+            let at = l3t + ((va >> 12) & 0x1ff) * 8;
+            let d = self.mem.read_u64(at).unwrap();
+            self.mem.write_u64(at, d & !(1 << 11)).unwrap();
+        }
+    }
+
+    impl Machine {
+        /// Runs the program at `off` of the code page at EL1, from its
+        /// kernel mapping.
+        fn run_el1(&mut self, off: u64, x1: u64, x2: u64) -> (Stop, u64) {
+            let cpu = &mut self.cpu;
+            cpu.state.pstate = 0x3c5; // EL1h, masked
+            cpu.state.x[0] = 0;
+            cpu.state.x[1] = x1;
+            cpu.state.x[2] = x2;
+            cpu.state.pc = KCODE + off;
+            let stop = cpu.run(&mut self.cache);
+            (stop, cpu.state.x[0])
+        }
+    }
+
+    /// The test machine with a kernel window and kernel tables (TTBR1, T1SZ
+    /// 25, 4 KiB): the code page at KCODE, K1 read/write, KRO read-only,
+    /// KNG not global, KDEV outside RAM, KLOW below the window, KTOP the
+    /// top page, KBLK a 2 MiB block.
+    fn kmachine() -> (Machine, Tables, Tables) {
+        let (mut m, t1, _t2) = machine();
+        let mut k = Tables::new(&m.mem, RAM + 0xc_0000);
+        let code_pa = RAM + 0x10_0000;
+        k.kpage(KCODE, code_pa, KR);
+        k.kpage(K1, RAM + 0x70_0000, KW);
+        k.kpage(KRO, RAM + 0x70_1000, KR);
+        k.page(KNG, RAM + 0x70_2000, KW);
+        k.kpage(KDEV, 0x0900_0000, KW);
+        k.kpage(KLOW, RAM + 0x70_3000, KW);
+        k.kpage(KTOP, RAM + 0x70_4000, KW);
+        k.block(KBLK, RAM + 0xa0_0000, KW);
+        {
+            // The block global too.
+            let l2t = k.table(k.root + ((KBLK >> 30) & 0x1ff) * 8);
+            let at = l2t + ((KBLK >> 21) & 0x1ff) * 8;
+            let d = m.mem.read_u64(at).unwrap();
+            m.mem.write_u64(at, d & !(1 << 11)).unwrap();
+        }
+        for i in 0..8u64 {
+            k.kpage(KRUN + i * 0x1000, RAM + 0x78_0000 + i * 0x1000, KW);
+        }
+        let fm = m.cpu.fm.as_deref_mut().unwrap();
+        fm.add_kernel_window();
+        m.cpu.state.fk_base = fm.kernel_base();
+        m.cpu.state.mmu.ttbr1_el1 = k.root;
+        // T1SZ 25, TG1 4 KiB, besides what `machine` set.
+        m.cpu.state.mmu.tcr_el1 |= 25 << 16 | 2 << 30;
+        m.cpu.flush_all();
+        (m, t1, k)
+    }
+
+    #[test]
+    fn el1_loads_and_stores_go_through_the_kernel_window() {
+        let (mut m, _t1, _k) = kmachine();
+        let pa = RAM + 0x70_0000;
+        m.mem.write_u64(pa, 0x1111).unwrap();
+        m.mem.write_u64(pa + 0x10, 5).unwrap();
+        m.mem.write_u64(pa + 0x18, 7).unwrap();
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0x1111));
+        let first = m.stats();
+        assert_eq!(first.kfault_maps, 1, "{first:?}");
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0x1111));
+        assert_eq!(m.stats().kfaults, first.kfaults, "mapped: no fault the second time");
+        assert_eq!(m.run_el1(0x010, K1, 0xabcd), (Stop::Brk(2), 0xabcd));
+        assert_eq!(m.mem.read_u64(pa + 8).unwrap(), 0xabcd);
+        assert_eq!(m.run_el1(0x020, K1, 0), (Stop::Brk(3), 12));
+        assert_eq!(m.run_el1(0x040, K1, 0), (Stop::Brk(4), 0x1111 + 0xabcd));
+        assert_eq!(m.mem.read_u64(pa + 0x18).unwrap(), 0xabcd);
+        for _ in 0..2 {
+            m.mem.write_u64(pa, 0x1111).unwrap();
+            assert_eq!(m.run_el1(0x060, K1, 0x77), (Stop::Brk(5), 0x1111));
+            assert_eq!(m.cpu.state.x[3], 0, "the store-exclusive succeeded");
+            assert_eq!(m.mem.read_u64(pa).unwrap(), 0x77);
+        }
+        m.mem.write_u64(pa + 0x40, 9).unwrap();
+        assert_eq!(m.run_el1(0x070, K1 + 0x40, 0).0, Stop::Brk(6));
+        assert_eq!(m.mem.read_u64(pa + 0x40).unwrap(), 0);
+        m.mem.write_u64(pa + 0x100, 0x2222).unwrap();
+        assert_eq!(m.run_el1(0x090, K1, 0x100), (Stop::Brk(8), 0x2222));
+        assert_eq!(m.run_el1(0x080, K1 + 0x108, 0), (Stop::Brk(7), 0x2222));
+        // The guest's flags across window accesses.
+        for (x2, z) in [(0, 1), (3, 0)] {
+            assert_eq!(m.run_el1(0x0b0, K1, x2).0, Stop::Brk(10));
+            assert_eq!(m.cpu.state.x[4], z);
+            assert_eq!(m.run_el1(0x0c0, K1, x2).0, Stop::Brk(11));
+            assert_eq!(m.cpu.state.x[4], z);
+        }
+        let s = m.stats();
+        assert_eq!(s.kredirects, 0, "{s:?}");
+        assert_eq!(s.faults, 0, "no EL0 window fault: {s:?}");
+    }
+
+    #[test]
+    fn el1_accesses_the_window_cannot_serve_take_the_slow_path() {
+        let (mut m, _t1, _k) = kmachine();
+        for (i, va) in [KNG, KLOW, KTOP].into_iter().enumerate() {
+            let pa = RAM + 0x70_2000 + 0x1000 * i as u64;
+            m.mem.write_u64(pa + 0xff8, 0x100 + i as u64).unwrap();
+            for _ in 0..2 {
+                assert_eq!(m.run_el1(0x000, va + 0xff8, 0), (Stop::Brk(1), 0x100 + i as u64));
+            }
+        }
+        let s = m.stats();
+        // KNG (not global) faults and is never mapped; KLOW is below the
+        // window (its test sends it to the slow path); KTOP is mapped.
+        assert_eq!(s.kfault_maps, 1, "{s:?}");
+        assert_eq!(s.kredirects, 2, "{s:?}");
+        // The lower half at EL1 (TTBR0, a plain load): the slow path.
+        m.mem.write_u64(RAM + 0x20_0000, 0x4444).unwrap();
+        assert_eq!(m.run_el1(0x000, D1, 0), (Stop::Brk(1), 0x4444));
+        assert_eq!(m.stats().kfaults, s.kfaults);
+        // A store to a read-only kernel page: the guest's fault, nothing
+        // written (twice: the second time the page is mapped read-only).
+        m.mem.write_u64(RAM + 0x70_1000, 0x5555).unwrap();
+        assert_eq!(m.run_el1(0x000, KRO, 0), (Stop::Brk(1), 0x5555));
+        for _ in 0..2 {
+            assert_eq!(m.run_el1(0x0a0, KRO, 0x66).0, Stop::Exception);
+            assert_eq!(m.mem.read_u64(RAM + 0x70_1000).unwrap(), 0x5555);
+        }
+        // Not RAM: never mapped.
+        assert_eq!(m.cpu.fm_kernel_map(KDEV, Access::Read), (false, true));
+        assert_eq!(m.cpu.fm.as_deref().unwrap().kernel_has(KDEV), None);
+        // A tagged kernel pointer (no TBI1): the slow path, the guest's fault.
+        assert_eq!(m.run_el1(0x000, K1 & !(0xa5 << 56), 0).0, Stop::Exception);
+    }
+
+    #[test]
+    fn el1_kernel_window_follows_tlb_maintenance() {
+        let (mut m, _t1, mut k) = kmachine();
+        let (a, b) = (RAM + 0x70_0000, RAM + 0x71_0000);
+        m.mem.write_u64(a, 0xa).unwrap();
+        m.mem.write_u64(b, 0xb).unwrap();
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0xa));
+        // Remapped; a TLBI for another address space (or the ASID's whole
+        // non-global set) does not reach it, one of its VA does, whatever
+        // ASID it names.
+        k.kpage(K1, b, KW);
+        m.cpu.flush_user(7);
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0xa), "a TLB may keep it");
+        m.cpu.flush_va(K1 + 0x10, Some(9));
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0xb));
+        // An address-space switch keeps it; VMALLE1 drops it.
+        let f = m.stats().kfaults;
+        m.cpu.state.mmu.ttbr1_el1 = k.root | 5 << 48;
+        m.cpu.context_changed();
+        m.cpu.flush_low();
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0xb));
+        assert_eq!(m.stats().kfaults, f);
+        m.cpu.flush_all();
+        assert_eq!(m.run_el1(0x000, K1, 0), (Stop::Brk(1), 0xb));
+        assert_eq!(m.stats().kfaults, f + 1);
+        // A block: a TLBI of another of its pages drops what came from it.
+        m.mem.write_u64(RAM + 0xa0_1000, 0xc).unwrap();
+        assert_eq!(m.run_el1(0x000, KBLK + 0x1000, 0), (Stop::Brk(1), 0xc));
+        let l2t = k.table(k.root + ((KBLK >> 30) & 0x1ff) * 8);
+        let at = l2t + ((KBLK >> 21) & 0x1ff) * 8;
+        m.mem.write_u64(at, (RAM + 0xc0_0000) | 1 | 1 << 10).unwrap();
+        m.mem.write_u64(RAM + 0xc0_1000, 0xd).unwrap();
+        m.cpu.flush_va(KBLK + 0x1f_0000, None);
+        assert_eq!(m.run_el1(0x000, KBLK + 0x1000, 0), (Stop::Brk(1), 0xd));
+        // A run around a fault: its neighbours need no fault of their own;
+        // a TLBI of one page drops the run, and the others come back.
+        for i in 0..8u64 {
+            m.mem.write_u64(RAM + 0x78_0000 + i * 0x1000, 0x30 + i).unwrap();
+        }
+        let f = m.stats().kfaults;
+        for i in 0..8u64 {
+            assert_eq!(m.run_el1(0x000, KRUN + i * 0x1000, 0), (Stop::Brk(1), 0x30 + i));
+        }
+        assert_eq!(m.stats().kfaults, f + 1, "{:?}", m.stats());
+        k.kpage(KRUN + 0x3000, RAM + 0x79_0000, KW);
+        m.mem.write_u64(RAM + 0x79_0000, 0x99).unwrap();
+        m.cpu.flush_va(KRUN + 0x3000, None);
+        for i in 0..8u64 {
+            let want = if i == 3 { 0x99 } else { 0x30 + i };
+            assert_eq!(m.run_el1(0x000, KRUN + i * 0x1000, 0), (Stop::Brk(1), want));
+        }
     }
 
     const Q: u64 = 0x50_0000;
