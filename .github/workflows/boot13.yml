@@ -1,0 +1,29 @@
+name: boot13
+# Timed Ubuntu 26.04 GNOME boots (catalog image, fm16k kernel) under crate-run: clipboard / initrd variants.
+on:
+  push:
+    branches: [kegan-boot13-ci]
+jobs:
+  boots:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci-src }
+      - name: deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd kmod xz-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build crate-run
+        run: |
+          mkdir -p slirpstub && cc -O2 -fPIC -c ci-src/ci/boot13/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
+          export SLIRP_LIB_DIR=$PWD/slirpstub
+          (cd ci-src && cargo build -q --release -p crate-run)
+          cp ci-src/target/release/crate-run . && ln -s ci-src/ci ci
+          nproc; free -g
+      - name: prepare image
+        run: bash ci/boot13/prep.sh
+      - name: boots
+        run: python3 ci/boot13/boots.py ./crate-run 4 | tee -a $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results, path: "r-*.json" }
