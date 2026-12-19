@@ -185,9 +185,24 @@ pub(crate) fn kbits() -> u32 {
     }
 }
 
-/// Whether the kernel window serves only the bottom of the kernel half.
+/// Whether the kernel window serves only the bottom of the kernel half
+/// (`kbits` < 36 and not `CRATE_JIT_FASTMEM_EL1_TOP=1`, which makes a
+/// smaller window serve the top 2^kbits instead: image, vmalloc, vmemmap,
+/// fixmap of the fast-memory kernel with 35).
 pub(crate) fn kbottom() -> bool {
-    kbits() < KHALF
+    static TOP: OnceLock<bool> = OnceLock::new();
+    kbits() < KHALF && !*TOP.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_EL1_TOP").is_ok_and(|v| v == "1"))
+}
+
+/// log2 of what the window offsets count from: window offset
+/// `va + 2^korigin()` holds kernel VA `va` (the bottom mode: the 36-bit
+/// half's start; else the window's own size, it ends at 2^64).
+pub(crate) fn korigin() -> u32 {
+    if kbottom() {
+        KHALF
+    } else {
+        kbits()
+    }
 }
 
 /// `EOR`'s logical immediate for the bottom mode: bits 63..36.
@@ -196,7 +211,7 @@ pub(crate) const KHALF_MASK: u64 = !((1u64 << KHALF) - 1);
 /// The kernel window offset of kernel VA `va` (wrapping: anything at or
 /// above `ksize()` is outside).
 fn koff(va: u64) -> u64 {
-    va.wrapping_add(1 << KHALF)
+    va.wrapping_add(1 << korigin())
 }
 
 /// Guest code pages (physical, hashed into a bitmap: a collision only costs
@@ -1024,11 +1039,11 @@ fn setup(cpus: usize, memory: u64) -> Result<String, String> {
     // Where the address space is small (Apple systems), only the linear
     // map's RAM: 2^kbits >= the machine's RAM.
     if el1() {
-        let want = env_kbits().unwrap_or(if cfg!(target_vendor = "apple") {
-            (64 - memory.max(1 << 30).saturating_sub(1).leading_zeros()).clamp(30, KHALF)
-        } else {
-            KHALF
-        });
+        // The whole half (64 GiB a CPU): smaller windows measured slower
+        // (bench/fm-el1/RESULTS.md), so where it does not fit (iOS) EL1
+        // fastmem stays off.
+        let _ = memory;
+        let want = env_kbits().unwrap_or(KHALF);
         KBITS.store(want, Ordering::Relaxed);
         let len = (1u64 << want) + GUARD;
         let mut got = Vec::new();
@@ -1775,7 +1790,7 @@ impl Fastmem {
                 // `EOR` of the address with bits 63..36 is the offset.
                 k.base
             } else {
-                k.base.wrapping_add(1 << KHALF)
+                k.base.wrapping_add(1 << korigin())
             }
         })
     }
@@ -1785,7 +1800,7 @@ impl Fastmem {
     pub fn kva_of(&self, addr: u64) -> Option<u64> {
         let k = self.kwin.as_ref()?;
         let off = addr.wrapping_sub(k.base);
-        (off < ksize()).then(|| off.wrapping_sub(1 << KHALF))
+        (off < ksize()).then(|| off.wrapping_sub(1 << korigin()))
     }
 
     /// Whether `pa .. pa + len` lies in one RAM region the windows map.

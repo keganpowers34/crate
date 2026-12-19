@@ -1824,7 +1824,7 @@ impl Block {
                 b
             } else {
                 self.asm
-                    .emit(eon_asr_zr(b, anchor, crate::fastmem::KHALF));
+                    .emit(eon_asr_zr(b, anchor, crate::fastmem::kbits()));
                 self.asm.cbnz(true, b, fail);
                 anchor
             };
@@ -2011,7 +2011,7 @@ impl Block {
             self.asm.emit(ldr_imm(3, b, SP, offsets::FK_BASE));
             return (b, c);
         }
-        self.asm.emit(eon_asr_zr(c, va, crate::fastmem::KHALF));
+        self.asm.emit(eon_asr_zr(c, va, crate::fastmem::kbits()));
         self.asm.cbnz(true, c, slow);
         self.asm.emit(ldr_imm(3, b, SP, offsets::FK_BASE));
         (b, va)
@@ -2234,9 +2234,12 @@ impl Block {
         }
         // A 64-byte aligned block never crosses a page.
         let fm = self.fm_any();
+        let kfail = self.asm.label();
+        let stores = self.asm.label();
         if fm {
             let (wb, off) = if self.fm_kernel() {
-                self.emit_kernel_window_address(a, b, c, slow)
+                // Outside the kernel window: the software TLB (below).
+                self.emit_kernel_window_address(a, b, c, kfail)
             } else {
                 self.emit_window_address(a, b, c, slow)
             };
@@ -2246,6 +2249,27 @@ impl Block {
             self.emit_tlb_check(64, false, tlb, a, b, c, slow);
             self.asm.emit(add_reg(true, b, b, a, LSL, 0));
         }
+        if self.fm_kernel() {
+            // The software TLB's check for a block outside the kernel window,
+            // in the cold section, then the same stores at the host address
+            // it gives (RAM's own mapping: they never fault).
+            let was_cold = self.asm.is_cold();
+            let over = self.asm.label();
+            if was_cold {
+                self.asm.b(over);
+            }
+            self.asm.set_cold(true);
+            self.asm.bind(kfail);
+            let tlb = tlb_index(self.ctx.el, TlbKind::Store);
+            self.emit_tlb_check(64, false, tlb, a, b, c, slow);
+            self.asm.emit(add_reg(true, b, b, a, LSL, 0));
+            self.asm.b(stores);
+            self.asm.set_cold(was_cold);
+            if was_cold {
+                self.asm.bind(over);
+            }
+        }
+        self.asm.bind(stores);
         let (cold, start) = (self.asm.is_cold(), self.asm.here());
         for off in [0, 16, 32, 48] {
             self.asm.emit(stp(XZR, XZR, b, off));

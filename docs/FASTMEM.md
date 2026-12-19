@@ -1,3 +1,59 @@
+# fastmem for the guest kernel (EL1): kegan-fm-el1
+
+`CRATE_JIT_FASTMEM_EL1=1` (crate-run) or `crate_config_set_jit_fastmem_el1(config, true)` (the app), with fastmem
+itself on; **off by default**. The kernel's own loads and stores (not LDTR/STTR, which stay EL0's) of the kernel half go
+through a *kernel window* of each CPU instead of the software TLB. Everything else in this file (EL0 windows, the
+gate, iOS) is unchanged by it.
+
+**Translated code.** EL1 blocks of a CPU with a kernel window are translated with `Ctx::fastmem_el1` and keyed with
+mode bit 4 (so they are other blocks than the software-TLB ones, in the shared EL1 code, templates and pcache; the
+pcache fingerprint has `el1=`/`kbits=`). Per access:
+- whole half (`kbits` = 36, the default where address space is plenty): `EON c, XZR, va, ASR #36; CBNZ c, tlb;
+  LDR b, [state, #fk_base]; access [b, va]`. `EON` is zero exactly when bits 63..36 are all set; `fk_base` = window +
+  2^36, so `fk_base + va` (wrapping) = window + (va + 2^36). Same instruction count as EL0's window access.
+- bottom of the half only (`kbits` < 36, `kbottom`: iOS, where 64 GiB per CPU does not fit): `EOR c, va, #bits63..36;
+  LSR b, c, #kbits; CBNZ b, tlb; LDR b, [state, #fk_base]; access [b, c]`: the linear map's RAM (the guest's RAM
+  starts at PAGE_OFFSET with the fast-memory kernel: memstart is 1 GiB-aligned).
+- `tlb`: an address outside the window (lower half from EL1, the rest of the half in bottom mode, a tagged pointer)
+  runs the software TLB's usual inline check and access, in the cold section, and rejoins before the writeback.
+- groups test their anchor the same way (a failure runs the stretch's copy, access by access); DC ZVA too (its
+  failure: the slow path). No flags are touched (the host NZCV holds the guest's).
+
+**The kernel window** (`fastmem::KWin`): `2^kbits` + 2 MiB guard, reserved inaccessible per CPU (Apple systems:
+by `configure`, before the user windows, `2^ceil(log2 RAM)`). It belongs to no address space: kernel pages are global
+and TTBR1 is the same for every process. A fault in it (`Cpu::fm_kernel_fault`) walks the guest's tables at EL1 for the
+access and maps the page only if the walk allows it, the page is **global** and **guest RAM**; with it, the pages around
+it (1 MiB, `CRATE_JIT_FASTMEM_EL1_AROUND`) that a read walk allows, in runs of consecutive VAs and contiguous PAs with
+one permission, one host mapping each, not populated (no host memory for guest pages nobody touches). Writable only if
+EL1 may write. Otherwise the PC goes to the access's slow path (the guest's fault, device memory, ...).
+
+**TLB maintenance.** A TLBI of a kernel VA (any ASID, leaf or not; local, or posted by another CPU, which waits for
+every running CPU for kernel VAs, `Remote::asid` = None) unmaps every run holding its page, or the whole guest block it
+was mapped from; VMALLE1, range TLBIs, SCTLR.M/TCR/TTBR1-table changes (`flush_all`) empty the window; ASID changes
+(TTBR0, TTBR1.ASID with TCR.A1) and ASIDE1 do nothing to it (global pages only).
+
+**Demotion.** Code whose kernel-window accesses keep faulting only to be sent to the slow path is translated with the
+software TLB: its guest code page is marked (`fastmem::demote`, a bitmap reset per machine) and dropped everywhere like
+an IC IVAU (`Remote::CodePage`), from the next dispatcher visit. Triggers: device memory (any), a page TLBIs keep
+remapping (8 removals: the fixmap text-poke slot, 119k map/unmap cycles per boot before this), 4 redirects from one
+code page. Fault sites carry their code page (`CodeCache::fm_sites`); the shared EL1 code's sites are in
+`SharedCode::fm_sites` for every CPU's handler.
+
+**Safety (adds to points 1-10 above).**
+11. Address formation: `fk_base + va` with bits 63..36 of `va` set lies in [window, window + 2^36); bottom mode
+    `fk_base + c` with `c < 2^kbits`; groups add < 64 KiB (guard). `fk_base` is written only by Rust, to the CPU's own
+    kernel window or the dead window (CPUs without one never run mode-4 code: the bit is chosen per CPU and lookup).
+12. What the window holds: only global guest-RAM pages an EL1 walk allowed, as writable as EL1 may write them, removed
+    by any TLBI that names their page (or the block they came from) before that TLBI completes on this CPU (posted ones
+    are applied before this CPU runs guest code again; a poster waits for running CPUs). Like a TLB, it may keep a
+    translation the guest changed without a TLBI. Kernel windows are never shared between CPUs.
+13. Which code runs is a speed choice: a demoted or non-window block is ordinary software-TLB code.
+
+**Not done / limits.** No shared kernel window (iOS needs RAM-sized windows per CPU, which shrink the user windows'
+layout); unprivileged (LDTR/STTR) user copies still use the software TLB; the bottom mode assumes the 36-bit
+fast-memory kernel; numbers so far are qemu instruction counts (bench/fm-el1/RESULTS.md) - the native runner was
+unavailable.
+
 # fastmem: EL0 guest accesses checked by the host MMU (kegan-fastmem2, kegan-fastmem3)
 
 `kegan-fastmem2` is based on `kegan9-wip` (3c6816b). It carries the prototype from `kegan-fastmem` (f1745c8..cdfc4c4,
@@ -329,6 +385,9 @@ The argument above holds with these substitutions; each point says what changed 
 | `CRATE_JIT_STATS=1` | (fastmem3) also prints rests/wakes and ms in the fault handler, maps and unmaps |
 | `CRATE_RAM_THP=0` | no THP request for the memfd RAM |
 | `CRATE_RAM_PWRITE=1` | load images with `pwrite` even with THP |
+| `CRATE_JIT_FASTMEM_EL1=1` | (fm-el1) the kernel window for EL1 accesses; off by default |
+| `CRATE_JIT_FASTMEM_EL1_BITS=N` | (fm-el1) 30..36: kernel window size; < 36 = bottom of the half only (iOS default: RAM size) |
+| `CRATE_JIT_FASTMEM_EL1_AROUND=B` | (fm-el1) bytes mapped around a kernel-window fault, default 1 MiB |
 
 ## Remaining blockers before shipping
 
