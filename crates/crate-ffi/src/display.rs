@@ -492,6 +492,27 @@ pub unsafe extern "C" fn crate_input_scroll(machine: *mut Machine, dx: i32, dy: 
     }
 }
 
+/// Changes graphics permission for current and future displays in this process.
+#[unsafe(no_mangle)]
+pub extern "C" fn crate_host_set_foreground(foreground: bool, timeout_ms: u32) -> Status {
+    use crate_devices::virtio::gpu::activity::{HOST_GRAPHICS, TransitionError};
+    use std::time::Duration;
+
+    guarded(|| {
+        match HOST_GRAPHICS.set_foreground(foreground, Duration::from_millis(timeout_ms.into())) {
+            Ok(()) => Status::Ok,
+            Err(TransitionError::Timeout) => {
+                fail(Status::Timeout, "host graphics are still draining")
+            }
+            Err(TransitionError::Superseded) => fail(
+                Status::State,
+                "a newer host graphics request took precedence",
+            ),
+            Err(TransitionError::Renderer(message)) => fail(Status::State, message),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

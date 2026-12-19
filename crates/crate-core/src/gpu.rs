@@ -133,6 +133,14 @@ pub enum Timeline {
 }
 
 pub trait Renderer {
+    /// Stop independent submissions and drain earlier host work. Preserve
+    /// guest resources; resume is called even if the drain failed.
+    fn suspend(&mut self, _deadline: std::time::Instant) -> RendererResult<()> {
+        Err("the renderer cannot suspend host GPU access".into())
+    }
+
+    fn resume(&mut self) {}
+
     /// For log messages: the renderer and what it runs on.
     fn description(&self) -> String;
 

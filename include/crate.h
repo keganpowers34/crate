@@ -72,6 +72,15 @@ typedef void (*crate_log_fn)(void *context, crate_log_level level, const char *m
    from whichever thread made them. */
 void crate_set_log_callback(crate_log_fn fn, void *context, crate_log_level max);
 
+/* The host's GPU permission applies to the whole process, including machines
+   being created. Backgrounding closes graphics submission and waits at most
+   timeout_ms for all renderers. Only CRATE_OK confirms quiescence. CPUs and
+   network keep running. A timeout leaves the request in force. Foregrounding
+   wakes workers immediately. Call outside engine callbacks; create/free can
+   wait for foreground access to initialize or tear down a graphics driver. */
+#define CRATE_HAS_HOST_GRAPHICS_LIFECYCLE 1
+crate_status crate_host_set_foreground(bool foreground, uint32_t timeout_ms);
+
 /* ---------------------------------------------------------------- the machine's description */
 
 /* `machine` names a machine type. "virt" is the only one so far: a generic

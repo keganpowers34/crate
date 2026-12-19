@@ -57,15 +57,25 @@ fn cursor_config() -> QueueConfig {
 }
 
 fn machine(renderer: Option<RendererFactory>) -> Machine {
+    machine_with_activity(renderer, &activity::HOST_GRAPHICS)
+}
+
+fn machine_with_activity(
+    renderer: Option<RendererFactory>,
+    host: &activity::HostGraphics,
+) -> Machine {
     let memory = memory();
     let screen = Arc::new(Screen::default());
     screen.active.store(true, Ordering::Relaxed);
-    let mut gpu = Gpu::new(GpuConfig {
-        modes: vec![Mode::new(800, 600), Mode::new(640, 480)],
-        sink: screen.clone(),
-        renderer,
-        window: None,
-    })
+    let mut gpu = Gpu::with_activity(
+        GpuConfig {
+            modes: vec![Mode::new(800, 600), Mode::new(640, 480)],
+            sink: screen.clone(),
+            renderer,
+            window: None,
+        },
+        host,
+    )
     .unwrap();
     gpu.activate(Activation {
         memory: memory.clone(),
@@ -428,11 +438,27 @@ struct FakeState {
     fences: Vec<u64>,
     retire: usize,
     submitted: Vec<u32>,
+    resets: usize,
+    suspensions: usize,
+    drain: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 struct Fake(Arc<Mutex<FakeState>>);
 
 impl Renderer for Fake {
+    fn suspend(&mut self, _: Instant) -> RendererResult<()> {
+        let drain = {
+            let mut state = self.0.lock().unwrap();
+            state.suspensions += 1;
+            state.drain.take()
+        };
+        if let Some((started, release)) = drain {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Ok(())
+    }
+
     fn description(&self) -> String {
         "fake".into()
     }
@@ -490,7 +516,76 @@ impl Renderer for Fake {
     fn cursor_image(&mut self, _resource: u32) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.0.lock().unwrap().resets += 1;
+    }
+}
+
+fn fake_factory(state: &Arc<Mutex<FakeState>>) -> Option<RendererFactory> {
+    let state = state.clone();
+    Some(Box::new(move || Ok(Box::new(Fake(state)))))
+}
+
+#[test]
+fn background_keeps_graphics_requests_for_the_same_device() {
+    let host = activity::HostGraphics::default();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut m = machine_with_activity(fake_factory(&state), &host);
+    for word in 1..=16 {
+        host.set_foreground(false, Duration::from_secs(2)).unwrap();
+        let duplicate = host.set_foreground(false, Duration::ZERO);
+        let mut submit = header(CMD_SUBMIT_3D, 0, 0);
+        submit.extend(words(&[4, 0, word]));
+        m.send_at(&submit, 0);
+        let held = m.control.take_used().is_none();
+        host.set_foreground(true, Duration::ZERO).unwrap();
+        assert!(held && duplicate.is_ok());
+        wait_used(&mut m.control).expect("pending command");
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(state.submitted, (1..=16).collect::<Vec<_>>());
+    assert_eq!(state.suspensions, 16);
+    assert_eq!(state.resets, 0);
+}
+
+#[test]
+fn guest_can_reset_queues_while_the_renderer_waits_for_foreground() {
+    let host = activity::HostGraphics::default();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut m = machine_with_activity(fake_factory(&state), &host);
+    host.set_foreground(false, Duration::from_secs(2)).unwrap();
+    for _ in 0..8 {
+        m.gpu.reset();
+    }
+    let deferred = state.lock().unwrap().resets == 0;
+    host.set_foreground(true, Duration::ZERO).unwrap();
+    // A second synchronous reset orders the worker after resume. Dropping
+    // the GPU joins the worker, including all pending backend cleanup.
+    m.gpu.reset();
+    drop(m);
+    assert!(deferred);
+    assert_eq!(state.lock().unwrap().resets, 2);
+}
+
+#[test]
+fn foreground_cancels_background_waiters_during_a_slow_drain() {
+    let host = activity::HostGraphics::default();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let (started, waiting) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    state.lock().unwrap().drain = Some((started, held));
+    let mut m = machine_with_activity(fake_factory(&state), &host);
+    std::thread::scope(|s| {
+        let attempt = s.spawn(|| host.set_foreground(false, Duration::from_secs(3)));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let retry = host.set_foreground(false, Duration::ZERO);
+        host.set_foreground(true, Duration::ZERO).unwrap();
+        let result = attempt.join().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(retry, Err(activity::TransitionError::Timeout));
+        assert_eq!(result, Err(activity::TransitionError::Superseded));
+    });
+    assert_eq!(m.display(), [800, 600, 1]);
 }
 
 #[test]

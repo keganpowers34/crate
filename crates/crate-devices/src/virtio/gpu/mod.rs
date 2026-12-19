@@ -38,6 +38,7 @@
 //! connection makes it take the new preferred mode.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -137,6 +138,8 @@ const FENCE_POLL: Duration = Duration::from_micros(500);
 /// it off, so it is never left out.
 const REPLUG_AFTER: Duration = Duration::from_secs(1);
 
+pub mod activity;
+
 pub struct GpuConfig {
     /// Offered to the guest in this order; the first is the preferred size.
     pub modes: Vec<Mode>,
@@ -151,6 +154,10 @@ pub struct GpuConfig {
 
 /// What the device and its thread share.
 struct Work {
+    activity: activity::Request,
+    /// Some when neither the GPU worker nor its backend may submit work.
+    /// An error records that outstanding work could not be verified idle.
+    parked: Option<Result<(), String>>,
     /// Handed from DRIVER_OK to the thread.
     activation: Option<Activation>,
     /// Queues notified since the thread last looked: bit 0 control, bit 1
@@ -212,6 +219,8 @@ impl Work {
 }
 
 struct Shared {
+    parking: AtomicBool,
+    activity_changed: Condvar,
     work: Mutex<Work>,
     wake: Condvar,
     reset_done: Condvar,
@@ -274,13 +283,21 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(config: GpuConfig) -> crate_core::Result<Self> {
+        Self::with_activity(config, &activity::HOST_GRAPHICS)
+    }
+
+    fn with_activity(config: GpuConfig, host: &activity::HostGraphics) -> crate_core::Result<Self> {
         if config.modes.is_empty() {
             return Err(crate_core::Error::InvalidArgument(
                 "a display needs at least one mode".into(),
             ));
         }
         let shared = Arc::new(Shared {
+            parking: AtomicBool::new(false),
+            activity_changed: Condvar::new(),
             work: Mutex::new(Work {
+                activity: Default::default(),
+                parked: Some(Ok(())),
                 activation: None,
                 notified: 0,
                 resets_asked: 0,
@@ -297,6 +314,7 @@ impl Gpu {
             wake: Condvar::new(),
             reset_done: Condvar::new(),
         });
+        host.register(&shared);
         let (ready, started) = mpsc::channel();
         let sink = config.sink;
         let factory = config.renderer;
@@ -305,6 +323,8 @@ impl Gpu {
         let thread = std::thread::Builder::new()
             .name("crate-gpu".into())
             .spawn(move || {
+                let _lifetime = activity::WorkerLifetime(thread_shared.clone());
+                thread_shared.begin_creation();
                 let renderer = factory.and_then(|make| match make() {
                     Ok(renderer) => {
                         info!("virtio-gpu: 3D on {}", renderer.description());
@@ -340,9 +360,6 @@ impl Gpu {
                     trace: std::env::var_os("CRATE_GPU_TRACE").is_some(),
                 };
                 worker.run();
-                let mut w = thread_shared.work.lock().unwrap();
-                w.gone = true;
-                thread_shared.reset_done.notify_all();
             })
             .map_err(|e| crate_core::Error::NoMemory(format!("the GPU thread: {e}")))?;
         let (capsets, blobs) = started.recv().unwrap_or((0, false));
@@ -669,10 +686,15 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
-        loop {
+        'worker: loop {
             let (notified, refresh, reset, activation) = {
                 let mut w = self.shared.work.lock().unwrap();
                 loop {
+                    if let Some(deadline) = w.activity.park_by {
+                        drop(w);
+                        self.park(deadline);
+                        continue 'worker;
+                    }
                     if w.exit {
                         drop(w);
                         self.shut_down();
@@ -718,7 +740,8 @@ impl Worker {
                 )
             };
             if let Some(asked) = reset {
-                self.reset();
+                self.release_queues();
+                self.retire();
                 self.shared.work.lock().unwrap().resets_done = asked;
                 self.shared.reset_done.notify_all();
             }
@@ -746,6 +769,41 @@ impl Worker {
         }
     }
 
+    fn park(&mut self, deadline: Instant) {
+        let result = self
+            .renderer
+            .as_mut()
+            .map_or(Ok(()), |r| r.suspend(deadline));
+        let shared = self.shared.clone();
+        let mut w = shared.work.lock().unwrap();
+        w.parked = Some(result);
+        shared.activity_changed.notify_all();
+        let mut queues_released = false;
+        while w.activity.park_by.is_some() {
+            if w.resets_asked != w.resets_done {
+                // Reset must release the guest's descriptors and blob mappings
+                // immediately. No queue can be reactivated until we resume.
+                if !queues_released {
+                    drop(w);
+                    self.release_queues();
+                    queues_released = true;
+                    w = shared.work.lock().unwrap();
+                }
+                w.resets_done = w.resets_asked;
+                shared.reset_done.notify_all();
+            }
+            if w.activity.park_by.is_some() {
+                w = shared.wake.wait(w).unwrap();
+            }
+        }
+        w.parked = None;
+        w.refresh = true;
+        drop(w);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resume();
+        }
+    }
+
     fn activate(&mut self, activation: Activation) {
         let mut queues = activation.queues.into_iter();
         self.control = queues.next();
@@ -762,7 +820,7 @@ impl Worker {
     /// Lets go of the queues at once, and of the renderer's resources once
     /// no CPU can reach a blob the window showed (a reset must not wait for
     /// the CPUs: one of them is waiting for it).
-    fn reset(&mut self) {
+    fn release_queues(&mut self) {
         self.control = None;
         self.cursor = None;
         self.interrupt = None;
@@ -790,7 +848,6 @@ impl Worker {
             scanout.blob = None;
             scanout.cursor = Cursor::default();
         }
-        self.retire();
     }
 
     /// Finishes the unmappings the CPUs have caught up with, in order.
@@ -846,6 +903,11 @@ impl Worker {
     fn run_control(&mut self) {
         let mut used = false;
         loop {
+            if self.shared.parking.load(Ordering::Acquire) {
+                self.control_waiting = true;
+                self.shared.poke(|w| w.notified |= 1);
+                break;
+            }
             // An unmapping in progress holds the queue back.
             if !self.retiring.is_empty() {
                 self.control_waiting = true;
@@ -972,6 +1034,10 @@ impl Worker {
     fn run_cursor(&mut self) {
         let mut used = false;
         loop {
+            if self.shared.parking.load(Ordering::Acquire) {
+                self.shared.poke(|w| w.notified |= 2);
+                break;
+            }
             let Some(queue) = &mut self.cursor else {
                 return;
             };

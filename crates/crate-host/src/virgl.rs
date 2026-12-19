@@ -286,6 +286,11 @@ functions!(VirglFunctions {
 });
 
 // What Venus needs besides: virglrenderer 1.0 and later have them all.
+functions!(VenusActivity {
+    virgl_renderer_suspend_venus: fn(u64) -> c_int;
+    virgl_renderer_resume_venus: fn();
+});
+
 functions!(BlobFunctions {
     virgl_renderer_context_create_with_flags: fn(u32, u32, u32, *const c_char) -> c_int;
     virgl_renderer_resource_create_blob: fn(*const BlobArgs) -> c_int;
@@ -298,6 +303,7 @@ functions!(BlobFunctions {
 
 // The OpenGL ES functions this module calls itself, from eglGetProcAddress.
 functions!(GlFunctions {
+    glFinish: fn();
     glGenFramebuffers: fn(i32, *mut u32);
     glBindFramebuffer: fn(u32, u32);
     glFramebufferTexture2D: fn(u32, u32, u32, u32, i32);
@@ -328,6 +334,9 @@ type SetLogCallback =
 
 /// What virglrenderer's callbacks reach: the EGL display and contexts.
 struct Gl {
+    /// Guest EGL contexts, in addition to the primary context. Each has
+    /// its own pending commands, even when their textures are shared.
+    guest_contexts: RefCell<Vec<EglContext>>,
     egl: EglFunctions,
     display: EglDisplay,
     config: EglConfig,
@@ -504,6 +513,9 @@ extern "C" fn create_gl_context(
     // and textures cross between virglrenderer's contexts, and its fences
     // are waited on in another context than the one that made them.
     let context = gl.create_context(gl.primary, param.major, param.minor);
+    if !context.is_null() {
+        gl.guest_contexts.borrow_mut().push(context);
+    }
     if gl.debug {
         debug!(
             "virgl: created {context:?} ({}.{}, shared {})",
@@ -524,6 +536,9 @@ extern "C" fn create_gl_context(
 extern "C" fn destroy_gl_context(cookie: *mut c_void, context: *mut c_void) {
     // SAFETY: as in write_fence.
     let gl = unsafe { &*(cookie as *const Gl) };
+    gl.guest_contexts
+        .borrow_mut()
+        .retain(|&live| live != context);
     // SAFETY: a context made by create_gl_context.
     unsafe { (gl.egl.eglDestroyContext)(gl.display, context) };
 }
@@ -597,6 +612,7 @@ const EGL_NAMES: &[&str] = &["libEGL.so.1"];
 
 /// virglrenderer and the EGL state it runs on.
 struct Inner {
+    venus_activity: Option<VenusActivity>,
     virgl: VirglFunctions,
     /// With Venus: started with it, and every function it needs there.
     blobs: Option<BlobFunctions>,
@@ -632,6 +648,7 @@ impl Inner {
         let virgl_library = Library::open(&library_names("CRATE_VIRGLRENDERER", VIRGL_NAMES))?;
         let egl = EglFunctions::load(|name| egl_library.symbol(name))?;
         let virgl = VirglFunctions::load(|name| virgl_library.symbol(name))?;
+        let venus_activity = VenusActivity::load(|name| virgl_library.symbol(name)).ok();
         let blobs = if venus {
             match BlobFunctions::load(|name| virgl_library.symbol(name)) {
                 Ok(f) => Some(f),
@@ -707,6 +724,7 @@ impl Inner {
             primary: ptr::null_mut(),
             surface: ptr::null_mut(),
             retired: RefCell::new(Vec::new()),
+            guest_contexts: RefCell::default(),
             retired_rings: RefCell::new(Vec::new()),
             debug: std::env::var_os("CRATE_GL_DEBUG").is_some(),
         });
@@ -788,6 +806,7 @@ impl Inner {
         Ok(Inner {
             virgl,
             blobs: blobs.filter(|_| venus_up),
+            venus_activity,
             functions,
             framebuffer,
             gl,
@@ -1016,6 +1035,7 @@ impl Virgl {
 
 impl Drop for Virgl {
     fn drop(&mut self) {
+        Renderer::resume(self);
         if let Some(mut inner) = self.inner.take() {
             let parked = inner.park();
             *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kept(inner, parked));
@@ -1032,6 +1052,57 @@ fn status(what: &str, code: c_int) -> RendererResult<()> {
 }
 
 impl Renderer for Virgl {
+    fn suspend(&mut self, deadline: std::time::Instant) -> RendererResult<()> {
+        let inner = self.inner();
+        let gl = &inner.gl;
+        // Finish shared GL work while Venus can still signal dependencies.
+        // Always close Venus afterwards, including when EGL has lost a context.
+        let gl_result = if lost() {
+            Err(GPU_LOST.to_owned())
+        } else {
+            let saved = gl.current();
+            let result = std::iter::once(gl.primary)
+                .chain(gl.guest_contexts.borrow().iter().copied())
+                .try_for_each(|context| {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("timed out draining OpenGL contexts".into());
+                    }
+                    if !gl.make_current(context) {
+                        return Err(format!("draining OpenGL: {}", gl.error()));
+                    }
+                    // SAFETY: this live context is current on its owning thread.
+                    unsafe { (inner.functions.glFinish)() };
+                    Ok(())
+                });
+            gl.restore(saved);
+            result
+        };
+        let venus_result = match &inner.venus_activity {
+            Some(hooks) => {
+                let ns = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_nanos();
+                // SAFETY: the threaded render server exports this ABI and the
+                // engine owns its single virglrenderer instance.
+                let code =
+                    unsafe { (hooks.virgl_renderer_suspend_venus)(ns.min(u64::MAX.into()) as u64) };
+                status("draining Vulkan queues", code)
+            }
+            None if inner.blobs.is_some() => {
+                Err("the Venus library cannot suspend independent Vulkan submissions".into())
+            }
+            None => Ok(()),
+        };
+        gl_result.and(venus_result)
+    }
+
+    fn resume(&mut self) {
+        if let Some(hooks) = &self.inner().venus_activity {
+            // SAFETY: the companion to suspend, including after a timeout.
+            unsafe { (hooks.virgl_renderer_resume_venus)() };
+        }
+    }
+
     fn description(&self) -> String {
         self.inner
             .as_ref()
