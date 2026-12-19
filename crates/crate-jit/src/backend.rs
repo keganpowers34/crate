@@ -5341,6 +5341,9 @@ mod fastmem_tests {
         let fm = m.cpu.fm.as_deref_mut().unwrap();
         if kwin {
             fm.add_kernel_window();
+        } else {
+            // Even with CRATE_JIT_FASTMEM_EL1=1 in the environment.
+            fm.drop_kernel_window();
         }
         m.cpu.state.fk_base = fm.kernel_base();
         m.cpu.state.mmu.ttbr1_el1 = k.root;

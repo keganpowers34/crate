@@ -1770,6 +1770,9 @@ impl Fastmem {
     /// Gives this CPU a kernel window whatever the environment says (tests).
     #[cfg(test)]
     pub fn add_kernel_window(&mut self) {
+        if self.kwin.is_some() {
+            return;
+        }
         let base = os_reserve(None, ksize() + GUARD).expect("a kernel window");
         self.kwin = Some(KWin {
             base,
@@ -1779,6 +1782,15 @@ impl Fastmem {
             churn: Default::default(),
             no_map: FastSet::default(),
         });
+    }
+
+    /// Takes this CPU's kernel window away, whatever the environment said
+    /// (tests; before any code ran).
+    #[cfg(test)]
+    pub fn drop_kernel_window(&mut self) {
+        if let Some(k) = self.kwin.take() {
+            os_release(k.base, ksize() + GUARD);
+        }
     }
 
     /// The base EL1 fastmem code adds to a kernel VA (`CpuState::fk_base`):
