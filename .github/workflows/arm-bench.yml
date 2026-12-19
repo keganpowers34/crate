@@ -1,6 +1,7 @@
 name: boot13
 # Timed Ubuntu 26.04 GNOME boots (catalog image, fm16k kernel) under crate-run: clipboard / initrd variants.
 on:
+  workflow_dispatch:
   push:
     branches: [kegan-boot13-ci]
 jobs:
