@@ -238,6 +238,7 @@ fn build(config: &Config, fastmem: bool) -> Result<(VirtMachine, Vec<Arc<AppDisp
         kernel,
         raw_kernel: false,
         initrd: config.initrd.clone(),
+        initrd_prefix: config.initrd_prefix.clone(),
         cmdline: config.cmdline.clone(),
         disks,
         networks,

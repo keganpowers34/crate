@@ -108,6 +108,11 @@ pub struct VirtConfig {
     /// kvm-unit-tests' `.flat` images).
     pub raw_kernel: bool,
     pub initrd: Option<PathBuf>,
+    /// Archives loaded in this order right before the initrd, as if the
+    /// files were concatenated (Linux unpacks every newc archive it finds,
+    /// later files replacing earlier ones). Spares the caller a temporary
+    /// initrd-sized copy just to add a few files.
+    pub initrd_prefix: Vec<PathBuf>,
     pub cmdline: String,
     /// virtio block devices: vda, vdb, ... in this order.
     pub disks: Vec<Arc<dyn BlockBackend>>,
@@ -216,11 +221,7 @@ impl VirtMachine {
         } else {
             boot::parse_image(read(&config.kernel, "kernel")?)?
         };
-        let initrd = config
-            .initrd
-            .as_ref()
-            .map(|p| read(p, "initrd"))
-            .transpose()?;
+        let initrd = read_initrd(&config.initrd_prefix, config.initrd.as_ref())?;
         let placement = boot::place(
             RAM_BASE,
             config.memory,
@@ -611,6 +612,32 @@ fn random_seed() -> Option<[u8; 64]> {
     Some(seed)
 }
 
+
+/// The initrd as the guest sees it: every prefix archive, then the initrd,
+/// read straight into one buffer (no second initrd-sized copy).
+fn read_initrd(prefix: &[PathBuf], initrd: Option<&PathBuf>) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let parts: Vec<(&PathBuf, &str)> = prefix
+        .iter()
+        .map(|p| (p, "initrd prefix"))
+        .chain(initrd.map(|p| (p, "initrd")))
+        .collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let total: u64 = parts
+        .iter()
+        .map(|(p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    let mut data = Vec::with_capacity(total as usize);
+    for (path, what) in parts {
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_to_end(&mut data))
+            .map_err(|e| Error::io(format!("reading the {what} {}", path.display()), e))?;
+    }
+    Ok(Some(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +758,27 @@ mod tests {
     }
 
     #[test]
+    fn initrd_prefixes_load_in_order_before_the_initrd() {
+        let dir = std::env::temp_dir().join(format!("crate-initrd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        std::fs::write(&c, b"initrd").unwrap();
+        assert_eq!(read_initrd(&[], None).unwrap(), None);
+        assert_eq!(read_initrd(&[], Some(&c)).unwrap().unwrap(), b"initrd");
+        assert_eq!(
+            read_initrd(&[a.clone(), b.clone()], Some(&c)).unwrap().unwrap(),
+            b"firstsecondinitrd"
+        );
+        assert!(matches!(
+            read_initrd(&[dir.join("missing")], Some(&c)),
+            Err(Error::Io { .. })
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn refuses_bad_configurations() {
         let config = |cpus, memory| VirtConfig {
             raw_kernel: false,
@@ -738,6 +786,7 @@ mod tests {
             memory,
             kernel: "/nonexistent".into(),
             initrd: None,
+            initrd_prefix: Vec::new(),
             cmdline: String::new(),
             disks: Vec::new(),
             networks: Vec::new(),

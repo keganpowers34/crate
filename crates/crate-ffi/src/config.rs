@@ -102,6 +102,8 @@ pub struct Config {
     pub(crate) jit_fastmem: bool,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
+    /// `crate_config_add_initrd_prefix`, in order.
+    pub(crate) initrd_prefix: Vec<PathBuf>,
     pub(crate) cmdline: String,
     pub(crate) disks: Vec<Disk>,
     pub(crate) networks: Vec<Network>,
@@ -200,6 +202,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         jit_fastmem: false,
         kernel: None,
         initrd: None,
+        initrd_prefix: Vec::new(),
         cmdline: String::new(),
         disks: Vec::new(),
         networks: Vec::new(),
@@ -488,6 +491,28 @@ pub unsafe extern "C" fn crate_config_set_initrd(
         with(config, |c| match path_arg(path, "initrd path") {
             Ok(p) => {
                 c.initrd = Some(p);
+                Status::Ok
+            }
+            Err(status) => status,
+        })
+    }
+}
+
+/// `crate_config_add_initrd_prefix`.
+///
+/// # Safety
+///
+/// As for `crate_config_set_kernel`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_add_initrd_prefix(
+    config: *mut Config,
+    path: *const c_char,
+) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| match path_arg(path, "initrd prefix path") {
+            Ok(p) => {
+                c.initrd_prefix.push(p);
                 Status::Ok
             }
             Err(status) => status,

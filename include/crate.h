@@ -186,6 +186,12 @@ size_t crate_jit_fastmem_status(char *buf, size_t len);
    tree itself. */
 crate_status crate_config_set_kernel(crate_config *config, const char *path);
 crate_status crate_config_set_initrd(crate_config *config, const char *path);
+/* Loads `path` before the initrd, as if the two files were concatenated
+   (Linux unpacks every newc archive in the initrd; later files win). Call
+   once per archive, in order. The machine reads them when it is created.
+   Spares the app writing an initrd-sized temporary copy to add a few files. */
+#define CRATE_HAS_INITRD_PREFIX 1
+crate_status crate_config_add_initrd_prefix(crate_config *config, const char *path);
 crate_status crate_config_set_cmdline(crate_config *config, const char *cmdline);
 
 /* ---------------------------------------------------------------- disks */

@@ -31,6 +31,7 @@ usage: crate-run --kernel IMAGE [options]
 
   --kernel PATH            arm64 Linux Image, raw or gzip-compressed
   --initrd PATH            initial ramdisk
+  --initrd-prefix PATH     an archive loaded before the initrd; repeatable
   --cmdline STRING         kernel command line (default: console=ttyAMA0)
   --disk PATH[,ro]         a virtio disk; repeat for vdb, vdc, ...
   --cpus N                 default 1
@@ -66,6 +67,7 @@ The serial console (ttyAMA0) is this terminal. Ctrl-A x quits.";
 struct Args {
     kernel: PathBuf,
     initrd: Option<PathBuf>,
+    initrd_prefix: Vec<PathBuf>,
     cmdline: String,
     disks: Vec<(PathBuf, bool)>,
     cpus: usize,
@@ -154,6 +156,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
     let mut args = Args {
         kernel: PathBuf::new(),
         initrd: None,
+        initrd_prefix: Vec::new(),
         cmdline: "console=ttyAMA0".into(),
         disks: Vec::new(),
         cpus: 1,
@@ -184,6 +187,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
         match flag.as_str() {
             "--kernel" => kernel = Some(PathBuf::from(value()?)),
             "--initrd" => args.initrd = Some(value()?.into()),
+            "--initrd-prefix" => args.initrd_prefix.push(value()?.into()),
             "--cmdline" => args.cmdline = value()?,
             "--disk" => {
                 let v = value()?;
@@ -457,6 +461,7 @@ fn run(args: Args) -> Result<StopReason> {
         kernel: args.kernel.clone(),
         raw_kernel: args.raw,
         initrd: args.initrd.clone(),
+        initrd_prefix: args.initrd_prefix.clone(),
         cmdline: args.cmdline.clone(),
         disks,
         networks,
