@@ -1,0 +1,160 @@
+diff -ru a/src/tcp.h b/src/tcp.h
+--- a/src/tcp.h	2026-12-20 01:28:31.298312122 +0000
++++ b/src/tcp.h	2026-12-20 01:28:55.083693919 +0000
+@@ -41,8 +41,16 @@
+ #define PR_SLOWHZ 2 /* 2 slow timeouts per second (approx) */
+ #define PR_FASTHZ 5 /* 5 fast timeouts per second (not important) */
+ 
+-#define TCP_SNDSPACE 1024 * 128
+-#define TCP_RCVSPACE 1024 * 128
++/*
++ * Socket buffer sizes. With window scaling (RFC 7323, see tcp_wscale) the
++ * guest-facing window is the buffer's size, so a bigger buffer keeps more
++ * data in flight per connection: SLIRP_TCP_SPACE_KB (default 512 with
++ * scaling, the old 128 without).
++ */
++int tcp_space(void);
++int tcp_wscale(void);
++#define TCP_SNDSPACE tcp_space()
++#define TCP_RCVSPACE tcp_space()
+ #define TCP_MAXSEG_MAX 32768
+ 
+ /*
+diff -ru a/src/tcp_input.c b/src/tcp_input.c
+--- a/src/tcp_input.c	2026-12-20 01:28:31.298360947 +0000
++++ b/src/tcp_input.c	2026-12-20 01:28:55.085003052 +0000
+@@ -57,6 +57,19 @@
+ 
+ static void tcp_dooptions(struct tcpcb *tp, uint8_t *cp, int cnt,
+                           struct tcpiphdr *ti);
++
++/*
++ * Both sides offered window scaling in their SYNs: from now on windows are
++ * shifted (RFC 7323 2.2). Otherwise neither is.
++ */
++static void tcp_apply_scale(struct tcpcb *tp)
++{
++    if ((tp->t_flags & (TF_RCVD_SCALE | TF_REQ_SCALE)) ==
++        (TF_RCVD_SCALE | TF_REQ_SCALE)) {
++        tp->snd_scale = tp->requested_s_scale;
++        tp->rcv_scale = tp->request_r_scale;
++    }
++}
+ static void tcp_xmit_timer(register struct tcpcb *tp, int rtt);
+ 
+ static int tcp_reass(register struct tcpcb *tp, register struct tcpiphdr *ti,
+@@ -442,7 +455,10 @@
+     if (tp->t_state == TCPS_CLOSED)
+         goto drop;
+ 
++    /* Windows in SYN segments are never scaled (RFC 7323 2.2). */
+     tiwin = ti->ti_win;
++    if (!(tiflags & TH_SYN))
++        tiwin <<= tp->snd_scale;
+ 
+     /*
+      * Segment received on connection.
+@@ -771,6 +787,7 @@
+         if (tiflags & TH_ACK && SEQ_GT(tp->snd_una, tp->iss)) {
+             soisfconnected(so);
+             tp->t_state = TCPS_ESTABLISHED;
++            tcp_apply_scale(tp);
+ 
+             tcp_reass(tp, (struct tcpiphdr *)0, (struct mbuf *)0);
+             /*
+@@ -956,6 +973,9 @@
+         if (SEQ_GT(tp->snd_una, ti->ti_ack) || SEQ_GT(ti->ti_ack, tp->snd_max))
+             goto dropwithreset;
+         tp->t_state = TCPS_ESTABLISHED;
++        tcp_apply_scale(tp);
++        /* This ACK's window was scaled, but tiwin was read unscaled. */
++        tiwin = (uint32_t)ti->ti_win << tp->snd_scale;
+         /*
+          * The sent SYN is ack'ed with our sequence number +1
+          * The first data byte already in the buffer will get
+@@ -1425,6 +1445,15 @@
+             NTOHS(mss);
+             tcp_mss(tp, mss); /* sets t_maxseg */
+             break;
++
++        case TCPOPT_WINDOW:
++            if (optlen != TCPOLEN_WINDOW)
++                continue;
++            if (!(ti->ti_flags & TH_SYN))
++                continue;
++            tp->t_flags |= TF_RCVD_SCALE;
++            tp->requested_s_scale = MIN(cp[2], TCP_MAX_WINSHIFT);
++            break;
+         }
+     }
+ }
+diff -ru a/src/tcp_output.c b/src/tcp_output.c
+--- a/src/tcp_output.c	2026-12-20 01:28:31.298424688 +0000
++++ b/src/tcp_output.c	2026-12-20 01:28:55.085290484 +0000
+@@ -270,6 +270,23 @@
+             mss = htons((uint16_t)tcp_mss(tp, 0));
+             memcpy((char *)(opt + 2), (char *)&mss, sizeof(mss));
+             optlen = 4;
++
++            /*
++             * Offer window scaling in a SYN, and in a SYN+ACK only if the
++             * peer offered it: enough shift for the whole receive buffer.
++             */
++            if ((tp->t_flags & TF_REQ_SCALE) &&
++                ((flags & TH_ACK) == 0 || (tp->t_flags & TF_RCVD_SCALE))) {
++                tp->request_r_scale = 0;
++                while (tp->request_r_scale < TCP_MAX_WINSHIFT &&
++                       ((uint32_t)TCP_MAXWIN << tp->request_r_scale) <
++                           so->so_rcv.sb_datalen)
++                    tp->request_r_scale++;
++                opt[optlen++] = TCPOPT_NOP;
++                opt[optlen++] = TCPOPT_WINDOW;
++                opt[optlen++] = TCPOLEN_WINDOW;
++                opt[optlen++] = tp->request_r_scale;
++            }
+         }
+     }
+ 
+diff -ru a/src/tcp_subr.c b/src/tcp_subr.c
+--- a/src/tcp_subr.c	2026-12-20 01:28:31.298468036 +0000
++++ b/src/tcp_subr.c	2026-12-20 01:28:55.084364617 +0000
+@@ -42,6 +42,30 @@
+ /* Don't do rfc1323 performance enhancements */
+ #define TCP_DO_RFC1323 0
+ 
++/* Window scaling towards the guest: on unless SLIRP_WSCALE=0. */
++int tcp_wscale(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *v = getenv("SLIRP_WSCALE");
++        on = !(v && v[0] == '0');
++    }
++    return on;
++}
++
++int tcp_space(void)
++{
++    static int space = 0;
++    if (!space) {
++        const char *v = getenv("SLIRP_TCP_SPACE_KB");
++        long kb = v ? strtol(v, NULL, 10) : 0;
++        if (kb < 16 || kb > 16384)
++            kb = tcp_wscale() ? 512 : 128;
++        space = (int)kb * 1024;
++    }
++    return space;
++}
++
+ /*
+  * Tcp initialization
+  */
+@@ -255,6 +279,8 @@
+             TCP_MAXSEG_MAX);
+ 
+     tp->t_flags = TCP_DO_RFC1323 ? (TF_REQ_SCALE | TF_REQ_TSTMP) : 0;
++    if (tcp_wscale())
++        tp->t_flags |= TF_REQ_SCALE;
+     tp->t_socket = so;
+ 
+     /*

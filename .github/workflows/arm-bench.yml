@@ -8,7 +8,7 @@ on:
         description: "comma-separated branches/commits to compare (first = baseline)"
         default: "kegan8"
       suite:
-        description: "boot | mp | pcache | exc | custom"
+        description: "boot | mp | pcache | exc | custom | net (net: real libslirp 4.9.7, last ref also built as <ref>-ws with ci/libslirp-4.9.7-wscale.patch)"
         default: "mp"
       initrd:
         description: "custom suite: initrd file (bench-initrd.cpio, mp-initrd.cpio, exc-initrd.cpio, pcache-initrd.cpio)"
@@ -45,6 +45,19 @@ jobs:
           # network, so link the same no-op stub the rico harness uses.
           mkdir -p slirpstub && cc -O2 -fPIC -c ci/ci/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
           export SLIRP_LIB_DIR=$PWD/slirpstub
+          if [ "${{ inputs.suite }}" = net ]; then
+            # The app's libslirp (4.9.7), static, on the runner's GLib; plus the window-scaling patch.
+            sudo apt-get install -y -qq meson ninja-build libglib2.0-dev pkg-config
+            curl -sSfL -o slirp.tgz https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.7/libslirp-v4.9.7.tar.gz
+            echo "d2567fa06a6357c7755d61c67293b2c0bf069b3f2173bde6b76cf768529a1938  slirp.tgz" | sha256sum -c
+            for v in plain ws; do
+              rm -rf s-$v && mkdir s-$v && tar xzf slirp.tgz -C s-$v --strip-components=1
+              [ $v = ws ] && (cd s-$v && patch -p1 < ../ci/ci/libslirp-4.9.7-wscale.patch)
+              (cd s-$v && meson setup b -Ddefault_library=static --buildtype=release -q >/dev/null && ninja -C b libslirp.a >/dev/null)
+              mkdir -p slirp-$v && cp s-$v/b/libslirp.a slirp-$v/
+            done
+            export SLIRP_LIB_DIR=$PWD/slirp-plain RUSTFLAGS="-C link-arg=-lglib-2.0"
+          fi
           mkdir -p bins
           IFS=, read -ra R <<< "${{ inputs.refs }}"
           for ref in "${R[@]}"; do
@@ -52,6 +65,10 @@ jobs:
             echo "$ref = $(git -C src rev-parse --short HEAD) $(git -C src log -1 --format=%s | cut -c1-80)" | tee -a bins/REFS.txt
             (cd src && cargo build -q --release -p crate-run) || { echo "BUILD FAILED: $ref" | tee -a $GITHUB_STEP_SUMMARY; exit 1; }
             cp src/target/release/crate-run "bins/crate-run-${ref//\//_}"
+            if [ "${{ inputs.suite }}" = net ] && [ "$ref" = "${R[-1]}" ]; then
+              (cd src && touch crates/crate-host/build.rs && SLIRP_LIB_DIR=$PWD/../slirp-ws cargo build -q --release -p crate-run) || exit 1
+              cp src/target/release/crate-run "bins/crate-run-${ref//\//_}-ws"
+            fi
             if [ "${{ inputs.tests }}" = "true" ]; then
               (cd src && cargo test --release --no-fail-fast --workspace --exclude crate-hvf --lib --bins -- --skip answers_arp_for_the_host 2>&1 | tail -40 > ../bins/test-lib-${ref//\//_}.txt; echo "lib EXIT ${PIPESTATUS[0]}" >> ../bins/test-lib-${ref//\//_}.txt) || true
               (cd src && ITERS=2000 cargo test --release --no-fail-fast -p crate-jit --test smoke --test translate_speed --test shared_code --test el0_random 2>&1 | tail -40 > ../bins/test-jit-${ref//\//_}.txt; echo "jit EXIT ${PIPESTATUS[0]}" >> ../bins/test-jit-${ref//\//_}.txt) || true
@@ -80,8 +97,13 @@ jobs:
           base=https://github.com/${{ github.repository }}/releases/download/bench-assets
           curl -sSfLO $base/vmlinuz -O $base/SHA256SUMS
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
+          if [ "${{ inputs.suite }}" = net ]; then
+            curl -sSfLO $base/net-initrd.cpio.zst -O $base/NET-SHA256SUMS -O $base/fm16k-vmlinuz
+            sudo apt-get install -y -qq libglib2.0-0t64 || true
+          fi
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
+          [ -f NET-SHA256SUMS ] && sha256sum -c NET-SHA256SUMS
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
         run: |
@@ -96,6 +118,11 @@ jobs:
             mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
             pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
             exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
+            net)    L=$(basename "${R[-1]//\//_}")
+                    B="$B --bin ${L}-ws=bins/crate-run-${L}-ws"
+                    B="$B --bin ${L}-off=bins/crate-run-${L}"; E="$E --env ${L}-off=CRATE_NET_FAST=0"
+                    python3 ci/ci/net_bench.py $B $E -n $N -j 1 --cpus $C --size 64 --wl dl,up,dlnull,dl4,rr --out r-net.jsonl
+                    cp r-net.jsonl r-net.json ;;
             custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
                     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
           esac
