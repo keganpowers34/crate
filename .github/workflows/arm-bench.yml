@@ -53,7 +53,7 @@ jobs:
             for v in plain ws; do
               rm -rf s-$v && mkdir s-$v && tar xzf slirp.tgz -C s-$v --strip-components=1
               [ $v = ws ] && (cd s-$v && patch -p1 < ../ci/ci/libslirp-4.9.7-wscale.patch)
-              (cd s-$v && meson setup b -Ddefault_library=static --buildtype=release -q >/dev/null && ninja -C b libslirp.a >/dev/null)
+              (cd s-$v && meson setup b -Ddefault_library=static --buildtype=release >/dev/null && ninja -C b libslirp.a >/dev/null)
               mkdir -p slirp-$v && cp s-$v/b/libslirp.a slirp-$v/
             done
             export SLIRP_LIB_DIR=$PWD/slirp-plain RUSTFLAGS="-C link-arg=-lglib-2.0"
