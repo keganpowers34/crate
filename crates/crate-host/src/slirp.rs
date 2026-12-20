@@ -11,6 +11,17 @@
 //! sockets, runs its timers, feeds it the guest's frames and delivers the
 //! frames slirp sends. Frames from the guest reach that thread through a
 //! queue and a pipe that wakes its poll.
+//!
+//! The link's MTU is 65520 bytes unless `CRATE_NET_MTU` (or
+//! [`UserNet::with_mtu`]) says otherwise, `CRATE_NET_FAST=0` making it
+//! Ethernet's 1500 again: libslirp then makes TCP segments of ~64 KiB for a
+//! guest that takes them (virtio-net offers it the MTU), the biggest cut in
+//! per-packet work there is. After each round of its loop the thread tells
+//! the device the burst is over (one interrupt for all of it), and while
+//! the device says its backlog is full it stops reading the host's sockets,
+//! so the guest is not sent frames it would have to drop. While traffic
+//! flows it logs a `slirp:` line every 10 s (rounds, frames each way, the
+//! longest round's work), unless `CRATE_NET_STATS=0`.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -19,9 +30,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate_core::net::{FrameSink, NetBackend};
+use crate_core::net::{ETHERNET_MTU, FrameSink, NetBackend};
 use crate_core::{Error, Result, debug, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +46,13 @@ pub struct PortForward {
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 /// Frames waiting for the slirp thread beyond this are dropped.
 const TX_LIMIT: usize = 1024;
+/// The default MTU: libslirp's largest (IF_MTU_MAX 65521), rounded down.
+pub const BIG_MTU: u16 = 65520;
+const MIN_MTU: u16 = 576;
+const MAX_MTU: u16 = 65521;
+/// How long a paused thread sleeps before looking at the device again, if
+/// nothing wakes it.
+const PAUSE_POLL_MS: u32 = 20;
 
 struct Shared {
     tx: Mutex<VecDeque<Vec<u8>>>,
@@ -57,6 +75,7 @@ pub struct UserNet {
     shared: Arc<Shared>,
     forwards: Vec<PortForward>,
     ipv6: bool,
+    mtu: u16,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -69,6 +88,31 @@ impl UserNet {
     /// fec0::/64, the host fec0::2 and the DNS forwarder fec0::3, the guest
     /// configuring itself from router advertisements.
     pub fn with_ipv6(forwards: Vec<PortForward>, ipv6: bool) -> Result<Arc<Self>> {
+        Self::with_mtu(forwards, ipv6, None)
+    }
+
+    /// The MTU a link gets: `mtu` (None or 0 for the default, BIG_MTU unless
+    /// CRATE_NET_FAST=0), CRATE_NET_MTU over both, kept within what libslirp
+    /// takes.
+    pub fn link_mtu(mtu: Option<u16>) -> u16 {
+        Self::link_mtu_from(mtu, |k| std::env::var(k).ok())
+    }
+
+    fn link_mtu_from(mtu: Option<u16>, get: impl Fn(&str) -> Option<String>) -> u16 {
+        let fast = !get("CRATE_NET_FAST").is_some_and(|v| v.trim() == "0");
+        let default = if fast { BIG_MTU } else { ETHERNET_MTU };
+        let chosen = get("CRATE_NET_MTU")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .or(mtu)
+            .filter(|&m| m != 0)
+            .unwrap_or(default);
+        chosen.clamp(MIN_MTU, MAX_MTU)
+    }
+
+    /// As [`with_ipv6`](Self::with_ipv6), with the link's MTU (see
+    /// [`link_mtu`](Self::link_mtu)).
+    pub fn with_mtu(forwards: Vec<PortForward>, ipv6: bool, mtu: Option<u16>) -> Result<Arc<Self>> {
+        let mtu = Self::link_mtu(mtu);
         let mut fds = [0; 2];
         // SAFETY: pipe writes two descriptors into the array.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -97,6 +141,7 @@ impl UserNet {
             }),
             forwards,
             ipv6,
+            mtu,
             thread: Mutex::new(None),
         }))
     }
@@ -120,9 +165,10 @@ impl NetBackend for UserNet {
         let shared = self.shared.clone();
         let forwards = self.forwards.clone();
         let ipv6 = self.ipv6;
+        let mtu = self.mtu;
         let thread = std::thread::Builder::new()
             .name("crate-slirp".into())
-            .spawn(move || run(shared, forwards, ipv6))
+            .spawn(move || run(shared, forwards, ipv6, mtu))
             .expect("spawning the slirp thread");
         *self.thread.lock().unwrap() = Some(thread);
     }
@@ -138,6 +184,18 @@ impl NetBackend for UserNet {
         if was_empty {
             self.shared.wake();
         }
+    }
+
+    fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    fn flushes(&self) -> bool {
+        true
+    }
+
+    fn rx_ready(&self) {
+        self.shared.wake();
     }
 }
 
@@ -260,6 +318,45 @@ struct Context {
     start: Instant,
     timers: Vec<*mut Timer>,
     pollfds: Vec<libc::pollfd>,
+    /// The device's backlog is full: slirp's sockets are polled for
+    /// everything but reading.
+    paused: bool,
+    stats: LoopStats,
+}
+
+/// What the slirp thread did since its last stats line.
+#[derive(Default)]
+struct LoopStats {
+    rounds: u64,
+    timeouts: u64,
+    paused: u64,
+    frames_in: u64,
+    bytes_in: u64,
+    frames_out: u64,
+    bytes_out: u64,
+    /// The longest round's work, poll's wait left out.
+    longest: Duration,
+    busy: Duration,
+}
+
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+impl LoopStats {
+    fn line(&self, secs: f64) -> String {
+        format!(
+            "slirp: last {secs:.1} s: {} rounds ({} timed out, {} paused), guest sent {} frames {:.2} MB, \
+             got {} frames {:.2} MB, work {:.1} ms (longest round {:.2} ms)",
+            self.rounds,
+            self.timeouts,
+            self.paused,
+            self.frames_in,
+            self.bytes_in as f64 / 1e6,
+            self.frames_out,
+            self.bytes_out as f64 / 1e6,
+            self.busy.as_secs_f64() * 1e3,
+            self.longest.as_secs_f64() * 1e3,
+        )
+    }
 }
 
 impl Context {
@@ -284,6 +381,8 @@ unsafe extern "C" fn send_packet(buf: *const c_void, len: usize, opaque: *mut c_
         )
     };
     // Unwinding into libslirp would abort the app.
+    ctx.stats.frames_out += 1;
+    ctx.stats.bytes_out += len as u64;
     crate_core::catch_panic("delivering a packet to the guest", || {
         if let Some(sink) = ctx.shared.sink.get() {
             sink.deliver(frame);
@@ -370,13 +469,13 @@ unsafe extern "C" fn add_poll(fd: c_int, events: c_int, opaque: *mut c_void) -> 
     // SAFETY: libslirp passes our context.
     let ctx = unsafe { context(opaque) };
     let mut ev = 0;
-    if events & POLL_IN != 0 {
+    if events & POLL_IN != 0 && !ctx.paused {
         ev |= libc::POLLIN;
     }
     if events & POLL_OUT != 0 {
         ev |= libc::POLLOUT;
     }
-    if events & POLL_PRI != 0 {
+    if events & POLL_PRI != 0 && !ctx.paused {
         ev |= libc::POLLPRI;
     }
     ctx.pollfds.push(libc::pollfd {
@@ -436,7 +535,12 @@ fn in6_addr(a: Ipv6Addr) -> In6Addr {
     In6Addr(a.octets())
 }
 
-fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
+/// libslirp's if_mtu/if_mru for a link MTU: 0 (its default, 1500) for Ethernet's.
+fn slirp_mtu(mtu: u16) -> usize {
+    if mtu == ETHERNET_MTU { 0 } else { mtu as usize }
+}
+
+fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool, mtu: u16) {
     let prefix6 = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0);
     let config = SlirpConfig {
         version: 4,
@@ -458,8 +562,8 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
         vnameserver6: in6_addr(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3)),
         vdnssearch: std::ptr::null(),
         vdomainname: std::ptr::null(),
-        if_mtu: 0,
-        if_mru: 0,
+        if_mtu: slirp_mtu(mtu),
+        if_mru: slirp_mtu(mtu),
         disable_host_loopback: false,
         enable_emu: false,
         outbound_addr: std::ptr::null(),
@@ -474,7 +578,11 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
         start: Instant::now(),
         timers: Vec::new(),
         pollfds: Vec::new(),
+        paused: false,
+        stats: LoopStats::default(),
     });
+    let stats_on = std::env::var("CRATE_NET_STATS").map_or(true, |v| v.trim() != "0");
+    let mut stats_since = Instant::now();
     let opaque: *mut c_void = (&raw mut *ctx).cast();
     // SAFETY: config and the callbacks outlive the instance, which is cleaned
     // up below before ctx is dropped.
@@ -485,7 +593,7 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
     }
     // SAFETY: returns a static string.
     let version = unsafe { CStr::from_ptr(slirp_version_string()) };
-    debug!("slirp {} started", version.to_string_lossy());
+    debug!("slirp {} started, mtu {mtu}", version.to_string_lossy());
 
     for f in &forwards {
         // SAFETY: slirp is live and this is its thread.
@@ -530,6 +638,10 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
             .map(|e| (e - now).clamp(0, 1000) as u32)
             .min()
             .unwrap_or(1000);
+        ctx.paused = ctx.shared.sink.get().is_some_and(|s| s.congested());
+        if ctx.paused {
+            timeout = timeout.min(PAUSE_POLL_MS);
+        }
         // SAFETY: slirp is live, this is its thread, and add_poll gets ctx.
         unsafe { slirp_pollfds_fill_socket(slirp, &mut timeout, add_poll, opaque) };
         // SAFETY: pollfds is a valid array of its length.
@@ -541,12 +653,18 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
             )
         };
 
+        let woke = Instant::now();
+        ctx.stats.rounds += 1;
+        ctx.stats.timeouts += (ready == 0) as u64;
+        ctx.stats.paused += ctx.paused as u64;
         if ctx.pollfds[0].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 64];
             // SAFETY: reads into a valid buffer from our own non-blocking pipe.
             while unsafe { libc::read(wake_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
         }
         let frames: Vec<Vec<u8>> = ctx.shared.tx.lock().unwrap().drain(..).collect();
+        ctx.stats.frames_in += frames.len() as u64;
+        ctx.stats.bytes_in += frames.iter().map(|f| f.len() as u64).sum::<u64>();
         for frame in frames {
             // SAFETY: slirp is live and the frame is a valid buffer.
             unsafe { slirp_input(slirp, frame.as_ptr(), frame.len() as c_int) };
@@ -574,6 +692,20 @@ fn run(shared: Arc<Shared>, forwards: Vec<PortForward>, ipv6: bool) {
             };
             // SAFETY: the callback and its argument as libslirp gave them.
             unsafe { cb(cb_opaque) };
+        }
+        // One interrupt for everything this round delivered.
+        if let Some(sink) = ctx.shared.sink.get() {
+            sink.flush();
+        }
+        let work = woke.elapsed();
+        ctx.stats.busy += work;
+        ctx.stats.longest = ctx.stats.longest.max(work);
+        if stats_on && stats_since.elapsed() >= STATS_EVERY {
+            if ctx.stats.frames_in + ctx.stats.frames_out > 0 {
+                info!("{}", ctx.stats.line(stats_since.elapsed().as_secs_f64()));
+            }
+            ctx.stats = LoopStats::default();
+            stats_since = Instant::now();
         }
     }
     // SAFETY: slirp is live; nothing uses it after this.
@@ -636,6 +768,23 @@ mod tests {
             assert_eq!(r, 0);
             assert_ne!(on, 0);
         }
+    }
+
+    #[test]
+    fn picks_the_link_mtu() {
+        let none = |_: &str| None;
+        assert_eq!(UserNet::link_mtu_from(None, none), BIG_MTU);
+        assert_eq!(UserNet::link_mtu_from(Some(0), none), BIG_MTU);
+        assert_eq!(UserNet::link_mtu_from(Some(1500), none), 1500);
+        assert_eq!(UserNet::link_mtu_from(Some(9000), none), 9000);
+        let off = |k: &str| (k == "CRATE_NET_FAST").then(|| "0".to_string());
+        assert_eq!(UserNet::link_mtu_from(None, off), ETHERNET_MTU);
+        let env = |k: &str| (k == "CRATE_NET_MTU").then(|| "70000".to_string());
+        assert_eq!(UserNet::link_mtu_from(Some(1500), env), 1500, "unparsable: the caller's");
+        let env = |k: &str| (k == "CRATE_NET_MTU").then(|| "100".to_string());
+        assert_eq!(UserNet::link_mtu_from(Some(9000), env), MIN_MTU);
+        assert_eq!(slirp_mtu(1500), 0);
+        assert_eq!(slirp_mtu(65520), 65520);
     }
 
     struct Frames(Mutex<Vec<Vec<u8>>>);

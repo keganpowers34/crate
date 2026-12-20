@@ -200,8 +200,12 @@ fn build(config: &Config, fastmem: bool) -> Result<(VirtMachine, Vec<Arc<AppDisp
     let mut networks = Vec::new();
     for network in &config.networks {
         networks.push(NetworkConfig {
-            backend: UserNet::with_ipv6(network.forwards.clone(), network.ipv6)
-                .map_err(fail_with)?,
+            backend: UserNet::with_mtu(
+                network.forwards.clone(),
+                network.ipv6,
+                Some(network.mtu),
+            )
+            .map_err(fail_with)?,
             mac: network.mac,
         });
     }

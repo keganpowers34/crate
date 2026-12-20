@@ -232,6 +232,13 @@ crate_status crate_config_set_network_mac(crate_config *config, uint32_t network
 /* IPv6 beside IPv4 on that network. Off by default. */
 crate_status crate_config_set_network_ipv6(crate_config *config, uint32_t network, bool enabled);
 
+/* The link's MTU, 576 to 65521; 0 (the default) is 65520, or 1500 when the
+   environment has CRATE_NET_FAST=0. The guest's virtio-net driver learns it
+   (VIRTIO_NET_F_MTU) and user-mode networking takes frames that big, so a
+   TCP stream moves in ~64 KiB packets; 1500 is plain Ethernet, as before.
+   CRATE_NET_MTU in the environment overrides it. */
+crate_status crate_config_set_network_mtu(crate_config *config, uint32_t network, uint16_t mtu);
+
 typedef enum crate_protocol {
     CRATE_TCP,
     CRATE_UDP,

@@ -41,6 +41,8 @@ pub(crate) struct Network {
     pub mac: Option<[u8; 6]>,
     pub ipv6: bool,
     pub forwards: Vec<PortForward>,
+    /// 0: the default (65520 bytes; 1500 with CRATE_NET_FAST=0).
+    pub mtu: u16,
 }
 
 pub type OutputFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize);
@@ -666,6 +668,34 @@ pub unsafe extern "C" fn crate_config_set_network_ipv6(
                 Status::Ok
             }
             Err(status) => status,
+        })
+    }
+}
+
+/// `crate_config_set_network_mtu`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_network_mtu(
+    config: *mut Config,
+    index: u32,
+    mtu: u16,
+) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            if mtu != 0 && !(576..=65521).contains(&mtu) {
+                return fail(Status::InvalidArgument, format!("MTU {mtu} is outside 576-65521"));
+            }
+            match network(c, index) {
+                Ok(n) => {
+                    n.mtu = mtu;
+                    Status::Ok
+                }
+                Err(status) => status,
+            }
         })
     }
 }
