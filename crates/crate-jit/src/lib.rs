@@ -22,4 +22,7 @@ pub mod state;
 pub mod translate;
 
 /// Fastmem for the next machine, and what it found (see `fastmem`).
-pub use fastmem::{configure as fastmem_configure, status as fastmem_status};
+pub use fastmem::{
+    LAZY_DEFAULT as FASTMEM_LAZY_DEFAULT, configure as fastmem_configure, set_lazy as fastmem_set_lazy,
+    status as fastmem_status,
+};

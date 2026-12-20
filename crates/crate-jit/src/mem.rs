@@ -946,11 +946,16 @@ impl Cpu {
             // The running address space's fastmem window gets the page too,
             // so EL0 code finds it there without a fault (pages the kernel
             // touched for it with LDTR/STTR, or a slow path's). Not with lazy
-            // promotion (`fastmem::hot_samples`): there most fills are for
+            // promotion (`fastmem::hot_samples`, `fastmem::lazy` unless
+            // `lazy_fills`): there most fills are for
             // software-TLB code, which never looks in the window, and a map
             // costs ten fills (and its unmap as much again).
             if el == 0 && !t.global {
-                if let Some(fm) = self.fm.as_deref_mut().filter(|f| f.hot_need == 0 && f.promoted()) {
+                if let Some(fm) = self
+                    .fm
+                    .as_deref_mut()
+                    .filter(|f| f.hot_need == 0 && (f.lazy == 0 || crate::fastmem::lazy_fills()) && f.promoted())
+                {
                     if fm.map(piece_va, piece_pa, t.writable, t.size_shift) {
                         fm.stats.fill_maps += 1;
                     }

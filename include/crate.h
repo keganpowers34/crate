@@ -175,6 +175,16 @@ crate_status crate_config_set_jit_cache(crate_config *config, const char *path,
  * environment variable CRATE_JIT_FASTMEM=1 turns it on for crate-run. */
 crate_status crate_config_set_jit_fastmem(crate_config *config, bool on);
 
+/* Fast memory during app launches (lazy per-block promotion): with fast
+ * memory on, a program's code first runs its software-TLB translation and
+ * each block gets its fast-memory translation only after about `executions`
+ * runs, so start-up code that runs once is translated once and only memory
+ * that hot code touches is mapped into the windows. 0 turns it off (then
+ * fast memory waits until a program's start-up is over, as before); a
+ * negative value keeps crate's default (or CRATE_JIT_FASTMEM_LAZY for
+ * crate-run). Read at crate_machine_create. */
+crate_status crate_config_set_jit_fastmem_lazy(crate_config *config, int32_t executions);
+
 /* What fast memory did for the last machine created: a line starting "on:"
  * (window size, fault delivery, the guest kernel once it booted) or "off:"
  * and why. Writes at most `len` bytes, NUL included, to `buf` (NULL with

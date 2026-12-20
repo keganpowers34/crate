@@ -650,6 +650,9 @@ pub(crate) struct Counters {
     pub ic_calls: u64,
     /// Jump-cache misses resolved by a call from the lookup, without an exit.
     pub jc_calls: u64,
+    /// Lazy fastmem promotion: block entry counters that ran out in a
+    /// lazily promoted address space (`Exit::Hot`).
+    pub hot_exits: u64,
     /// Exits by system register (system words by their op0..op2 fields).
     pub sysregs: std::collections::BTreeMap<u16, u64>,
 }
@@ -761,6 +764,9 @@ impl Cpu {
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
+            if fm.lazy != 0 {
+                cpu.state.hot.fill(fm.lazy as u16);
+            }
         } else if let Some(dead) = crate::fastmem::dead_window() {
             // Fastmem code never runs here, but if it did its accesses must
             // land in a window that is never mapped.
@@ -859,6 +865,10 @@ impl Cpu {
                         chain = Some((site, epoch));
                     }
                 }
+                Some(Exit::Hot) => {
+                    self.state.pc = self.state.next_pc;
+                    self.fm_hot_block(cache);
+                }
                 Some(Exit::Call) => {
                     let syn = self.state.exception_syndrome;
                     let imm = (syn & 0xffff) as u32;
@@ -949,6 +959,7 @@ impl Cpu {
             mpidr: self.mpidr,
             guard_slots: None,
             fastmem: false,
+            count: 0,
         };
         let (pa, size_shift, global) = match self.fetch.lookup(el, pc) {
             Some(hit) => hit,
@@ -968,6 +979,9 @@ impl Cpu {
             },
         };
         ctx.fastmem = self.fm_code(el, pa);
+        if el == 0 && !ctx.fastmem {
+            ctx.count = self.fm.as_deref().map_or(0, |f| f.lazy as u16);
+        }
         if el == 0 {
             if let Some(fm) = self.fm.as_deref_mut() {
                 fm.note_miss();
@@ -1238,13 +1252,35 @@ impl Cpu {
         let n = (crate::fastmem::around() * 4096 / h).max(1);
         if let (true, Some(va)) = (mapped && n > 1, va) {
             let first = va & !(n * h - 1);
+            // Runs of neighbours that are physically contiguous with the
+            // same permissions go in one host call each (`fastmem::batch`):
+            // (first VA, first PA, pages, writable).
+            let mut run: Option<(u64, u64, u64, bool)> = None;
+            let batch = crate::fastmem::batch();
             for v in (first..first + n * h).step_by(h as usize) {
-                if v == va & !(h - 1) || self.fm.as_deref().unwrap().has(v) {
+                let skip = v == va & !(h - 1) || self.fm.as_deref().unwrap().has(v);
+                let page = if skip || !batch { None } else { self.fm_walk_host_page(v) };
+                if let Some((r0, p0, k, w0)) = run {
+                    if page.is_some_and(|(pa, w)| pa == p0 + k * h && w == w0) {
+                        run = Some((r0, p0, k + 1, w0));
+                        continue;
+                    }
+                    let got = self.fm.as_deref_mut().unwrap().map_run(r0, p0, k, w0);
+                    self.fm.as_deref_mut().unwrap().stats.around_maps += got;
+                    run = None;
+                }
+                if skip {
                     continue;
                 }
-                if self.fm_map_host_page(v, Access::Read).0 {
+                if let Some((pa, w)) = page {
+                    run = Some((v, pa, 1, w));
+                } else if self.fm_map_host_page(v, Access::Read).0 {
                     self.fm.as_deref_mut().unwrap().stats.around_maps += 1;
                 }
+            }
+            if let Some((r0, p0, k, w0)) = run {
+                let got = self.fm.as_deref_mut().unwrap().map_run(r0, p0, k, w0);
+                self.fm.as_deref_mut().unwrap().stats.around_maps += got;
             }
         }
         let fm = self.fm.as_deref_mut().unwrap();
@@ -1301,6 +1337,22 @@ impl Cpu {
         (ok, !ok)
     }
 
+    /// For fault-around batches: the guest physical address of the host page
+    /// at `va` (aligned) and whether EL0 may write it, if EL0 may read it,
+    /// it is not global, and it is exactly one guest page at a host-page
+    /// aligned PA. Anything else (guest pages smaller than a host page, block
+    /// mappings, which `Fastmem::map` records for TLBIs) is `None` and takes
+    /// `fm_map_host_page`'s way.
+    fn fm_walk_host_page(&mut self, va: u64) -> Option<(u64, bool)> {
+        let h = self.fm.as_deref()?.hpage();
+        let regs = self.state.mmu;
+        let t = mmu::translate_cached(&self.mem, &regs, 0, va, Access::Read, &mut self.walk).ok()?;
+        if t.global || t.size_shift != h.trailing_zeros() || va & (h - 1) != 0 || t.pa & (h - 1) != 0 {
+            return None;
+        }
+        Some((t.pa, t.writable))
+    }
+
     /// This thread cannot catch this CPU's window faults (no exception
     /// port): the CPU runs without fastmem from now on, before any fastmem
     /// code of it ran (`set_current` is asked before translated code first
@@ -1310,7 +1362,44 @@ impl Cpu {
         if let Some(fm) = self.fm.as_deref() {
             self.state.fm_base = fm.dead_base();
         }
+        self.state.fm_lazy = 0;
         self.fm = None;
+    }
+
+    /// Lazy promotion: the block at the PC ran out its entry counter in a
+    /// lazily promoted address space (`Exit::Hot`). It is hot from now on,
+    /// so the lookup that follows finds (or makes) its fastmem translation;
+    /// the guarded chains into its page fail once so they find it too.
+    /// Chains within the page need nothing: a software-TLB block is never
+    /// chained to a fastmem one and back (`CodeCache::is_fm_code`).
+    fn fm_hot_block(&mut self, cache: &mut CodeCache) {
+        self.counters.hot_exits += 1;
+        if self.el() != 0 || !self.fm.as_deref().is_some_and(|f| f.lazy_on()) {
+            return;
+        }
+        let pc = self.state.pc;
+        // The fetch cache may have lost the page since the block was found
+        // (blocks reached through the jump cache or chains never look).
+        let pa = match self.fetch.lookup(0, pc) {
+            Some((pa, _, _)) => pa,
+            None => match mmu::translate_cached(
+                &self.mem,
+                &self.state.mmu,
+                0,
+                pc,
+                Access::Execute,
+                &mut self.walk,
+            ) {
+                Ok(t) => {
+                    self.fetch.insert(0, pc, &t);
+                    t.pa
+                }
+                Err(_) => return,
+            },
+        };
+        if self.fm.as_deref_mut().unwrap().make_hot(pa) {
+            cache.unchain_into(pa);
+        }
     }
 
     /// Whether the block for code at physical `pa`, run at `el` now, is the
@@ -1549,6 +1638,7 @@ impl Cpu {
             let ps = mmu::ttbr0_page_shift(&self.state.mmu);
             fm.va_ok = crate::fastmem::guest_va_ok(t0sz, on, ps) && fm.pages_ok(ps);
             self.state.fm_base = fm.switch(on.then_some(key));
+            self.state.fm_lazy = fm.lazy_on() as u32;
         }
     }
 
@@ -1871,6 +1961,9 @@ impl Cpu {
                 if let Some((asid, _)) = promoted {
                     self.retire_contexts(Some(asid));
                 }
+                if let Some(fm) = self.fm.as_deref() {
+                    self.state.fm_lazy = fm.lazy_on() as u32;
+                }
                 if self.fm.is_some() {
                     self.fm_sample(cache);
                 }
@@ -2013,6 +2106,10 @@ impl Cpu {
                     if let (Some(site), true) = (site, cacheable) {
                         chain = Some((site, epoch));
                     }
+                }
+                Some(Exit::Hot) => {
+                    self.state.pc = self.state.next_pc;
+                    self.fm_hot_block(cache);
                 }
                 Some(Exit::WaitForInterrupt) => {
                     self.state.pc = self.state.next_pc;

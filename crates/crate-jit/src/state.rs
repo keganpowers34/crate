@@ -231,6 +231,11 @@ pub enum Exit {
     Undefined = 5,
     /// A service call (SVC/HVC/SMC); the kind is in `exception_kind`.
     Call = 6,
+    /// Lazy fastmem promotion (`fastmem::lazy`): the block at `next_pc`
+    /// counted down to zero at its entry in an address space that runs
+    /// fastmem code; the dispatcher makes it hot, then goes on there as for
+    /// a Branch.
+    Hot = 7,
 }
 
 impl Exit {
@@ -243,6 +248,7 @@ impl Exit {
             4 => Exit::WaitForEvent,
             5 => Exit::Undefined,
             6 => Exit::Call,
+            7 => Exit::Hot,
             _ => return None,
         })
     }
@@ -357,6 +363,12 @@ pub struct CpuState {
     /// Set when the guest invalidated the instruction cache or changed what
     /// translations depend on; the dispatcher acts on it after the exit.
     pub flush_cache: u32,
+    /// Non-zero while the running address space is lazily promoted to
+    /// fastmem (`fastmem::Fastmem::lazy_on`): a software-TLB block whose
+    /// entry counter runs out then exits (`Exit::Hot`) instead of starting
+    /// its count again. Only the dispatcher writes it.
+    pub fm_lazy: u32,
+    pub fm_lazy_pad: u32,
 
     /// How many jump-cache lookups missed, and how many there were (with
     /// CRATE_JIT_STATS=1) (statistics).
@@ -393,6 +405,24 @@ pub struct CpuState {
 
     /// The jump caches for EL0 and EL1 code.
     pub jc: [JumpCache; 2],
+    /// Lazy fastmem promotion: the entry counters of EL0 software-TLB
+    /// blocks, which count down from `fastmem::lazy` (a slot per block,
+    /// picked from its page offset and first words: `hot_slot`; blocks
+    /// share slots, which only makes promotion early).
+    pub hot: [u16; HOT_SLOTS],
+}
+
+/// The number of lazy-promotion counters (`CpuState::hot`).
+pub const HOT_SLOTS: usize = 1 << 16;
+
+/// The counter of the block at guest `pc` whose first words are `words`:
+/// the same code at the same page offset always takes the same slot, so
+/// its translation does not depend on where the code is (pcache).
+pub fn hot_slot(pc: u64, words: &[u32]) -> usize {
+    let w0 = words.first().copied().unwrap_or(0) as u64;
+    let w1 = words.get(1).copied().unwrap_or(0) as u64;
+    let h = (w0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ w1.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)) >> 40;
+    ((h ^ ((pc & 0xffc) >> 2)) as usize) & (HOT_SLOTS - 1)
 }
 
 /// Which of `CpuState::tlb` an access at `el` of `kind` uses.
@@ -531,6 +561,10 @@ pub fn kick_key() -> bool {
 
 // Pair loads and stores of Q registers need `v` 16-byte aligned.
 const _: () = assert!(offsets::V % 16 == 0);
+// Lazy promotion: the flag is read with one LDR (imm12, scaled by 4), a
+// counter with ADD (imm12 << 12) and LDRH (imm12, scaled by 2).
+const _: () = assert!(offsets::FM_LAZY < 4096 * 4 && offsets::FM_LAZY % 4 == 0);
+const _: () = assert!((offsets::HOT as usize + 2 * HOT_SLOTS) < 1 << 24 && offsets::HOT % 2 == 0);
 // The pending chain's site and entry are stored with STP from SP.
 const _: () = assert!(offsets::PENDING_HOST <= 504 && offsets::PENDING_HOST % 8 == 0);
 
@@ -581,6 +615,8 @@ pub mod offsets {
     pub const PENDING_SITE: u32 = at(offset_of!(CpuState, pending_site));
     pub const PENDING_HOST: u32 = at(offset_of!(CpuState, pending_host));
     pub const FM_BASE: u32 = at(offset_of!(CpuState, fm_base));
+    pub const FM_LAZY: u32 = at(offset_of!(CpuState, fm_lazy));
+    pub const HOT: u32 = at(offset_of!(CpuState, hot));
 
     /// The offset of `jc_key` for code at `el`.
     pub const fn jc_key(el: u32) -> u32 {

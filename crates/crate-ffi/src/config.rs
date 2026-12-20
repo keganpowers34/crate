@@ -100,6 +100,9 @@ pub struct Config {
     /// host's MMU (off unless asked for; it turns itself off if the host
     /// lacks anything it needs).
     pub(crate) jit_fastmem: bool,
+    /// `crate_config_set_jit_fastmem_lazy`: lazy per-block promotion (None:
+    /// the engine's default, or `CRATE_JIT_FASTMEM_LAZY`).
+    pub(crate) jit_fastmem_lazy: Option<u32>,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
     /// `crate_config_add_initrd_prefix`, in order.
@@ -200,6 +203,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         jit_size: None,
         jit_cache: None,
         jit_fastmem: false,
+        jit_fastmem_lazy: None,
         kernel: None,
         initrd: None,
         initrd_prefix: Vec::new(),
@@ -429,6 +433,22 @@ pub unsafe extern "C" fn crate_config_set_jit_fastmem(config: *mut Config, on: b
     unsafe {
         with(config, |c| {
             c.jit_fastmem = on;
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_config_set_jit_fastmem_lazy`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_jit_fastmem_lazy(config: *mut Config, executions: i32) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            c.jit_fastmem_lazy = u32::try_from(executions).ok();
             Status::Ok
         })
     }

@@ -2045,6 +2045,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            count: 0,
         };
         // add x0, x0, #1 (500 times); br x1: a long block, whose exit branch
         // to the stubs lies well past the cursor.
@@ -2072,6 +2073,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem,
+            count: 0,
         };
         // ldr x0, [x1] ; ldr x2, [x3, #8] ; b +8 (a chain within the page) ;
         // (skipped) ; br x4
@@ -2102,6 +2104,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            count: 0,
         };
         // add x0, x0, #1 ; bl +8 ; add x0, x0, #2 ; ret ; add x0, x0, #3
         let words = [
@@ -2139,6 +2142,7 @@ mod tests {
             mpidr,
             guard_slots: None,
             fastmem: false,
+            count: 0,
         }
     }
 

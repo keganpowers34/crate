@@ -71,6 +71,7 @@ fn translation_speed() {
                     mpidr: 0,
                     guard_slots: None,
                     fastmem: false,
+                    count: 0,
                 };
                 if let Some(o) = &mut other {
                     let ctx = Ctx {

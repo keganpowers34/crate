@@ -77,6 +77,10 @@ pub struct Ctx {
     /// EL0 loads and stores go through the host MMU (see `fastmem`), not the
     /// software TLB.
     pub fastmem: bool,
+    /// Lazy fastmem promotion (`fastmem::lazy`): an EL0 software-TLB block
+    /// with memory accesses counts its entries from this (0: no counter);
+    /// see `Block::emit_hot_counter`.
+    pub count: u16,
 }
 
 /// A fastmem access (see `fastmem`): the words from `start` to `end` of its
@@ -721,9 +725,17 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
         named |= reads | writes;
         dead = (dead & !(reads | writes)) | (writes & !reads);
     }
+    // Every block counts, also one without memory accesses (its fastmem
+    // translation is the same code): a fastmem block is never chained to a
+    // software-TLB block in its page, so a hot loop through a block that
+    // never became hot would leave translated code at every pass.
+    let counted = ctx.count != 0 && ctx.el == 0 && !ctx.fastmem && ctx.fast_paths();
     t.ops = ops;
     t.entry = t.asm.label();
     t.asm.bind(t.entry);
+    if counted {
+        t.emit_hot_counter(pc, words);
+    }
     let mut next = pc;
     for i in 0..t.ops.len() {
         let (op, word, at) = t.ops[i];
@@ -734,6 +746,12 @@ pub fn translate(ctx: Ctx, pc: u64, words: &[u32], limit: usize, spare: Spare) -
             let entry = t.asm.label();
             t.asm.bind(entry);
             t.entries.push((at, entry));
+            // Counted too: a hot loop may run only from a cold block's
+            // return point, which a return reaches through the jump cache.
+            if counted {
+                let k = ((at.wrapping_sub(pc)) / 4) as usize;
+                t.emit_hot_counter(at, words.get(k..).unwrap_or(&[]));
+            }
         }
         next = at.wrapping_add(4);
         if t.emit(op, word, at) {
@@ -849,6 +867,44 @@ impl Block {
         spare.groups.clear();
         spare.member.clear();
         spare
+    }
+
+    /// Lazy fastmem promotion: at the block's entry, counts down its counter
+    /// (`CpuState::hot`, X15 and X17 are free here: guest X15..X17 are in
+    /// their slots between blocks). When it runs out it starts again, and
+    /// while the address space is lazily promoted (`CpuState::fm_lazy`) the
+    /// block exits first (`Exit::Hot`, nothing of it has run) so the
+    /// dispatcher can run its fastmem translation from now on. No flags are
+    /// touched (SUB, CBZ, CBNZ).
+    fn emit_hot_counter(&mut self, pc: u64, words: &[u32]) {
+        let n = self.ctx.count as u32;
+        let off = offsets::HOT + 2 * crate::state::hot_slot(pc, words) as u32;
+        let (hi, lo) = (off >> 12, off & 0xfff);
+        let (out, back, exit) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.emit(add_imm(true, 17, SP, hi, true));
+        self.asm.emit(ldr_imm(1, 15, 17, lo));
+        self.asm.emit(sub_imm(false, 15, 15, 1, false));
+        self.asm.emit(str_imm(1, 15, 17, lo));
+        self.asm.cbz(false, 15, out);
+        self.asm.bind(back);
+        let cold = self.asm.is_cold();
+        self.asm.set_cold(true);
+        self.asm.bind(out);
+        self.asm.emit(movz(false, 15, n, 0));
+        self.asm.emit(str_imm(1, 15, 17, lo));
+        self.asm.emit(ldr_imm(2, 15, SP, offsets::FM_LAZY));
+        self.asm.cbnz(false, 15, exit);
+        self.asm.b(back);
+        self.asm.bind(exit);
+        emit::exit(
+            &mut self.asm,
+            self.ctx.stubs.save,
+            self.page << 12,
+            Exit::Hot as u32,
+            Next::Const(pc),
+            ExitInfo::default(),
+        );
+        self.asm.set_cold(cold);
     }
 
     /// Emits an exit to the save stub.
@@ -3418,6 +3474,7 @@ mod tests {
             mpidr: 0,
             guard_slots: None,
             fastmem: false,
+            count: 0,
         };
         Block::new(ctx, 0x4000_0000, Spare::default())
     }

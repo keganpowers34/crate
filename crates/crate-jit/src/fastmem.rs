@@ -192,10 +192,11 @@ pub(crate) fn dead_window() -> Option<u64> {
 /// its window size and host page.
 pub(crate) fn fingerprint() -> String {
     format!(
-        "fastmem={} bits={} hshift={}",
+        "fastmem={} bits={} hshift={} lazy={}",
         enabled(),
         win_bits(),
-        host_shift()
+        host_shift(),
+        lazy()
     )
 }
 
@@ -273,6 +274,70 @@ pub(crate) fn hot_samples() -> u32 {
     })
 }
 
+/// Lazy per-block promotion (kegan-fmlaunch): `CRATE_JIT_FASTMEM_LAZY=N`
+/// (or `crate_config_set_jit_fastmem_lazy`; 0: off). A promoted address
+/// space keeps running the software-TLB translation of a block until the
+/// block has run about N times (a counter at its entry, `state::HOT_SLOTS`),
+/// then that block alone is translated with fastmem. Cold code (start-up,
+/// imports, a shell's tools) is translated once, and only pages that hot
+/// code touches are mapped into the window, so the activity gate
+/// (`max_misses`) is not needed: an address space promotes once it has run
+/// `after_ns`. Counting costs 5 instructions per entry of a software-TLB
+/// block (of every EL0 block of an address space before its promotion).
+pub const LAZY_DEFAULT: u32 = 0;
+/// u32::MAX: not set by the app (the environment, or `LAZY_DEFAULT`).
+static LAZY: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Sets the lazy promotion count (see `lazy`) for machines made from now
+/// on; `None` goes back to the environment / default. Call before
+/// `configure`.
+pub fn set_lazy(n: Option<u32>) {
+    LAZY.store(n.map_or(u32::MAX, |n| n.min(u16::MAX as u32)), Ordering::Release);
+}
+
+/// The executions after which a block of a promoted address space gets its
+/// fastmem translation (0: lazy promotion off). Only while fastmem is on.
+pub(crate) fn lazy() -> u32 {
+    if !enabled() {
+        return 0;
+    }
+    lazy_setting()
+}
+
+fn lazy_setting() -> u32 {
+    match LAZY.load(Ordering::Acquire) {
+        u32::MAX => {
+            static ENV: OnceLock<u32> = OnceLock::new();
+            *ENV.get_or_init(|| {
+                std::env::var("CRATE_JIT_FASTMEM_LAZY")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(LAZY_DEFAULT)
+                    .min(u16::MAX as u32)
+            })
+        }
+        n => n,
+    }
+}
+
+/// `CRATE_JIT_FASTMEM_LAZY_FILLS=1` (measurements): with lazy promotion, a
+/// software-TLB fill of the running promoted address space maps the page
+/// into its window too (as without lazy promotion), so a hot block finds it
+/// there without a fault.
+pub(crate) fn lazy_fills() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_LAZY_FILLS").is_ok_and(|v| v == "1"))
+}
+
+/// `CRATE_JIT_FASTMEM_BATCH=0` turns off batching: by default the pages a
+/// fault maps around its own (`around`) that are physically contiguous with
+/// the same permissions are mapped with one host call per run (one Mach
+/// `vm_map` / Linux `mmap` instead of one per page).
+pub(crate) fn batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CRATE_JIT_FASTMEM_BATCH").is_ok_and(|v| v == "0"))
+}
+
 /// Host pages mapped into windows, over every CPU, and the most there may be
 /// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -332,6 +397,10 @@ pub(crate) struct FmStats {
     /// fast), and ran fastmem code again after.
     pub rests: u64,
     pub wakes: u64,
+    /// Blocks a lazily promoted address space found hot (`lazy`).
+    pub lazy_hot: u64,
+    /// Host map calls made (one per page, or per run with `batch`).
+    pub map_calls: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -495,6 +564,11 @@ pub(crate) struct Fastmem {
     pub hot_need: u32,
     samples: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
     hot: FastSet,
+    /// Lazy promotion (`lazy`; 0: off): the executions a block needs, and
+    /// the guest physical addresses of the blocks found hot. Physical, like
+    /// `hot`: a library's hot code stays hot for the next process.
+    pub lazy: u32,
+    hot_blocks: FastSet,
 }
 
 // SAFETY: the reservations are this value's own; a Cpu moves between threads
@@ -959,6 +1033,8 @@ impl Fastmem {
             hot_need: hot_samples(),
             samples: HashMap::default(),
             hot: FastSet::default(),
+            lazy: lazy(),
+            hot_blocks: FastSet::default(),
         }))
     }
 
@@ -995,7 +1071,33 @@ impl Fastmem {
     /// Whether code in the guest physical page `pa` runs its fastmem
     /// translation in a promoted address space.
     pub fn hot(&self, pa: u64) -> bool {
+        if self.lazy != 0 {
+            return self.hot_blocks.contains(&pa);
+        }
         self.hot_need == 0 || self.hot.contains(&(pa >> 12))
+    }
+
+    /// Whether the running address space counts its blocks towards lazy
+    /// promotion now: lazy mode, a window serves it and it runs fastmem
+    /// code (`CpuState::fm_lazy`).
+    pub fn lazy_on(&self) -> bool {
+        self.lazy != 0 && self.va_ok && self.promoted()
+    }
+
+    /// The block at guest physical `pa` ran `lazy` times in a lazily
+    /// promoted address space: from now on its fastmem translation runs.
+    /// Returns whether it is new.
+    pub fn make_hot(&mut self, pa: u64) -> bool {
+        if self.hot_blocks.contains(&pa) {
+            return false;
+        }
+        if self.hot_blocks.len() >= 1 << 17 {
+            // A hint only: start over rather than grow without bound.
+            self.hot_blocks.clear();
+        }
+        self.hot_blocks.insert(pa);
+        self.stats.lazy_hot += 1;
+        true
     }
 
     /// A timer kick found the running address space at EL0 in code at
@@ -1041,7 +1143,7 @@ impl Fastmem {
         self.running = key.filter(|_| self.va_ok);
         let promoted = match self.running {
             Some(k) => {
-                let (after, gate) = (self.after, self.max_misses != 0);
+                let (after, gate) = (self.after, self.max_misses != 0 && self.lazy == 0);
                 let e = self.contexts.entry(k).or_default();
                 // With the gate on, only `tick` promotes (it needs a
                 // stretch of the space's run time to judge).
@@ -1103,6 +1205,10 @@ impl Fastmem {
         // Over the last few ms of its own run time: few lookups that left
         // translated code (a jump-cache miss is code this address space has
         // not run yet, or has not run for long), and few pages mapped.
+        // Lazy promotion runs fastmem code only in blocks that are hot
+        // already: no gate on lookups.
+        let lazy = self.lazy != 0;
+        let misses = if lazy { 0 } else { misses };
         let calm = |e: &Space| misses == 0 || e.misses * 1_000_000 <= misses * span;
         let restart = |e: &mut Space| {
             e.from = e.ns;
@@ -1126,7 +1232,9 @@ impl Fastmem {
                 e.active = true;
                 self.stats.wakes += 1;
             }
-            return Some(k);
+            // Lazily, the software-TLB blocks the jump cache holds stay
+            // right: the hot ones move over one by one.
+            return (!lazy).then_some(k);
         }
         if max == 0 || span < check {
             return None;
@@ -1226,6 +1334,54 @@ impl Fastmem {
         self.map_host(hva, hpa, writable, size_shift)
     }
 
+    /// The running window maps `n` host pages from `hva` (aligned, none of
+    /// them mapped now: the caller checked `has`), physically contiguous
+    /// from `hpa` (aligned), each a guest page (or part of one) that allows
+    /// EL0 the access (`writable`: writes too), which the caller checked:
+    /// in one host call when they are all in one RAM region and the budget
+    /// has room (`batch`), else page by page. Returns the pages mapped.
+    pub fn map_run(&mut self, hva: u64, hpa: u64, n: u64, writable: bool) -> u64 {
+        let (i, h, hs) = (self.current, self.hpage(), self.hshift);
+        if n == 0 {
+            return 0;
+        }
+        let len = n * h;
+        let one_call = n > 1
+            && i < self.nwin
+            && hva & (h - 1) == 0
+            && hpa & (h - 1) == 0
+            && hva.checked_add(len).is_some_and(|e| e <= win_size())
+            && MAPPED.load(Ordering::Relaxed) + n as usize <= budget()
+            && (0..n).all(|k| !self.wins[i].pages.contains_key(&((hva >> hs) + k)));
+        let region = self
+            .regions
+            .iter()
+            .find(|&&(b, s, _, _)| hpa >= b && hpa + len <= b + s)
+            .copied();
+        let (true, Some((gbase, _, handle, foff))) = (one_call, region) else {
+            return (0..n)
+                .filter(|&k| self.map_host(hva + k * h, hpa + k * h, writable, hs))
+                .count() as u64;
+        };
+        let at = self.wins[i].base + hva;
+        // `n` host pages inside our own window (hva + len <= win_size()),
+        // replaced by pages of the guest RAM object inside one RAM region.
+        let ok = timed(&MAP_NS, || os_map(at, len, handle, foff + (hpa - gbase), writable));
+        self.stats.map_calls += 1;
+        if !ok {
+            // Whatever the host left there, it is reserved again.
+            reserve(at, len);
+            return 0;
+        }
+        let w = &mut self.wins[i];
+        for k in 0..n {
+            w.pages.insert((hva >> hs) + k, (hpa + k * h, writable));
+        }
+        MAPPED.fetch_add(n as usize, Ordering::Relaxed);
+        self.maps_now += 1;
+        n
+    }
+
     /// The running window maps the host page at `hva` (aligned), physical
     /// `hpa` (aligned, the whole host page contiguous in guest RAM) for a
     /// mapping of 2^`size_shift` bytes: every 4 KiB guest page in it allows
@@ -1268,6 +1424,7 @@ impl Fastmem {
         let ok = timed(&MAP_NS, || {
             os_map(at, h, handle, foff + (hpa - gbase), writable)
         });
+        self.stats.map_calls += 1;
         if !ok {
             // Whatever the host left there, it is reserved again.
             reserve(at, h);
@@ -1484,7 +1641,7 @@ impl Drop for Fastmem {
             crate_core::info!(
                 "fastmem: a CPU's totals: {} address spaces promoted, {} rests, {} wakes; {} faults: {} mapped \
                  (+{} around, {} by fills), {} to the slow path ({} on host pages that cannot be mapped); \
-                 {} unmaps, {} windows emptied",
+                 {} unmaps, {} windows emptied; {} blocks hot (lazy); {} map calls",
                 s.promotions,
                 s.rests,
                 s.wakes,
@@ -1495,7 +1652,9 @@ impl Drop for Fastmem {
                 s.redirects,
                 s.unmappable,
                 s.unmaps,
-                s.clears
+                s.clears,
+                s.lazy_hot,
+                s.map_calls
             );
         }
         MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
