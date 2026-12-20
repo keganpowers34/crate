@@ -117,7 +117,7 @@ def one(tag, path, i):
     q = shlex.split(env.get("QEMU", ""))
     if a.prof:
         q += ["-plugin", env["HOTBLOCKS"], "-d", "plugin", "-D", log + ".hot"]
-    elif not a.noplugin:
+    elif not a.noplugin and env.get("QEMU"):
         q += ["-plugin", env["INSN_PLUGIN"] + ",inline=on", "-d", "plugin", "-D", log + ".insn"]
     argv = q + [path, "--backend", "jit", "--kernel", KERNEL, "--initrd", INITRD, "--net",
                 "--cmdline", f"console=ttyAMA0 rdinit=/init quiet kpti=0 np={port} wl={a.wl} ",
@@ -135,7 +135,7 @@ def one(tag, path, i):
     out = open(log + ".out", "rb").read().decode("utf-8", "replace")
     res = dict(tag=tag, bin=path, i=i, cpus=a.cpus, size=size, wl=a.wl, wall=round(wall, 1), rc=r.returncode,
                env=envs.get(tag, []), label=a.label, log=log, cpu_s=round(cpu_s, 2))
-    if not a.noplugin and os.path.exists(log + ".insn"):
+    if os.path.exists(log + ".insn"):
         m = re.search(r"total insns: (\d+)", open(log + ".insn").read())
         res["insns"] = int(m.group(1)) if m else None
     m = re.search(r"NET-MTU (\d+) features=(\S*)", out)
