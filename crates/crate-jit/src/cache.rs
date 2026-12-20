@@ -119,7 +119,9 @@ pub struct CodeCache {
     own_chains: bool,
     /// Fastmem accesses (see `fastmem`): the host address of each word that
     /// may fault in a window, to the slow path such a fault goes to.
-    fm_sites: FastMap<u64, u64>,
+    /// The value: (the slow path, the guest physical address of the block's
+    /// code, for demotion: `Cpu::fm_demote`).
+    fm_sites: FastMap<u64, (u64, u64)>,
     /// The code of fastmem blocks (offsets, start to end, of their code
     /// and of their cold code), so a chain from a block of one kind is
     /// never patched into a block of the other (see `is_fm_code`).
@@ -1418,7 +1420,7 @@ impl CodeCache {
         }
         let at = |cold: bool, o: u32| if cold { cold_at } else { code_at } + o as u64;
         for (c, o, to_cold, to) in e.fm_sites() {
-            self.fm_sites.insert(at(c, o), at(to_cold, to));
+            self.fm_sites.insert(at(c, o), (at(to_cold, to), key.pa));
         }
         self.add_entries(key, off, e.entries());
         Ok(self.exec(off))
@@ -1539,7 +1541,7 @@ impl CodeCache {
             };
             self.fm_sites.insert(
                 at.wrapping_add(moved_in(at_cold)),
-                to.wrapping_add(moved_in(to_cold)),
+                (to.wrapping_add(moved_in(to_cold)), key.pa),
             );
         }
         self.add_entries(key, off, t.entries.iter().copied());
@@ -1580,7 +1582,7 @@ impl CodeCache {
         for s in &block.fm_sites {
             let (to_cold, to) = asm.label_pos(s.slow);
             for w in (s.start..s.end).step_by(4) {
-                self.fm_sites.insert(at(s.cold, w), at(to_cold, to));
+                self.fm_sites.insert(at(s.cold, w), (at(to_cold, to), key.pa));
                 if keep.is_some() {
                     fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
                 }
@@ -1997,7 +1999,9 @@ impl CodeCache {
     }
 
     /// The slow path of the fastmem access whose word is at host `pc`.
-    pub fn fm_slow_site(&self, pc: u64) -> Option<u64> {
+    /// And the guest physical address of the block the access was
+    /// translated in.
+    pub fn fm_slow_site(&self, pc: u64) -> Option<(u64, u64)> {
         self.fm_sites.get(&pc).copied()
     }
 
@@ -2086,7 +2090,7 @@ mod tests {
         assert!(cache.is_fm_code(fm) && cache.is_fm_code(fm + 8));
         assert!(!cache.is_fm_code(tlb2));
         // Its slow paths (cold code) too.
-        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap();
+        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap().0;
         assert!(cache.is_fm_code(slow));
         cache.reset();
         assert!(!cache.is_fm_code(fm));

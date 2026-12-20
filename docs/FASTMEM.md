@@ -310,6 +310,28 @@ The argument above holds with these substitutions; each point says what changed 
     reserves the windows; any failure turns fastmem off for the machine (status "off: why"), which then is kegan10:
     plain RAM, no windows, no ports, no fastmem translations. X18 is never used on Apple systems.
 
+## Demotion of EL0 code that faults its way to the slow path (kegan-fmdemote)
+
+An iPad log (kegan13, Firefox/GNOME scrolling with Venus: "blobs shown in a window of 8192 MiB") showed one CPU with
+744672 window faults, 596953 of them sent to the slow path (the other CPUs ~4-6k). Guest memory that is not RAM
+(a Venus/virtio-gpu host-visible blob in the GPU window, a device page) mapped into a process can never be mapped
+into a window, so every access of fastmem code to it faulted (~12-17 us through the Mach exception port) and went
+to its slow path, forever.
+
+Now each fault the handler sends to the slow path is counted against the *block* it came from (fastmem sites carry
+the block's guest physical address): a redirect for memory that is not RAM weighs 16, one for anything else that is
+not the guest's own fault (a host page that cannot be mapped, a fault the mapping did not cure) weighs 1, the
+guest's own faults (its tables refuse the access) nothing. At 4 x 16 (`CRATE_JIT_FASTMEM_DEMOTE=4`, 0: off) the
+block is demoted: a per-machine bitmap (by block PA, reset by `configure`) makes `fm_code` pick its software-TLB
+translation from the next dispatcher visit on, and its page's code is dropped on every CPU (`Remote::CodePage`,
+as for IC IVAU); the page's other blocks get their fastmem translations back. The totals line counts "redirects for
+memory that is not RAM" and "blocks demoted".
+
+Rico repro (`bench/fmlaunch`, guest `devmemb c000000 100000`: /dev/mem mapping of a device hole, read in a loop,
+fm16k kernel, 1 vCPU): kegan13 101563 faults / 100608 redirects, guest 2.89 s; with demotion 1512 faults, 4
+not-RAM redirects, 1 block demoted, guest 1.84 s; pycpu unchanged. Safety: demotion only picks which translation
+a lookup returns (point 5 below).
+
 ## Knobs
 
 | variable | effect |
@@ -322,6 +344,7 @@ The argument above holds with these substitutions; each point says what changed 
 | `_REST_MS` | (fastmem3) first rest, doubling per rest up to 32x, halving per good check, default 20 |
 | `_HOT` | (fastmem3) lazy mode: fastmem code only in guest code pages a timer kick found N times; default 0 (off) |
 | `_AROUND` | fault-around pages, default 16 |
+| `_DEMOTE` | demote a block after N not-RAM redirects (16N other non-guest redirects), default 4; 0: never |
 | `_WINDOWS` | windows per CPU, default 8 |
 | `_PAGES` | mapped-page budget |
 | `_X18=1` | window base in X18 (Linux only) |

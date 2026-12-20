@@ -717,6 +717,12 @@ pub struct Cpu {
     trace: Trace,
     /// Fastmem windows (`CRATE_JIT_FASTMEM=1`, see `fastmem`).
     pub(crate) fm: Option<Box<crate::fastmem::Fastmem>>,
+    /// EL0 fastmem blocks (guest physical address) the fault handler found
+    /// faulting their way to the slow path, to demote (translate with the
+    /// software TLB) at the next dispatcher visit; and the weighted
+    /// redirects so far per block (`fastmem::demote_after`).
+    fm_demote: Vec<u64>,
+    fm_redirects: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
 }
 
 // SAFETY: a Cpu is driven by one thread at a time; the board and machine it
@@ -761,6 +767,8 @@ impl Cpu {
             dumped: 0,
             trace: Trace::from_env(),
             fm,
+            fm_demote: Vec::new(),
+            fm_redirects: HashMap::default(),
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
@@ -941,6 +949,12 @@ impl Cpu {
     /// wrote meanwhile is then made visible to instruction fetch, at once,
     /// for the translated code to run next.
     fn next_block(&mut self, cache: &mut CodeCache, chain: Option<(u64, u64)>) -> (u64, bool) {
+        let chain = if self.fm_demote.is_empty() {
+            chain
+        } else {
+            self.fm_take_demotions(cache);
+            None
+        };
         let next = self.find_block(cache, chain);
         self.forget_chains(cache);
         cache.sync();
@@ -1230,12 +1244,12 @@ impl Cpu {
             return None;
         }
         // SAFETY: set while translated code runs, which is where we are.
-        let slow = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
+        let (slow, code_pa) = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
         let va = fm.va_of(addr);
         let h = fm.hpage();
         let repeat = fm.last_fault == (pc, addr);
         let debug = self.debug_active();
-        let (mut mapped, mut unmappable) = (false, false);
+        let (mut mapped, mut unmappable, mut not_ram, mut denied) = (false, false, false, false);
         if let (Some(va), false, false) = (va, repeat, debug) {
             // SAFETY: `pc` is a word of translated code (found among the
             // cache's fastmem sites).
@@ -1245,7 +1259,7 @@ impl Cpu {
             } else {
                 Access::Read
             };
-            (mapped, unmappable) = self.fm_map_host_page(va, acc);
+            (mapped, unmappable, not_ram, denied) = self.fm_map_host_page4(va, acc);
         }
         // Its neighbours the guest's tables already allow, while the walk
         // of their table is fresh: `around` 4 KiB pieces, whole host pages.
@@ -1294,9 +1308,69 @@ impl Cpu {
             if unmappable {
                 fm.note_unmappable();
             }
+            if not_ram {
+                fm.stats.not_ram += 1;
+            }
             fm.last_fault = (0, 0);
+            // Code that keeps faulting only to be sent to its slow path is
+            // demoted (`fastmem::demote_after`). The guest's own faults (the
+            // walk refused the access) do not count: the guest's handler
+            // runs, and the access usually maps after it.
+            let need = crate::fastmem::demote_after();
+            let weight = if not_ram { 16 } else if denied || va.is_none() || debug { 0 } else { 1 };
+            if need != 0 && weight != 0 {
+                if self.fm_redirects.len() > 4096 {
+                    self.fm_redirects.clear();
+                }
+                let n = self.fm_redirects.entry(code_pa).or_insert(0);
+                *n += weight;
+                if *n >= need * 16 && !self.fm_demote.contains(&code_pa) {
+                    self.fm_demote.push(code_pa);
+                    // To the dispatcher soon, which demotes it.
+                    self.state.kick();
+                }
+            }
             Some(slow)
         }
+    }
+
+    /// Demotes the blocks `fastmem_fault` collected: each is translated with
+    /// the software TLB from now on, and the code of its page is dropped here
+    /// and on every CPU (as for the guest's IC IVAU), so its fastmem
+    /// translation runs no more; the page's other blocks keep fastmem.
+    fn fm_take_demotions(&mut self, cache: &mut CodeCache) {
+        for pa in std::mem::take(&mut self.fm_demote) {
+            self.fm_redirects.remove(&pa);
+            if crate::fastmem::demoted(pa) {
+                continue;
+            }
+            crate::fastmem::demote(pa);
+            if let Some(fm) = self.fm.as_deref_mut() {
+                fm.stats.demoted += 1;
+            }
+            self.maintain(Remote::CodePage(pa & !0xfff), true, cache);
+        }
+    }
+
+    /// `fm_map_host_page`, also saying why nothing was mapped: (mapped,
+    /// unmappable, the page is not guest RAM, the guest's tables refuse the
+    /// access or the page is global).
+    fn fm_map_host_page4(&mut self, va: u64, acc: Access) -> (bool, bool, bool, bool) {
+        let regs = self.state.mmu;
+        let Some(fm) = self.fm.as_deref() else {
+            return (false, false, false, false);
+        };
+        let h = fm.hpage();
+        match mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) {
+            Err(_) => return (false, false, false, true),
+            Ok(t) if t.global => return (false, false, false, true),
+            Ok(t) if t.size_shift >= h.trailing_zeros() && !fm.is_ram(t.pa) => {
+                return (false, false, true, false);
+            }
+            Ok(_) => {}
+        }
+        let (m, u) = self.fm_map_host_page(va, acc);
+        (m, u, false, false)
     }
 
     /// Maps the host page that holds `va` into the running window if the
@@ -1406,6 +1480,7 @@ impl Cpu {
     /// fastmem translation: EL0 of a promoted address space, in a hot page.
     fn fm_code(&self, el: u32, pa: u64) -> bool {
         el == 0
+            && !crate::fastmem::demoted(pa)
             && self
                 .fm
                 .as_ref()
@@ -5243,6 +5318,58 @@ mod fastmem_tests {
         // The read-only piece: the guest's permission fault, nothing written.
         assert_eq!(m.run(0x0a0, x0 + 0x2000, 0x66).0, Stop::Exception);
         assert_eq!(m.mem.read_u64(RAM + 0x62_2000).unwrap(), 0x302);
+    }
+
+    /// EL0 code whose window accesses keep faulting on guest memory that is
+    /// not RAM (a GPU blob or device page mapped into a process) is demoted:
+    /// its code page is translated with the software TLB from the next
+    /// dispatcher visit on, and faults no more.
+    #[test]
+    fn el0_code_that_keeps_faulting_on_memory_that_is_not_ram_is_demoted() {
+        let (mut m, mut t1, _t2) = machine();
+        const CODE2: u64 = 0x50_0000;
+        const DEV: u64 = 0x10_8000;
+        // A copy of the code page of the test's own (demotions are by
+        // physical page, for every machine of the process).
+        let code2 = RAM + 0xd3_0000;
+        for i in (0..0x1000).step_by(4) {
+            let w = m.mem.read_u32(RAM + 0x10_0000 + i).unwrap();
+            m.mem.write_u32(code2 + i, w).unwrap();
+        }
+        t1.page(CODE2, code2, RW);
+        t1.page(DEV, 0x1000_0000, RW); // below RAM: no RAM there
+        m.switch(&t1, 1);
+        let run2_at = |m: &mut Machine, off: u64, x1: u64| {
+            m.cpu.state.pstate = 0;
+            m.cpu.state.x[1] = x1;
+            m.cpu.state.x[2] = 7;
+            m.cpu.state.pc = CODE2 + off;
+            let stop = m.cpu.run(&mut m.cache);
+            (stop, m.cpu.state.x[0])
+        };
+        let run2 = |m: &mut Machine, x1: u64| run2_at(m, 0, x1);
+        assert!(!crate::fastmem::demoted(code2));
+        let need = crate::fastmem::demote_after() as u64;
+        for _ in 0..need {
+            // No board: the slow path's external abort.
+            assert_eq!(run2(&mut m, DEV).0, Stop::Exception);
+        }
+        let s = m.stats();
+        assert_eq!(s.not_ram, need, "{s:?}");
+        m.mem.write_u64(RAM + 0x20_0000, 0x42).unwrap();
+        assert_eq!(run2(&mut m, D1), (Stop::Brk(1), 0x42));
+        assert!(crate::fastmem::demoted(code2));
+        assert_eq!(m.stats().demoted, 1);
+        for _ in 0..8 {
+            assert_eq!(run2(&mut m, DEV).0, Stop::Exception);
+        }
+        assert_eq!(run2(&mut m, D1), (Stop::Brk(1), 0x42));
+        let s2 = m.stats();
+        assert_eq!(s2.faults, s.faults, "the software TLB now: {s2:?}");
+        // Other blocks, also of its page, keep fastmem.
+        assert!(!crate::fastmem::demoted(RAM + 0x10_0000));
+        assert!(!crate::fastmem::demoted(code2 + 0x10));
+        assert_eq!(run2_at(&mut m, 0x10, D1), (Stop::Brk(2), 7));
     }
 
     #[test]
