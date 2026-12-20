@@ -273,6 +273,49 @@ pub(crate) fn hot_samples() -> u32 {
     })
 }
 
+/// Guest code blocks (by the physical address they start at, hashed into a
+/// bitmap: a collision only costs a block its fastmem code) whose EL0 code
+/// is translated with the software TLB from now on: their accesses kept faulting in the window only to be
+/// sent to the slow path (guest memory that is not RAM, such as a GPU blob
+/// or device pages mapped into a process; host pages that cannot be
+/// mapped), a host fault each (~12-17 us through a Mach exception port)
+/// where the software TLB's inline check costs a few instructions. Never
+/// cleared while the machine lives (`configure` starts over).
+static DEMOTED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn demoted_bit(pa: u64) -> (usize, u64) {
+    let h = ((pa >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
+    (h >> 6, 1 << (h & 63))
+}
+
+/// Translates the EL0 block at guest physical `pa` with the software TLB
+/// from now on (the caller drops its current code).
+pub(crate) fn demote(pa: u64) {
+    let (i, b) = demoted_bit(pa);
+    DEMOTED[i].fetch_or(b, Ordering::Relaxed);
+}
+
+/// Whether the EL0 block at guest physical `pa` is kept off fastmem.
+pub(crate) fn demoted(pa: u64) -> bool {
+    let (i, b) = demoted_bit(pa);
+    DEMOTED[i].load(Ordering::Relaxed) & b != 0
+}
+
+/// `CRATE_JIT_FASTMEM_DEMOTE=N` (default 4; 0: never): a block whose
+/// fastmem accesses were sent to the slow path N times by faults on
+/// guest memory that is not RAM is demoted (`demote`); other redirects that
+/// are not the guest's own faults (a page that cannot be mapped, a fault
+/// the mapping did not cure) count once per 16.
+pub(crate) fn demote_after() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRATE_JIT_FASTMEM_DEMOTE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    })
+}
+
 /// Host pages mapped into windows, over every CPU, and the most there may be
 /// (each may be a mapping of its own: the kernel's `vm.max_map_count`).
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -332,6 +375,10 @@ pub(crate) struct FmStats {
     /// fast), and ran fastmem code again after.
     pub rests: u64,
     pub wakes: u64,
+    /// Redirects of accesses to guest memory that is not RAM, and guest code
+    /// blocks demoted to the software TLB (`demote`).
+    pub not_ram: u64,
+    pub demoted: u64,
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -746,6 +793,10 @@ pub fn configure(want: bool, cpus: usize, memory: u64) -> bool {
     // A previous machine's unused reservations.
     for at in POOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         os_release(at, stride());
+    }
+    // Another machine: other guest physical pages.
+    for w in &DEMOTED {
+        w.store(0, Ordering::Relaxed);
     }
     if !want {
         STATE.store(1, Ordering::Release);
@@ -1226,6 +1277,14 @@ impl Fastmem {
         self.map_host(hva, hpa, writable, size_shift)
     }
 
+    /// Whether the host page holding guest physical `pa` is guest RAM the
+    /// windows can map.
+    pub fn is_ram(&self, pa: u64) -> bool {
+        let h = self.hpage();
+        let p = pa & !(h - 1);
+        self.regions.iter().any(|&(b, s, _, _)| p >= b && p + h <= b + s)
+    }
+
     /// The running window maps the host page at `hva` (aligned), physical
     /// `hpa` (aligned, the whole host page contiguous in guest RAM) for a
     /// mapping of 2^`size_shift` bytes: every 4 KiB guest page in it allows
@@ -1484,7 +1543,7 @@ impl Drop for Fastmem {
             crate_core::info!(
                 "fastmem: a CPU's totals: {} address spaces promoted, {} rests, {} wakes; {} faults: {} mapped \
                  (+{} around, {} by fills), {} to the slow path ({} on host pages that cannot be mapped); \
-                 {} unmaps, {} windows emptied",
+                 {} unmaps, {} windows emptied; {} redirects for memory that is not RAM, {} blocks demoted",
                 s.promotions,
                 s.rests,
                 s.wakes,
@@ -1495,7 +1554,9 @@ impl Drop for Fastmem {
                 s.redirects,
                 s.unmappable,
                 s.unmaps,
-                s.clears
+                s.clears,
+                s.not_ram,
+                s.demoted
             );
         }
         MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
