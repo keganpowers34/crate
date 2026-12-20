@@ -350,6 +350,19 @@ translation from the next dispatcher visit on, and its page's code is dropped on
 as for IC IVAU); the page's other blocks get their fastmem translations back. The totals line counts "redirects for
 memory that is not RAM" and "blocks demoted".
 
+**Second iPad run (kegan14 = kegan13 + f52f081): the not-RAM rule did not fire** (one CPU 345562 faults, 295414 to
+the slow path, "0 redirects for memory that is not RAM"). So every slow-path fault is now counted by reason
+(`FmStats::why`: dead window, outside the window, repeat, debug, guest walk not-present / access-flag / permission /
+other, global, not RAM, unmappable, map failed) and per block (`RedirectTop`: the 4 blocks with most redirects, their
+reasons and last data VA), logged after the totals as "a CPU's slow-path faults by reason: ...; top blocks: ...".
+And demotion covers any reason: a block whose redirects hit the *same guest 16 KiB page* 8 times
+(`REPEAT_PAGE`) counts one repeat (weight 16), 4 repeats demote it (`_DEMOTE`); not-RAM and dead-window redirects
+weigh 16 each; a block's first faults on new pages (demand paging, a COW) weigh nothing. Rico probes (`devmemb
+mprot|guard|wp|cow|madv N`, 1 vCPU, fm16k): kegan13 redirects guard 20600 / wp 20564 / cow 20546 / madv 38984 of
+~41-78k faults (one per iteration: the window never helps a page the guest keeps protecting); with this 667 / 600 /
+1312 / 1573 (1-5 blocks demoted). mprot (RO/RW toggling) has no redirects but maps+unmaps the page every iteration
+(41k each) both ways: churn, not slow path.
+
 Rico repro (`bench/fmlaunch`, guest `devmemb c000000 100000`: /dev/mem mapping of a device hole, read in a loop,
 fm16k kernel, 1 vCPU): kegan13 101563 faults / 100608 redirects, guest 2.89 s; with demotion 1512 faults, 4
 not-RAM redirects, 1 block demoted, guest 1.84 s; pycpu unchanged. Safety: demotion only picks which translation
@@ -370,7 +383,7 @@ a lookup returns (point 5 below).
 | `_LAZY` | (fmlaunch) lazy per-block promotion after N runs of a block; default 0 (off) |
 | `_BATCH=0` | (fmlaunch) map fault-around pages one host call each |
 | `_LAZY_FILLS=1` | (fmlaunch, measurements) software-TLB fills map into the window in lazy mode too |
-| `_DEMOTE` | demote a block after N not-RAM redirects (16N other non-guest redirects), default 4; 0: never |
+| `_DEMOTE` | demote a block after N not-RAM / dead-window redirects, or N times 8 redirects on one guest page (any reason); default 4; 0: never |
 | `_WINDOWS` | windows per CPU, default 8 |
 | `_PAGES` | mapped-page budget |
 | `_X18=1` | window base in X18 (Linux only) |

@@ -367,10 +367,10 @@ pub(crate) fn demoted(pa: u64) -> bool {
 }
 
 /// `CRATE_JIT_FASTMEM_DEMOTE=N` (default 4; 0: never): a block whose
-/// fastmem accesses were sent to the slow path N times by faults on
-/// guest memory that is not RAM is demoted (`demote`); other redirects that
-/// are not the guest's own faults (a page that cannot be mapped, a fault
-/// the mapping did not cure) count once per 16.
+/// fastmem accesses were sent to the slow path N times by faults on guest
+/// memory that is not RAM or in the dead window, or N times 8 times on one
+/// guest page for any reason (see `Cpu::fastmem_fault`), is demoted
+/// (`demote`).
 pub(crate) fn demote_after() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
@@ -448,6 +448,106 @@ pub(crate) struct FmStats {
     /// blocks demoted to the software TLB (`demote`).
     pub not_ram: u64,
     pub demoted: u64,
+    /// Redirects (faults sent to the slow path) by reason (`Redirect`).
+    pub why: [u64; REDIRECT_REASONS],
+}
+
+/// Why a window fault went to the slow path (`FmStats::why`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Redirect {
+    /// The running address space has no window (fastmem code ran with the
+    /// dead base: not promoted, the MMU off, a VA range the windows do not
+    /// serve).
+    Dead = 0,
+    /// The address is in a guard or another window, not the running one.
+    Outside = 1,
+    /// The same access faulted right after its page was mapped.
+    Repeat = 2,
+    /// Self-hosted debug is on.
+    Debug = 3,
+    /// The guest's walk: translation fault (page not present).
+    NotPresent = 4,
+    /// The guest's walk: access-flag fault.
+    AccessFlag = 5,
+    /// The guest's walk: permission fault (read-only, PROT_NONE, COW).
+    Permission = 6,
+    /// The guest's walk: any other fault.
+    OtherFault = 7,
+    /// A global page (never mapped).
+    Global = 8,
+    /// Guest memory that is not RAM.
+    NotRam = 9,
+    /// A host page that cannot be one mapping.
+    Unmappable = 10,
+    /// The map itself failed (no room, smaller guest pages, the host).
+    MapFailed = 11,
+}
+
+pub(crate) const REDIRECT_REASONS: usize = 12;
+pub(crate) const REDIRECT_NAMES: [&str; REDIRECT_REASONS] = [
+    "dead", "outside", "repeat", "debug", "not-present", "access-flag", "permission", "other-fault", "global",
+    "not-ram", "unmappable", "map-failed",
+];
+
+/// The reason of a guest walk's fault status code.
+pub(crate) fn walk_reason(fsc: u8) -> Redirect {
+    match fsc & 0x3c {
+        0x04 => Redirect::NotPresent,
+        0x08 => Redirect::AccessFlag,
+        0x0c => Redirect::Permission,
+        _ => Redirect::OtherFault,
+    }
+}
+
+/// What `REDIRECT_TOP` blocks sent most faults to the slow path, per CPU:
+/// guest physical address of the block -> (redirects, by reason, the last
+/// guest VA), for the totals line.
+#[derive(Default)]
+pub(crate) struct RedirectTop {
+    pub blocks: HashMap<u64, (u64, [u32; REDIRECT_REASONS], u64, u64), BuildHasherDefault<FastHasher>>,
+}
+
+impl RedirectTop {
+    /// `code_va`: the guest VA of the block's code (its page as the running
+    /// block's `page_va`), with the ASID in bits 63..48.
+    pub fn note(&mut self, block: u64, why: Redirect, va: u64, code_va: u64) {
+        if self.blocks.len() >= 4096 && !self.blocks.contains_key(&block) {
+            // Keep the heavy ones.
+            let mut v: Vec<u64> = self.blocks.values().map(|e| e.0).collect();
+            v.sort_unstable();
+            let cut = v[v.len() / 2];
+            self.blocks.retain(|_, e| e.0 > cut);
+        }
+        let e = self.blocks.entry(block).or_insert((0, [0; REDIRECT_REASONS], 0, 0));
+        e.0 += 1;
+        e.1[why as usize] = e.1[why as usize].saturating_add(1);
+        e.2 = va;
+        e.3 = code_va;
+    }
+
+    /// "pa=0x..: n (reason n, ...) va 0x.." for the top `k`.
+    pub fn top(&self, k: usize) -> String {
+        let mut v: Vec<_> = self.blocks.iter().collect();
+        v.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+        v.iter()
+            .take(k)
+            .map(|(pa, (n, why, va, code))| {
+                let r: Vec<String> = why
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &c)| c != 0)
+                    .map(|(i, c)| format!("{} {c}", REDIRECT_NAMES[i]))
+                    .collect();
+                format!(
+                    "block pa {pa:#x} (code va {:#x} asid {}): {n} ({}) last data va {va:#x}",
+                    code & ((1 << 48) - 1),
+                    code >> 48,
+                    r.join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 type FastSet = HashSet<u64, BuildHasherDefault<FastHasher>>;
@@ -587,6 +687,8 @@ pub(crate) struct Fastmem {
     /// one physical run, so they fault every time and take the slow path).
     pub small_pages: bool,
     pub stats: FmStats,
+    /// The blocks that sent most faults to the slow path (totals line).
+    pub top: RedirectTop,
     /// The last fault the handler mapped a page for, so one that repeats
     /// (the mapping did not help) goes to the slow path.
     pub last_fault: (u64, u64),
@@ -1072,6 +1174,7 @@ impl Fastmem {
             va_ok: false,
             small_pages: std::env::var("CRATE_JIT_FASTMEM_SMALL_PAGES").is_ok_and(|v| v == "1"),
             stats: FmStats::default(),
+            top: RedirectTop::default(),
             last_fault: (0, 0),
             contexts: HashMap::default(),
             running: None,
@@ -1433,6 +1536,12 @@ impl Fastmem {
         n
     }
 
+    /// Whether a window serves the running address space (else translated
+    /// code has the dead base).
+    pub fn has_window(&self) -> bool {
+        self.current < self.nwin
+    }
+
     /// Whether the host page holding guest physical `pa` is guest RAM the
     /// windows can map.
     pub fn is_ram(&self, pa: u64) -> bool {
@@ -1718,6 +1827,20 @@ impl Drop for Fastmem {
                 s.lazy_hot,
                 s.map_calls
             );
+            if s.redirects > 0 {
+                let why: Vec<String> = s
+                    .why
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &c)| c != 0)
+                    .map(|(i, c)| format!("{} {c}", REDIRECT_NAMES[i]))
+                    .collect();
+                crate_core::info!(
+                    "fastmem: a CPU's slow-path faults by reason: {}; top blocks: {}",
+                    why.join(", "),
+                    self.top.top(4)
+                );
+            }
         }
         MAPPED.fetch_sub(self.mapped(), Ordering::Relaxed);
         for w in &self.wins {
