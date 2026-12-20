@@ -34,18 +34,21 @@
 //! Blocks translated during the run are kept in memory in the same form, so
 //! the same code met again in another physical page (a library read in
 //! again, a copied binary) is placed instead of translated within the run
-//! too. The file is written when the machine stops: entries used or made in
+//! too. The file is checkpointed in the background and saved at stop: entries used or made in
 //! this run, and older ones until they have gone unused for `MAX_AGE` runs,
 //! up to a budget (`CRATE_JIT_PCACHE_MB`, 64 MiB by default).
 //!
 //! Switches: `CRATE_JIT_PCACHE=0` turns it off whatever the configuration
 //! says; `CRATE_JIT_PCACHE_PATH` gives a file when the embedder gives none;
 //! `CRATE_JIT_PCACHE_VERIFY=1` translates every block taken from here again
-//! and panics if the words differ (testing).
+//! and panics if the words differ (testing). `CRATE_JIT_PCACHE_CHECKPOINT`
+//! sets seconds to the first checkpoint after loading (15; 0 disables).
+//! Later checks run at six times the interval after at least 4 MiB growth.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use crate::asm::{Fixup, Reloc, RelocTo, add_imm, ldr_imm};
 
@@ -83,7 +86,7 @@ pub struct PCache {
     fingerprint: [u8; 32],
     /// Set once the file is read and checked (`open_in_background`).
     file: std::sync::OnceLock<Option<FileStore>>,
-    loading: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Mutex<Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
     new: Mutex<NewStore>,
     /// The layout of the caches recording (the first one's).
     layout: Mutex<[Option<Layout>; 2]>,
@@ -122,7 +125,7 @@ struct FileStore {
 struct NewStore {
     /// The entries' words, in chunks of `CHUNK` (one allocation per chunk,
     /// not per block), and each entry's (hash, chunk, offset, length).
-    chunks: Vec<Vec<u32>>,
+    chunks: Vec<Arc<Vec<u32>>>,
     entries: Vec<(u64, u32, u32, u32)>,
     by_hash: crate::cache::FastMap<u64, Vec<u32>>,
     bytes: usize,
@@ -597,13 +600,61 @@ impl PCache {
     /// machine starts at once: until the file is ready, blocks are translated
     /// (and kept, for the file to have them if it is missing them).
     pub fn open_in_background(path: &Path, key: Option<&[u8]>) -> std::io::Result<Arc<PCache>> {
+        let seconds = std::env::var("CRATE_JIT_PCACHE_CHECKPOINT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15);
+        Self::start(path, key, Duration::from_secs(seconds))
+    }
+
+    fn start(path: &Path, key: Option<&[u8]>, delay: Duration) -> std::io::Result<Arc<PCache>> {
         let store = Self::new(path, key)?;
-        let s = store.clone();
+        let weak = Arc::downgrade(&store);
+        let (stop, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("crate-pcache".into())
-            .spawn(move || s.read_file());
+            .spawn(move || {
+                if let Some(s) = weak.upgrade() {
+                    s.read_file();
+                }
+                if delay.is_zero() {
+                    return;
+                }
+                // Do not demote the initial read on the startup path.
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                // SAFETY: changes only the calling thread's QoS class.
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+                }
+                // First capture startup, then amortize full-file rewrites over
+                // substantial growth. No backlogged requests or per-block timer.
+                let mut interval = delay;
+                let mut last = 0;
+                while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+                    interval = delay.saturating_mul(6);
+                    let Some(s) = weak.upgrade() else { break };
+                    let bytes = s.new.lock().unwrap().bytes;
+                    if bytes == 0 || (last != 0 && bytes - last < 4 << 20) {
+                        continue;
+                    }
+                    // Bound tail fragmentation even when the disk stays full.
+                    last = bytes;
+                    let start = std::time::Instant::now();
+                    match s.write_snapshot() {
+                        Ok((n, size)) => {
+                            if n != 0 && std::env::var_os("CRATE_JIT_STATS").is_some() {
+                                eprintln!(
+                                    "crate: checkpoint entries={n} bytes={size} ms={}",
+                                    start.elapsed().as_millis()
+                                );
+                            }
+                        }
+                        Err(e) => crate_core::warn!("translation checkpoint: {e}"),
+                    }
+                }
+            });
         match handle {
-            Ok(h) => *store.loading.lock().unwrap() = Some(h),
+            Ok(h) => *store.worker.lock().unwrap() = Some((stop, h)),
             Err(_) => store.read_file(),
         }
         Ok(store)
@@ -624,7 +675,7 @@ impl PCache {
             budget,
             fingerprint: fingerprint(),
             file: std::sync::OnceLock::new(),
-            loading: Mutex::new(None),
+            worker: Mutex::new(None),
             new: Mutex::new(NewStore::default()),
             layout: Mutex::new([None; 2]),
             verify: std::env::var_os("CRATE_JIT_PCACHE_VERIFY").is_some_and(|v| v != "0"),
@@ -666,10 +717,11 @@ impl PCache {
         self.file.get().and_then(Option::as_ref)
     }
 
-    /// Waits for the file to be read.
+    /// Stop the loader/checkpointer before the final save.
     pub fn wait(&self) {
-        let h = self.loading.lock().unwrap().take();
-        if let Some(h) = h {
+        let mut worker = self.worker.lock().unwrap();
+        if let Some((stop, h)) = worker.take() {
+            drop(stop);
             let _ = h.join();
         }
     }
@@ -816,12 +868,14 @@ impl PCache {
         if new
             .chunks
             .last()
-            .is_none_or(|c| c.capacity() - c.len() < len)
+            .is_none_or(|c| c.capacity() - c.len() < len || Arc::strong_count(c) != 1)
         {
-            new.chunks.push(Vec::with_capacity(CHUNK.max(len)));
+            new.chunks
+                .push(Arc::new(Vec::with_capacity(CHUNK.max(len))));
         }
         let c = new.chunks.len() - 1;
-        let v = &mut new.chunks[c];
+        // Only this mutex can grant new chunk references; there are no weak ones.
+        let v = Arc::get_mut(&mut new.chunks[c]).unwrap();
         let off = v.len();
         v.push(m.mode);
         push_u64(v, m.pc);
@@ -880,6 +934,19 @@ impl PCache {
     /// rewrites it whatever).
     pub fn save(&self) -> std::io::Result<(usize, usize)> {
         self.wait();
+        self.write_snapshot()
+    }
+
+    fn write_snapshot(&self) -> std::io::Result<(usize, usize)> {
+        // NewStore is append-only. Pin the chunks covering this prefix;
+        // record() starts another chunk if the tail is still pinned. Read
+        // layout AFTER capturing the prefix so every included kind is set.
+        let (count, chunk_count) = {
+            let new = self.new.lock().unwrap();
+            (new.entries.len(), new.chunks.len())
+        };
+        let mut chunks = Vec::with_capacity(chunk_count);
+        chunks.extend_from_slice(&self.new.lock().unwrap().chunks[..chunk_count]);
         let mine = *self.layout.lock().unwrap();
         let file = self.file();
         if mine == [None; 2] && file.is_none() {
@@ -889,12 +956,20 @@ impl PCache {
         let layout: [Layout; 2] = std::array::from_fn(|k| {
             mine[k].unwrap_or_else(|| file.map_or([0; LAYOUT_LEN], |f| f.layout[k]))
         });
-        let new = self.new.lock().unwrap();
-        // Made while the file was being read: some it has already.
-        let fresh: Vec<(u64, &[u32])> = (0..new.entries.len())
-            .map(|i| (new.entries[i].0, new.entry(i)))
-            .filter(|&(h, w)| file.is_none_or(|f| !f.has(h, w)))
-            .collect();
+        // Copy small batches of descriptors only. Allocation, duplicate
+        // filtering, sorting, HMAC and disk I/O never hold the vCPU lock.
+        let mut fresh = Vec::with_capacity(count);
+        let mut batch = Vec::with_capacity(256);
+        for i in (0..count).step_by(256) {
+            batch.clear();
+            batch.extend_from_slice(&self.new.lock().unwrap().entries[i..count.min(i + 256)]);
+            for &(h, c, off, len) in &batch {
+                let w = &chunks[c as usize][off as usize..(off + len) as usize];
+                if file.is_none_or(|f| !f.has(h, w)) {
+                    fresh.push((h, w));
+                }
+            }
+        }
         let fresh_bytes: usize = fresh.iter().map(|(_, w)| w.len() * 4).sum();
         let always = std::env::var_os("CRATE_JIT_PCACHE_SAVE").is_some_and(|v| v != "0");
         if let Some(f) = file {
@@ -955,8 +1030,35 @@ impl PCache {
             off += k.2.len() as u32;
         }
         use std::io::Write;
-        let tmp = PathBuf::from(format!("{}.tmp{}", self.path.display(), std::process::id()));
-        let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        // One staging name per VM, even after repeated process kills. Never
+        // truncate a leftover (possibly linked) file or steal a live writer's
+        // staging name. The sidecar lock is released by close or process exit.
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let sidecar = |suffix: &str| {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(sidecar(".lock"))?;
+        // SAFETY: lock owns the descriptor through rename.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let tmp = sidecar(".tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let staging = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, staging);
         let mut mac = sha256::Hmac::new(&self.key);
         let mut put = |w: &[u32]| -> std::io::Result<()> {
             let b = as_bytes(w);
@@ -1041,6 +1143,68 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crate-pcache-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         dir
+    }
+
+    #[test]
+    fn checkpoint_before_stop() {
+        let path = tmp("checkpoint");
+        let partial = path.with_extension("tmp");
+        std::fs::write(&partial, b"interrupted").unwrap();
+        let key = [7u8; 32];
+        let (code, cold, relocs) = made_words();
+        let guest: Vec<u32> = (0..20).map(|i| 0x9100_0400 + i).collect();
+        let layout = [3u64; LAYOUT_LEN];
+        let pc = 0xffff_8000_1234_5100;
+        let store = PCache::start(&path, Some(&key), Duration::from_millis(50)).unwrap();
+        let block = Made {
+            mode: 1,
+            pc,
+            words: &guest,
+            guest_len: 5,
+            code: &code,
+            cold: &cold,
+            relocs: &relocs,
+            entries: &[(8, 4)],
+            slots: &[],
+            fm: &[(false, 4, true, 0)],
+            code_at: 0x1_0000_1000,
+            cold_at: 0x1_0000_1800,
+            base: 0x1_0000_0000,
+            room: (32, 16),
+            layout,
+        };
+        store.record(&block);
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let again = PCache::open(&path, Some(&key)).unwrap();
+        assert!(
+            again.lookup(1, pc, &guest, &layout).is_some(),
+            "missing live checkpoint"
+        );
+        assert!(!partial.exists(), "abandoned partial file not reclaimed");
+        // A writer cannot be allowed to truncate the published file. Force
+        // a staging failure, then retry with a translation from a pinned tail.
+        store.wait();
+        let pinned = store.new.lock().unwrap().chunks.clone();
+        let original = std::fs::read(&path).unwrap();
+        std::fs::create_dir(&partial).unwrap();
+        assert!(store.save().is_err());
+        assert_eq!(original, std::fs::read(&path).unwrap());
+        std::fs::remove_dir(&partial).unwrap();
+        store.record(&Made {
+            pc: pc + 4,
+            ..block
+        });
+        assert_eq!(store.new.lock().unwrap().chunks.len(), pinned.len() + 1);
+        assert_eq!(store.save().unwrap().0, 2);
+        let final_store = PCache::open(&path, Some(&key)).unwrap();
+        assert!(final_store.lookup(1, pc + 4, &guest, &layout).is_some());
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1150,6 +1314,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let _ = std::fs::remove_file(path.with_extension("lock"));
         let _ = std::fs::remove_file(&path);
     }
 

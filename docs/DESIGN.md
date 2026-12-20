@@ -469,6 +469,20 @@ or made in the run and others for up to 8 rewrites, within
 `CRATE_JIT_PCACHE_MB` (64). `CRATE_JIT_PCACHE_VERIFY=1` translates every
 placed block again and panics if it differs.
 
+To preserve startup work on process termination, the loader thread also
+attempts a checkpoint 15 seconds after loading. It checks every 90 seconds
+thereafter, requiring at least 4 MiB of additional recorded data per attempt.
+`CRATE_JIT_PCACHE_CHECKPOINT` sets the first interval in seconds (later
+checks use six times that; 0 restores stop-only saves). It pins an append-only
+prefix of translation chunks, copies descriptors in batches of 256, and
+sorts, authenticates and writes away from the vCPU locks. Each save derives
+ages from the original file, not the last checkpoint. A nonblocking lock
+on `PATH.lock` protects one reusable `PATH.tmp`; rename publishes only a
+complete authenticated file. Process death before rename leaves the last
+published file intact. Stop wakes and joins the worker before the usual
+final save. This is a disposable translation cache, not VM state or a
+power-loss durability guarantee.
+
 **Maintenance across CPUs.** A CPU that invalidates something for the inner
 shareable domain applies it to itself and posts it to the others' queues,
 which each applies in its dispatcher before it runs guest code again. A TLB
