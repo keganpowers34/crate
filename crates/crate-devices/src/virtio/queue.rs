@@ -137,6 +137,11 @@ impl Queue {
         self.config.ready && self.config.size > 0
     }
 
+    /// How many entries the driver gave the queue.
+    pub fn size(&self) -> u16 {
+        self.config.size
+    }
+
     pub fn memory(&self) -> &Arc<GuestMemory> {
         &self.memory
     }
@@ -242,15 +247,37 @@ impl Queue {
         Err(QueueError::Malformed("indirect chain loops"))
     }
 
+    /// Gives back the last `count` chains [`pop`](Self::pop) returned, unused:
+    /// the next pops return them again. The driver may not touch a chain it
+    /// made available until the device uses it, so they read the same.
+    pub fn unpop(&mut self, count: u16) {
+        self.next_avail = self.next_avail.wrapping_sub(count);
+    }
+
     /// Returns a finished request to the driver, `len` being how many bytes
     /// the device wrote into its buffers.
     pub fn add_used(&mut self, head: u16, len: u32) -> Result<(), QueueError> {
+        self.push_used(head, len)?;
+        self.publish_used()
+    }
+
+    /// Writes a used ring entry without letting the driver see it yet: the
+    /// next [`publish_used`](Self::publish_used) shows it with every other
+    /// entry pushed before, in one index update (a mergeable receive
+    /// buffer's parts must appear together).
+    pub fn push_used(&mut self, head: u16, len: u32) -> Result<(), QueueError> {
         let used = self.config.device;
         let slot = (self.next_used % self.config.size) as u64;
         self.memory.write_u32(used + 4 + 8 * slot, head as u32)?;
         self.memory.write_u32(used + 8 + 8 * slot, len)?;
         self.next_used = self.next_used.wrapping_add(1);
-        self.memory.store_u16_release(used + 2, self.next_used)?;
+        Ok(())
+    }
+
+    /// Shows the driver every used entry pushed so far.
+    pub fn publish_used(&mut self) -> Result<(), QueueError> {
+        self.memory
+            .store_u16_release(self.config.device + 2, self.next_used)?;
         Ok(())
     }
 
