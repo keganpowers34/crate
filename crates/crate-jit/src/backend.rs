@@ -720,7 +720,14 @@ pub struct Cpu {
     /// redirects so far per block (`fastmem::demote_after`).
     fm_demote: Vec<u64>,
     fm_redirects: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
+    /// Redirects per (block, guest 16 KiB page), to tell a block that keeps
+    /// faulting on the same page from one paging new memory in.
+    fm_page_redirects: HashMap<(u64, u64), u32>,
 }
+
+/// A block's redirects on one guest page that count as one repeat
+/// (`Cpu::fastmem_fault`).
+const REPEAT_PAGE: u32 = 8;
 
 // SAFETY: a Cpu is driven by one thread at a time; the board and machine it
 // points at are shared, thread-safe, and outlive its run.
@@ -766,6 +773,7 @@ impl Cpu {
             fm,
             fm_demote: Vec::new(),
             fm_redirects: HashMap::default(),
+            fm_page_redirects: HashMap::new(),
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
@@ -1235,7 +1243,15 @@ impl Cpu {
         let h = fm.hpage();
         let repeat = fm.last_fault == (pc, addr);
         let debug = self.debug_active();
-        let (mut mapped, mut unmappable, mut not_ram, mut denied) = (false, false, false, false);
+        use crate::fastmem::Redirect;
+        let (mut mapped, mut why) = (false, Redirect::MapFailed);
+        if va.is_none() {
+            why = if fm.has_window() { Redirect::Outside } else { Redirect::Dead };
+        } else if repeat {
+            why = Redirect::Repeat;
+        } else if debug {
+            why = Redirect::Debug;
+        }
         if let (Some(va), false, false) = (va, repeat, debug) {
             // SAFETY: `pc` is a word of translated code (found among the
             // cache's fastmem sites).
@@ -1245,7 +1261,7 @@ impl Cpu {
             } else {
                 Access::Read
             };
-            (mapped, unmappable, not_ram, denied) = self.fm_map_host_page4(va, acc);
+            (mapped, why) = self.fm_map_host_page4(va, acc);
         }
         // Its neighbours the guest's tables already allow, while the walk
         // of their table is fresh: `around` 4 KiB pieces, whole host pages.
@@ -1269,19 +1285,40 @@ impl Cpu {
             Some(pc)
         } else {
             fm.stats.redirects += 1;
-            if unmappable {
+            fm.stats.why[why as usize] += 1;
+            let dva = va.unwrap_or(addr);
+            let code_va = (self.state.page_va & !0xfff & ((1 << 48) - 1))
+                | (code_pa & 0xfff)
+                | (self.asid.unwrap_or(0) as u64) << 48;
+            fm.top.note(code_pa, why, dva, code_va);
+            if why == Redirect::Unmappable {
                 fm.note_unmappable();
             }
-            if not_ram {
+            if why == Redirect::NotRam {
                 fm.stats.not_ram += 1;
             }
             fm.last_fault = (0, 0);
             // Code that keeps faulting only to be sent to its slow path is
-            // demoted (`fastmem::demote_after`). The guest's own faults (the
-            // walk refused the access) do not count: the guest's handler
-            // runs, and the access usually maps after it.
+            // demoted (`fastmem::demote_after`): memory that is not RAM at
+            // once (weight 16 a fault), and any other reason when the same
+            // block keeps faulting on the same guest page (a guard page, a
+            // page the guest keeps write-protected, the dead window): every
+            // `REPEAT_PAGE` redirects there weigh 16. A block's first faults
+            // on new pages (demand paging, a COW) weigh nothing.
             let need = crate::fastmem::demote_after();
-            let weight = if not_ram { 16 } else if denied || va.is_none() || debug { 0 } else { 1 };
+            let page_key = (code_pa, dva >> 14);
+            let weight = if why == Redirect::NotRam || why == Redirect::Dead {
+                16
+            } else if why == Redirect::Debug {
+                0
+            } else {
+                if self.fm_page_redirects.len() > 8192 {
+                    self.fm_page_redirects.clear();
+                }
+                let c = self.fm_page_redirects.entry(page_key).or_insert(0);
+                *c += 1;
+                if *c % REPEAT_PAGE == 0 { 16 } else { 0 }
+            };
             if need != 0 && weight != 0 {
                 if self.fm_redirects.len() > 4096 {
                     self.fm_redirects.clear();
@@ -1316,25 +1353,27 @@ impl Cpu {
         }
     }
 
-    /// `fm_map_host_page`, also saying why nothing was mapped: (mapped,
-    /// unmappable, the page is not guest RAM, the guest's tables refuse the
-    /// access or the page is global).
-    fn fm_map_host_page4(&mut self, va: u64, acc: Access) -> (bool, bool, bool, bool) {
+    /// `fm_map_host_page`, also saying why nothing was mapped.
+    fn fm_map_host_page4(&mut self, va: u64, acc: Access) -> (bool, crate::fastmem::Redirect) {
+        use crate::fastmem::Redirect;
         let regs = self.state.mmu;
         let Some(fm) = self.fm.as_deref() else {
-            return (false, false, false, false);
+            return (false, Redirect::Dead);
         };
         let h = fm.hpage();
         match mmu::translate_cached(&self.mem, &regs, 0, va, acc, &mut self.walk) {
-            Err(_) => return (false, false, false, true),
-            Ok(t) if t.global => return (false, false, false, true),
+            Err(f) => return (false, crate::fastmem::walk_reason(f.fsc)),
+            Ok(t) if t.global => return (false, Redirect::Global),
             Ok(t) if t.size_shift >= h.trailing_zeros() && !fm.is_ram(t.pa) => {
-                return (false, false, true, false);
+                return (false, Redirect::NotRam);
             }
             Ok(_) => {}
         }
-        let (m, u) = self.fm_map_host_page(va, acc);
-        (m, u, false, false)
+        match self.fm_map_host_page(va, acc) {
+            (true, _) => (true, Redirect::MapFailed),
+            (false, true) => (false, Redirect::Unmappable),
+            (false, false) => (false, Redirect::MapFailed),
+        }
     }
 
     /// Maps the host page that holds `va` into the running window if the
@@ -5273,6 +5312,45 @@ mod fastmem_tests {
         assert!(!crate::fastmem::demoted(RAM + 0x10_0000));
         assert!(!crate::fastmem::demoted(code2 + 0x10));
         assert_eq!(run2_at(&mut m, 0x10, D1), (Stop::Brk(2), 7));
+    }
+
+    /// A block that keeps faulting on the same guest page for any reason
+    /// (here a store to a read-only page: the guest's permission fault every
+    /// time, like a GC write barrier or a guard page) is demoted after
+    /// `REPEAT_PAGE` x `demote_after` redirects; its faults show by reason.
+    #[test]
+    fn el0_code_that_keeps_faulting_on_one_page_is_demoted() {
+        let (mut m, mut t1, _t2) = machine();
+        const CODE3: u64 = 0x51_0000;
+        let code3 = RAM + 0xd4_0000;
+        for i in (0..0x1000).step_by(4) {
+            let w = m.mem.read_u32(RAM + 0x10_0000 + i).unwrap();
+            m.mem.write_u32(code3 + i, w).unwrap();
+        }
+        t1.page(CODE3, code3, RW);
+        m.switch(&t1, 1);
+        let run3 = |m: &mut Machine| {
+            m.cpu.state.pstate = 0;
+            m.cpu.state.x[1] = D2; // read-only
+            m.cpu.state.x[2] = 5;
+            m.cpu.state.pc = CODE3 + 0xa0; // STR x2, [x1]
+            m.cpu.run(&mut m.cache)
+        };
+        let need = crate::fastmem::demote_after();
+        for _ in 0..REPEAT_PAGE * need {
+            assert_eq!(run3(&mut m), Stop::Exception);
+        }
+        let s = m.stats();
+        let perm = crate::fastmem::Redirect::Permission as usize;
+        assert_eq!(s.why[perm], (REPEAT_PAGE * need) as u64, "{s:?}");
+        assert!(m.cpu.fm.as_ref().unwrap().top.top(1).contains("permission"));
+        assert_eq!(run3(&mut m), Stop::Exception);
+        assert!(crate::fastmem::demoted(code3 + 0xa0));
+        assert_eq!(m.stats().demoted, 1);
+        for _ in 0..8 {
+            assert_eq!(run3(&mut m), Stop::Exception);
+        }
+        assert_eq!(m.stats().faults, s.faults, "the software TLB now");
     }
 
     #[test]
