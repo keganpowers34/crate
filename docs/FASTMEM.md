@@ -310,6 +310,29 @@ The argument above holds with these substitutions; each point says what changed 
     reserves the windows; any failure turns fastmem off for the machine (status "off: why"), which then is kegan10:
     plain RAM, no windows, no ports, no fastmem translations. X18 is never used on Apple systems.
 
+## Fastmem during launches (kegan-fmlaunch): lazy per-block promotion, batched fault-around
+
+Both off or neutral by default; numbers in `bench/fmlaunch/RESULTS.md` (rico qemu, fm16k kernel).
+- **Lazy per-block promotion** (`CRATE_JIT_FASTMEM_LAZY=N`, `crate_config_set_jit_fastmem_lazy`, default 0 = off):
+  every EL0 software-TLB block (and each call return point in it) counts down a u16 slot of `CpuState::hot` at
+  entry (`ADD x17, sp, #hi; LDRH; SUB; STRH; CBZ` - no flags, x15/x17 only, the slot from the page offset and first
+  words so the code is position independent for pcache). On zero it re-arms; if the running address space is lazily
+  promoted (`CpuState::fm_lazy`, kept by the dispatcher and `context_changed`) it first exits with `Exit::Hot`
+  before running anything, the dispatcher marks the block's PA hot and its next lookup makes/finds the fastmem
+  translation; guarded chains into the page are unchained. Lazy spaces promote at `_AFTER_MS` without the miss gate.
+  Pitfalls found: a hot loop entered only through a cold block's return point (plain->plain in-page chain into the
+  loop head stays forever) -> count return points; the hot exit must walk when the fetch cache misses (blocks
+  reached through the jump cache never fill it), else blocks never become hot and exit every N runs; blocks without
+  memory accesses must count too (fastmem blocks are never chained to software-TLB blocks in their page).
+  Still +7% instructions and slower under qemu on python import / compute (counting + ~10k extra translations), so
+  it stays off.
+- **Batched fault-around** (`CRATE_JIT_FASTMEM_BATCH=0` off): the pages a fault maps around its own that are one
+  guest page each at contiguous PAs with the same permission are mapped by one host call per run
+  (`Fastmem::map_run`; block mappings and pages smaller than a host page keep the per-page path, which records
+  them for TLBIs). Totals line: "map calls".
+- Safety: both only choose which translation a lookup returns, or map pages the per-page path would map with the
+  same checks (point 5 and 1-4 below).
+
 ## Demotion of EL0 code that faults its way to the slow path (kegan-fmdemote)
 
 An iPad log (kegan13, Firefox/GNOME scrolling with Venus: "blobs shown in a window of 8192 MiB") showed one CPU with
@@ -344,6 +367,9 @@ a lookup returns (point 5 below).
 | `_REST_MS` | (fastmem3) first rest, doubling per rest up to 32x, halving per good check, default 20 |
 | `_HOT` | (fastmem3) lazy mode: fastmem code only in guest code pages a timer kick found N times; default 0 (off) |
 | `_AROUND` | fault-around pages, default 16 |
+| `_LAZY` | (fmlaunch) lazy per-block promotion after N runs of a block; default 0 (off) |
+| `_BATCH=0` | (fmlaunch) map fault-around pages one host call each |
+| `_LAZY_FILLS=1` | (fmlaunch, measurements) software-TLB fills map into the window in lazy mode too |
 | `_DEMOTE` | demote a block after N not-RAM redirects (16N other non-guest redirects), default 4; 0: never |
 | `_WINDOWS` | windows per CPU, default 8 |
 | `_PAGES` | mapped-page budget |
