@@ -283,7 +283,15 @@ space runs again.
 Exclusives are a monitor (address and value) set by the load and a
 compare-and-swap at the store, CAS and the LSE atomics are the host's own
 instructions on the host address, and the slow path uses host atomics for all
-of them, so both paths are correct across CPUs. An access to a physical address no device claims reads as zero and
+of them, so both paths are correct across CPUs. The swap always acquires (CASA
+or CASAL), though a store-exclusive has no such order. Between a real LDAXR and
+the STLXR that succeeds no other CPU wrote the location, so the load's acquire
+is enough to keep a lock's critical section after the locking. The swap only
+sees that the value is the same again: another CPU may have taken and released
+the lock in between, and loads of the critical section done early, after the
+load-exclusive, would then miss what it wrote. With a plain CASL that lost up to
+a quarter of the updates in a lock test on ARM and corrupted node's heap (musl
+locks with LDAXR/STLXR); an x86 host under qemu never shows it. An access to a physical address no device claims reads as zero and
 ignores writes, as on hvf.
 
 **One translation per physical page.** A block never crosses a 4 KiB page and
@@ -294,7 +302,62 @@ is the block's run-time page (`page_va`, set by whoever enters it from
 outside its page) plus an offset. So a library is translated once however each
 process's layout places it; spawning a process does not retranslate the C
 library. The code cache keeps, per physical page, the blocks made from it, so
-IC IVAU drops exactly those.
+IC IVAU drops no others.
+
+**Rewritten code.** A JavaScript engine packs many small functions on a page and
+patches them (inline caches, jumps, calls) while it runs, each time with an IC
+IVAU. Dropping the page's blocks every time made them all again: in a page of 64
+functions of which one changes, 98% of the blocks made again came from the same
+words. So the first invalidation that finds code drops all of the page's, and
+the page counts as rewritten; from then on every block made from it is noted
+with its guest words, and every branch patched from one of its blocks to another
+with the word it replaced. A later IC IVAU reads the page's 1,024 words and drops
+only the blocks whose words are no longer the noted ones, puts back the branches
+to them from the blocks that stay, makes the guarded chains into them fail, and
+empties only the jump-cache entries that lead to them (`revalidate_page`,
+`page_code_dropped`). If no block is left the page is no longer noted as
+rewritten. Rewritten pages are not kept between runs. Kernel code all CPUs share
+still goes by the page. `CRATE_JIT_KEEP_CODE=0` drops the page every time,
+`CRATE_JIT_EXACT_DROP=0` empties the whole jump cache.
+
+Why a CPU may keep running a block across a write to its page. The architecture
+(Arm ARM, B2.2.5) has the writer store, clean (DC CVAU), DSB, invalidate (IC
+IVAU), DSB, and promises another CPU the new instruction after its own context
+synchronization; before that it may run the old or, for a few instructions (B,
+BL, NOP, BRK, ISB and the exception calls), exactly the old or the new. An
+instruction cache may also refetch any line at any time. A block kept is one a
+cache refilled just now would give:
+
+- The invalidation reaches CPU B through its queue, posted after the writer's
+  stores (the queue's lock releases them to B). B applies it before the first
+  guest instruction after its next context synchronization (`sync_request`) or
+  dispatcher entry, as before. B reads the page then, so for every word it sees
+  the writer's store or a later one.
+- A block is noted with the very words it was translated from, a copy taken
+  before translating, never read a second time. It stays only if each word equals
+  the one in memory now, so it is the block B would make if it had dropped it. A
+  word changed and changed back is no exception: the block is right for what
+  memory holds.
+- Another CPU may write the page while B reads it. Each word is read whole, old or
+  new; if B sees the old one and keeps the block, that writer has yet to issue its
+  own IC IVAU, which makes B look again. The same holds for a block translated
+  while the page is being written: `Smp::note_code` comes before the words are
+  read, so either the writer sees that B may have code and tells it, or B has read
+  the new words.
+- Only blocks change hands, not parts of them: B drops blocks between guest
+  blocks, in its dispatcher or in the call an IC IVAU makes, and in the latter only
+  when the block that issued it is of another physical page (its own page goes
+  through the dispatcher), so no code on the way back is dropped. The space of
+  dropped code is not used again until the region is emptied, which only the
+  dispatcher does. The branches put back are one word each, written by the one CPU
+  that runs the region, then cleaned to its instruction cache.
+- What leads to a dropped block: the block table and the jump-cache entries
+  (removed), branches from its own page (put back), guarded chains from others
+  (their key no longer matches). Every branch into a block is one of these.
+
+CTR_EL0 gives 4 KiB as the smallest instruction-cache line: an IC IVAU looks at
+its whole 4 KiB page anyway, and the guest then issues one per page, not 64
+(`CRATE_JIT_IC_PAGE=0`: 64 bytes).
 
 **Branches.** A direct branch to the same page ends in a branch the dispatcher
 patches to the target block (chaining); since such chains never leave a page,
@@ -375,8 +438,8 @@ invalidation waits for this context synchronization (`sync_request`), an
 interrupt may be pending when an ERET could unmask it (`irq_hint`), ELR is
 misaligned, or the SPSR is not EL0t/EL1t/EL1h with IL and SS clear. A data
 abort the memory slow path finds is taken by its helper, and the memory stub
-goes on at the vector. TLBIs, IC IVAU of a page no CPU ever translated code
-from (`Smp::maybe_code`), and writes of TTBR0, TTBR1 and CNTKCTL are calls
+goes on at the vector. TLBIs, IC IVAU (at EL0 too; of the block's own page only
+if no CPU ever translated code from it, `Smp::maybe_code`), and writes of TTBR0, TTBR1 and CNTKCTL are calls
 through the memory stub, like the timer and GIC registers; anything that
 retires the jump caches' context numbers sets the exit request, so the
 dispatcher forgets chain keys before more code runs. A jump-cache miss calls
