@@ -67,8 +67,8 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
         kernels = re.findall(r"guest kernel: (.*)", err)
         mapped = sum(int(x) for x in re.findall(r"faults: (\d+) mapped", err))
         res["fm"] = f"{'serves' if kernels and 'serve it' in kernels[-1] else 'IDLE'}, {mapped} mapped"
-        # boot and sha1 end before the 20 ms after which an address space is promoted: nothing to map there.
-        need = 0 if wl in ("boot", "sha1") else 1
+        # Only the compute loops surely outlive the 20 ms after which an address space is promoted.
+        need = 1 if re.fullmatch(r"(gz|py)\d+", wl) else 0
         res["ok"] = res["ok"] and res["fm"].startswith("serves") and mapped >= need
     if not res["ok"]:
         res["tail"] = out[-600:] + r.stderr.decode("utf-8", "replace")[-600:]

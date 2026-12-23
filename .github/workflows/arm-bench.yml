@@ -94,7 +94,7 @@ jobs:
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
-          # The mp tree with longer runs (gz8, py8, sha8 = 32 passes), so that the compute outweighs the boot.
+          # The mp tree with longer runs (gz8, py8, sha8 = 8 passes), so that the compute outweighs the boot.
           mkdir root && (cd root && sudo cpio -idm --quiet < ../mp-initrd.cpio
             sed 's/-lt 1 /-lt 8 /' mp/gz1.sh | sudo tee mp/gz8.sh > /dev/null; sed 's/pycpu.py 1/pycpu.py 8/' mp/py1.sh | sudo tee mp/py8.sh > /dev/null
             sed 's/-lt 1 /-lt 8 /' mp/sha1.sh | sudo tee mp/sha8.sh > /dev/null; tail -n 5 mp/gz8.sh mp/py8.sh mp/sha8.sh
