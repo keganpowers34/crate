@@ -1,7 +1,9 @@
 #!/bin/bash
 # In the guest: waits for the GNOME desktop, then runs an ordinary desktop session in phases, each between
 # `MARK x begin/end` lines on ttyAMA0 (the host reads CPU time and the engine's WFE counts at each), and turns off.
-exec >/dev/ttyAMA0 2>&1
+# (each line opens the console anew: a getty's vhangup would cut one kept open)
+exec >/dev/null 2>&1
+echo() { builtin echo "$@" >/dev/ttyAMA0; }
 up() { cut -d' ' -f1 /proc/uptime; }
 ph() { echo "MARK $1 begin up=$(up)"; sleep 0.3; shift; "$@" >/dev/null 2>&1; }
 pe() { echo "MARK $1 end up=$(up)"; sleep 0.3; }
@@ -52,7 +54,7 @@ ph threads threads; pe threads
 ph idle2 sleep 10; pe idle2
 if grep -q wait16syms /proc/cmdline; then
   echo KSYMS-BEGIN
-  awk '$2 ~ /^[tT]$/ && $4 == "" {print $1, $3}' /proc/kallsyms | gzip -9 | base64
+  awk '$2 ~ /^[tT]$/ && $4 == "" {print $1, $3}' /proc/kallsyms | gzip -9 | base64 >/dev/ttyAMA0
   echo KSYMS-END
 fi
 echo "WAIT16-END"

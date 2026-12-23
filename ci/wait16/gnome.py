@@ -9,7 +9,7 @@ paired phase times / CPU use of the tags. The first boot is a warm-up (first log
 import argparse, base64, bisect, gzip, json, os, re, signal, statistics, subprocess, threading, time
 
 A = os.environ.get("ASSETS", "assets")
-CMD = "console=ttyAMA0 root=/dev/vda rw quiet init_on_alloc=0 kpti=0"
+CMD = "console=ttyAMA0 root=/dev/vda rw quiet init_on_alloc=0 kpti=0 systemd.mask=serial-getty@ttyAMA0.service"
 ENDS = ["<10", "<50", "<100", "<500", "<1000", "<5000", "more"]
 
 
