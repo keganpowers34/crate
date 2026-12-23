@@ -1294,12 +1294,10 @@ impl CodeCache {
         if key.mode & 7 != 0 || !self.fast || !translate::call_once() {
             return MAX_BLOCK;
         }
-        // Experiment: stop at any live entry.
-        let any = std::env::var("CRATE_JIT_CALL_ONCE").is_ok_and(|v| v == "2");
         let mut after_call = true;
         for (i, &w) in words.iter().enumerate().take(MAX_BLOCK) {
             let call = w >> 26 == 0b100101 || w & 0xffff_fc1f == 0xd63f_0000;
-            if i > 0 && !after_call && (call || any) {
+            if call && !after_call {
                 let k = BlockKey {
                     pa: key.pa + 4 * i as u64,
                     mode: key.mode,
