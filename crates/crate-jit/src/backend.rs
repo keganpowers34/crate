@@ -1957,6 +1957,8 @@ impl Cpu {
 
     /// Runs this CPU until the machine stops or the CPU turns itself off.
     fn dispatch(&mut self, cache: &mut CodeCache) -> Flow {
+        let adaptive = std::env::var("CRATE_JIT_WFE_ADAPTIVE").as_deref() == Ok("1");
+        let mut waiting = None;
         self.bind_cache(cache);
         let board = self.board;
         // SAFETY: the board outlives the run.
@@ -1974,6 +1976,7 @@ impl Cpu {
                 chain = None;
             }
             if kicked {
+                waiting = None;
                 chain = None;
                 // An address space that has run long enough gets its window
                 // and fastmem code: its jump-cache entries go, so the next
@@ -2107,6 +2110,9 @@ impl Cpu {
             {
                 let i = self.cpu.min(LAST_EXIT.len() - 1);
                 LAST_EXIT[i].store(code as u64, Ordering::Relaxed);
+                if code != Exit::WaitForEvent as u32 {
+                    waiting = None;
+                }
                 match Exit::from_u32(code) {
                     Some(Exit::WaitForInterrupt) => {
                         DUMP_WFI[i].fetch_add(1, Ordering::Relaxed);
@@ -2134,6 +2140,30 @@ impl Cpu {
                 }
                 Some(Exit::WaitForEvent) => {
                     self.state.pc = self.state.next_pc;
+                    // Only park after 500 us of unchanged exclusive waits. Never
+                    // dereference guest addresses. Ordinary stores don't kick,
+                    // so request at most 20 us (scheduler overshoot is possible).
+                    if adaptive && self.state.monitor != MONITOR_CLEAR {
+                        let key = (self.state.pc, self.state.monitor, self.state.monitor_value,
+                                   self.state.monitor_value2);
+                        let now = self.guest_counter();
+                        let hz = crate_host::jit::counter::frequency();
+                        match waiting {
+                            Some((old, since)) if old == key => {
+                                if now.saturating_sub(since) >= hz / 2000 {
+                                    if let Some(smp) = self.smp() {
+                                        let end = now.saturating_add(hz / 50_000);
+                                        let until = self.timer_deadline().unwrap_or(end).min(end);
+                                        smp.sleep(self.cpu, Some(until));
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => waiting = Some((key, now)),
+                        }
+                    } else {
+                        waiting = None;
+                    }
                     std::thread::yield_now();
                 }
                 Some(Exit::Sysreg) => {
