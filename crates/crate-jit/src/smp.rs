@@ -239,8 +239,9 @@ impl Smp {
     }
 
     /// Sleeps until kicked, or until `deadline` (in counter ticks), or a while.
-    /// Returns at once if a kick is already pending.
-    pub fn sleep(&self, cpu: usize, deadline: Option<u64>) {
+    /// Returns at once, and false, if a kick is already pending or the
+    /// deadline is past.
+    pub fn sleep(&self, cpu: usize, deadline: Option<u64>) -> bool {
         let slot = &self.slots[cpu];
         let guard = slot.sleep.lock().unwrap();
         if let Some(s) = self.state(cpu) {
@@ -248,16 +249,18 @@ impl Smp {
                 || s.irq_hint().load(Ordering::Acquire) != 0
                 || self.run.is_stopped()
             {
-                return;
+                return false;
             }
         }
         let wait = match deadline {
             Some(d) => ticks_until(d).min(Duration::from_millis(100)),
             None => Duration::from_millis(100),
         };
-        if !wait.is_zero() {
-            let _unused = slot.wake.wait_timeout(guard, wait).unwrap();
+        if wait.is_zero() {
+            return false;
         }
+        let _unused = slot.wake.wait_timeout(guard, wait).unwrap();
+        true
     }
 
     /// The CPU is about to run guest code. Returns false if remote work

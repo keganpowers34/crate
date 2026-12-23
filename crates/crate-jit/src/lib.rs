@@ -20,6 +20,7 @@ pub mod sha256;
 pub mod smp;
 pub mod state;
 pub mod translate;
+mod wfe;
 
 /// Fastmem for the next machine, and what it found (see `fastmem`).
 pub use fastmem::{configure as fastmem_configure, status as fastmem_status};

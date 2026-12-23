@@ -712,6 +712,8 @@ pub struct Cpu {
     /// The last SIGUSR1 (`DUMP`) this CPU reported for.
     dumped: u64,
     trace: Trace,
+    /// Its waits for an event.
+    waits: crate::wfe::Waits,
     /// Fastmem windows (`CRATE_JIT_FASTMEM=1`, see `fastmem`).
     pub(crate) fm: Option<Box<crate::fastmem::Fastmem>>,
     /// EL0 fastmem blocks (guest physical address) the fault handler found
@@ -770,6 +772,7 @@ impl Cpu {
             masked_at: None,
             dumped: 0,
             trace: Trace::from_env(),
+            waits: crate::wfe::Waits::from_env(std::env::var_os("CRATE_JIT_STATS").is_some()),
             fm,
             fm_demote: Vec::new(),
             fm_redirects: HashMap::default(),
@@ -1957,8 +1960,6 @@ impl Cpu {
 
     /// Runs this CPU until the machine stops or the CPU turns itself off.
     fn dispatch(&mut self, cache: &mut CodeCache) -> Flow {
-        let adaptive = std::env::var("CRATE_JIT_WFE_ADAPTIVE").as_deref() == Ok("1");
-        let mut waiting = None;
         self.bind_cache(cache);
         let board = self.board;
         // SAFETY: the board outlives the run.
@@ -1976,7 +1977,7 @@ impl Cpu {
                 chain = None;
             }
             if kicked {
-                waiting = None;
+                self.waits.end();
                 chain = None;
                 // An address space that has run long enough gets its window
                 // and fastmem code: its jump-cache entries go, so the next
@@ -2111,7 +2112,7 @@ impl Cpu {
                 let i = self.cpu.min(LAST_EXIT.len() - 1);
                 LAST_EXIT[i].store(code as u64, Ordering::Relaxed);
                 if code != Exit::WaitForEvent as u32 {
-                    waiting = None;
+                    self.waits.end();
                 }
                 match Exit::from_u32(code) {
                     Some(Exit::WaitForInterrupt) => {
@@ -2140,29 +2141,9 @@ impl Cpu {
                 }
                 Some(Exit::WaitForEvent) => {
                     self.state.pc = self.state.next_pc;
-                    // Only park after 500 us of unchanged exclusive waits. Never
-                    // dereference guest addresses. Ordinary stores don't kick,
-                    // so request at most 20 us (scheduler overshoot is possible).
-                    if adaptive && self.state.monitor != MONITOR_CLEAR {
-                        let key = (self.state.pc, self.state.monitor, self.state.monitor_value,
-                                   self.state.monitor_value2);
-                        let now = self.guest_counter();
-                        let hz = crate_host::jit::counter::frequency();
-                        match waiting {
-                            Some((old, since)) if old == key => {
-                                if now.saturating_sub(since) >= hz / 2000 {
-                                    if let Some(smp) = self.smp() {
-                                        let end = now.saturating_add(hz / 50_000);
-                                        let until = self.timer_deadline().unwrap_or(end).min(end);
-                                        smp.sleep(self.cpu, Some(until));
-                                        continue;
-                                    }
-                                }
-                            }
-                            _ => waiting = Some((key, now)),
-                        }
-                    } else {
-                        waiting = None;
+                    if self.waits.wanted() {
+                        self.wait_for_event(smp);
+                        continue;
                     }
                     std::thread::yield_now();
                 }
@@ -2300,6 +2281,9 @@ impl Cpu {
             fp = next;
         }
         crate_core::warn!("{out}");
+        if let Some(waits) = self.waits.report(self.cpu) {
+            crate_core::warn!("{waits}");
+        }
     }
 
     /// Reports this CPU once per SIGUSR1.
@@ -2419,6 +2403,27 @@ impl Cpu {
             // SAFETY: set for the whole run.
             unsafe { &*smp }.sleep(self.cpu, deadline);
         }
+    }
+
+    /// WFE with parking (or the counts) on: one yield, or one short sleep in
+    /// a wait that has spun long enough. The guest's address is only compared,
+    /// never read; a store to it wakes nobody, the sleep's end does. A kick
+    /// ends the sleep, and one that is pending, an interrupt that is masked
+    /// or a timer that is due leave no sleep, only the yield.
+    fn wait_for_event(&mut self, smp: &Smp) {
+        let s = &self.state;
+        let key = (s.pc, s.monitor, s.monitor_value, s.monitor_value2);
+        let key = (s.monitor != MONITOR_CLEAR).then_some(key);
+        let now = self.guest_counter();
+        let el = self.el() as usize;
+        let parked = self.waits.exit(key, el, now).is_some_and(|until| {
+            let until = self.timer_deadline().map_or(until, |t| until.min(t));
+            smp.sleep(self.cpu, Some(until))
+        });
+        if !parked {
+            std::thread::yield_now();
+        }
+        self.waits.resumed(self.guest_counter(), parked);
     }
 
     // ---- calls (SVC / HVC / SMC / BRK) ----
@@ -3282,6 +3287,9 @@ impl Cpu {
             crate_core::debug!("CPU {} starts at {pc:#x}", self.cpu);
             self.reset(pc, x);
             let flow = self.dispatch(cache);
+            if let Some(waits) = self.waits.report(self.cpu) {
+                eprintln!("{waits}");
+            }
             if self.trace.stats {
                 let top: Vec<String> = {
                     let mut v: Vec<_> = self.counters.sysregs.iter().collect();
