@@ -29,6 +29,16 @@ on:
         description: "also run the test suite on each ref (true/false)"
         default: "false"
 
+      kernel:
+        description: "guest kernel asset of bench-assets (vmlinuz, fm16k2-vmlinuz)"
+        default: "fm16k2-vmlinuz"
+      native:
+        description: "mp suite: also run the workloads natively on the runner (true/false)"
+        default: "false"
+      shmem_thp:
+        description: "runner's shmem_enabled for the bench (empty: as is)"
+        default: "advise"
+
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -79,9 +89,13 @@ jobs:
           mkdir assets && cd assets
           base=https://github.com/${{ github.repository }}/releases/download/bench-assets
           curl -sSfLO $base/vmlinuz -O $base/SHA256SUMS
+          [ "${{ inputs.kernel }}" = vmlinuz ] || curl -sSfLO $base/${{ inputs.kernel }}
+          sha256sum "${{ inputs.kernel }}"
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
+          if [ "${{ inputs.native }}" = true ]; then mkdir root && (cd root && sudo cpio -idm --quiet < ../mp-initrd.cpio); sudo mkdir -p root/tmp root/proc root/dev; sudo mount -t tmpfs tmpfs root/tmp; sudo mount -t proc proc root/proc; ls root; fi
+          if [ -n "${{ inputs.shmem_thp }}" ]; then echo "${{ inputs.shmem_thp }}" | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled; fi
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
         run: |
@@ -90,10 +104,12 @@ jobs:
           for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
           E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
           N=${{ inputs.n }}; C=${{ inputs.cpus }}
-          export ASSETS=assets
+          export ASSETS=assets KERNEL=assets/${{ inputs.kernel }}
+          echo "kernel: $KERNEL" | tee -a $GITHUB_STEP_SUMMARY
+          NAT=""; [ "${{ inputs.native }}" = true ] && NAT="--native assets/root"
           case "${{ inputs.suite }}" in
             boot)   python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd bench-initrd.cpio --wl boot --out r-boot.json ;;
-            mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
+            mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 $NAT --out r-mp.json ;;
             pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
             exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
             custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done

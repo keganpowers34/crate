@@ -12,9 +12,11 @@ not passed to crate-run) splits TAG into three columns: TAG (no cache path: off)
 empty cache file: the first run with the cache on) and TAG~warm (the cache file made by one untimed
 seeding run of the same workload just before, as when the program ran in the previous session).
 `--env TAG=PCACHE_SEED=boot` seeds TAG~warm with that workload instead (e.g. only the boot cached)."""
-import argparse, json, os, re, shutil, statistics, subprocess, tempfile, time
+import argparse, hashlib, json, os, re, shutil, statistics, subprocess, tempfile, time
 
 A = os.environ.get("ASSETS", "assets")
+# L1I refills, front-end and back-end stall cycles, and mispredicted branches of an Arm PMUv3 core.
+EVENTS = "instructions:u,cycles:u,task-clock,r1:u,r22:u,r23:u,r24:u"
 
 
 def perf_ok():
@@ -24,25 +26,33 @@ def perf_ok():
     return r.returncode == 0 and "not supported" not in r.stderr and "<not counted>" not in r.stderr
 
 
+def counters(pfile):
+    res = {}
+    if os.path.exists(pfile):
+        for line in open(pfile):
+            f = line.strip().split(",")
+            if len(f) > 2 and f[0].replace(".", "").isdigit():
+                ev = f[2].split(":")[0]
+                res[{"instructions": "insns", "cycles": "cycles", "task-clock": "cpu_ms", "r1": "l1i_refill",
+                     "r22": "br_mis", "r23": "stall_fe", "r24": "stall_be"}.get(ev, ev)] = float(f[0])
+        subprocess.run(["sudo", "rm", "-f", pfile])
+    return res
+
+
 def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
-    argv = [binpath, "--backend", "jit", "--kernel", f"{A}/vmlinuz", "--initrd", f"{A}/{initrd}",
+    argv = [binpath, "--backend", "jit", "--kernel", os.environ.get("KERNEL") or f"{A}/vmlinuz", "--initrd", f"{A}/{initrd}",
             "--cmdline", f"console=ttyAMA0 rdinit=/init quiet wl={wl}", "--cpus", str(cpus), "--memory", str(mem)]
     pfile = "perf.tmp"
     if use_perf:
-        argv = ["perf", "stat", "-x,", "-o", pfile, "-e", "instructions:u,cycles:u,task-clock"] + argv
+        argv = ["perf", "stat", "-x,", "-o", pfile, "-e", EVENTS] + argv
     e = dict(os.environ, **env)
     t = time.time()
     r = subprocess.run(argv, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
     wall = time.time() - t
     out = r.stdout.decode("utf-8", "replace")
+    err = r.stderr.decode("utf-8", "replace")
     res = {"wall": round(wall, 3), "rc": r.returncode}
-    if use_perf and os.path.exists(pfile):
-        for line in open(pfile):
-            f = line.strip().split(",")
-            if len(f) > 2 and f[0].replace(".", "").isdigit():
-                ev = f[2].split(":")[0]
-                res[{"instructions": "insns", "cycles": "cycles", "task-clock": "cpu_ms"}.get(ev, ev)] = float(f[0])
-        os.unlink(pfile)
+    res.update(counters(pfile) if use_perf else {})
     benches = re.findall(r"BENCH (\S+) hash=(\S+) t0=(\S+) t1=(\S+)", out)
     end = re.search(r"BENCH-END up=(\S+)", out)
     start = re.search(r"BENCH-START wl=\S* up=(\S+)", out)
@@ -51,14 +61,69 @@ def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
     res["gsecs"] = {b[0]: round(float(b[3]) - float(b[2]), 3) for b in benches}
     res["uptime_end"] = float(end.group(1)) if end else None
     res["ok"] = r.returncode == 0 and end is not None
+    # Fast memory has to serve the guest when it was asked for. The kernel's identity map always logs "stays idle"
+    # once early in the boot; what counts is the last "guest kernel:" line, and pages mapped by faults.
+    if env.get("CRATE_JIT_FASTMEM", "") == "1":
+        kernels = re.findall(r"guest kernel: (.*)", err)
+        mapped = sum(int(x) for x in re.findall(r"faults: (\d+) mapped", err))
+        res["fm"] = f"{'serves' if kernels and 'serve it' in kernels[-1] else 'IDLE'}, {mapped} mapped"
+        res["ok"] = res["ok"] and res["fm"].startswith("serves") and mapped > 0
     if not res["ok"]:
         res["tail"] = out[-600:] + r.stderr.decode("utf-8", "replace")[-600:]
+    return res
+
+
+def run_native(root, wl, use_perf):
+    """The workload's own script on the runner itself, in the initramfs's tree (chroot): what the guest's code costs
+    with no translator."""
+    script = "true" if wl == "boot" else f"sh /mp/{wl}.sh"
+    argv = ["chroot", root, "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c", script + "; :"]
+    pfile = "perf.tmp"
+    if use_perf:
+        argv = ["perf", "stat", "-x,", "-o", pfile, "-e", EVENTS] + argv
+    t = time.time()
+    r = subprocess.run(["sudo"] + argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+    res = {"wall": round(time.time() - t, 3), "rc": r.returncode, "ok": r.returncode == 0}
+    res.update(counters(pfile))
+    h = hashlib.sha256(r.stdout).hexdigest()[:16]
+    res.update(up_start=None, uptime_end=None, hashes={"sh": h} if wl != "boot" else {}, gsecs={"sh": res["wall"]})
+    if not res["ok"]:
+        res["tail"] = (r.stdout + r.stderr).decode("utf-8", "replace")[-600:]
     return res
 
 
 def med(xs):
     xs = [x for x in xs if x is not None]
     return (statistics.median(xs), min(xs), max(xs)) if xs else (None, None, None)
+
+
+def per_repeat(rows, tags):
+    """(wl2 - wl1) of each counter: medians, the range from pairing the i-th runs, and the change against the first tag."""
+    out = []
+    for base in sorted({r["wl"][:-1] for r in rows if r["wl"][-1:] == "2"}):
+        reps = 4 if base == "sha" else 1
+        out += ["", f"#### {base} per repeat (wl2 - wl1)", "",
+                "| tag | cycles M (range) | vs first | insns M | IPC | cpu ms | guest s | L1I refill M | br-miss M | stall fe/be M |",
+                "|---|---|---|---|---|---|---|---|---|---|"]
+        first = None
+        for tag in tags:
+            by = {k: {r["i"]: r for r in rows if r["tag"] == tag and r["wl"] == base + k and r["ok"]} for k in "12"}
+            ids = sorted(set(by["1"]) & set(by["2"]))
+            if not ids:
+                out.append(f"| {tag} | FAILED |")
+                continue
+            def d(f):
+                v = [((f(by["2"][i]) or 0) - (f(by["1"][i]) or 0)) / reps for i in ids]
+                return statistics.median(v), min(v), max(v)
+            def e(k, sc=1e6):
+                return d(lambda r: r.get(k, 0) / sc)
+            cy, ins = e("cycles"), e("insns")
+            first = first or cy
+            g = d(lambda r: sum(r["gsecs"].values()))
+            out.append(f"| {tag} | {cy[0]:.0f} ({cy[1]:.0f}-{cy[2]:.0f}) | {100 * (cy[0] / first[0] - 1) if first[0] else 0:+.1f}% "
+                       f"| {ins[0]:.0f} ({ins[1]:.0f}-{ins[2]:.0f}) | {ins[0] / cy[0] if cy[0] else 0:.2f} | {e('cpu_ms', 1)[0]:.0f} ({e('cpu_ms', 1)[1]:.0f}-{e('cpu_ms', 1)[2]:.0f}) "
+                       f"| {g[0]:.2f} ({g[1]:.2f}-{g[2]:.2f}) | {e('l1i_refill')[0]:.1f} | {e('br_mis')[0]:.2f} | {e('stall_fe')[0]:.0f}/{e('stall_be')[0]:.0f} |")
+    return out
 
 
 def main():
@@ -71,6 +136,7 @@ def main():
     ap.add_argument("--mem", type=int, default=1024)
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--out", default="results.json")
+    ap.add_argument("--native", help="also run each workload natively, chrooted to this tree (tag `native`)")
     a = ap.parse_args()
     bins = dict(b.split("=", 1) for b in a.bin)
     envs = {t: {} for t in bins}
@@ -88,6 +154,8 @@ def main():
                 bins[t] = bins[tag]
                 envs[t] = dict(envs[tag])
                 pmode[t] = (v, seed)
+    if a.native:
+        bins["native"] = a.native
     use_perf = perf_ok()
     print(f"perf counters: {'yes' if use_perf else 'NO (wall/cpu time only)'}", flush=True)
     rows = []
@@ -102,14 +170,17 @@ def main():
                     v, seed = pmode[tag]
                     if v == "warm":
                         run_one(path, a.initrd, seed or wl, a.cpus, a.mem, env, False)
-                r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf)
+                if tag == "native":
+                    r = run_native(a.native, wl, use_perf)
+                else:
+                    r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf)
                 if work:
                     p = f"{work}/cache.bin"
                     r["cache_bytes"] = os.path.getsize(p) if os.path.exists(p) else 0
                     shutil.rmtree(work, ignore_errors=True)
                 r.update(tag=tag, wl=wl, i=i, cpus=a.cpus, initrd=a.initrd)
                 rows.append(r)
-                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cpu_ms", "gsecs")}), flush=True)
+                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "i", "ok", "wall", "insns", "cycles", "cpu_ms", "gsecs", "fm")}), flush=True)
     json.dump({"perf": use_perf, "rows": rows}, open(a.out, "w"), indent=1)
 
     key = "insns" if use_perf else "wall"
@@ -140,6 +211,7 @@ def main():
                 c += f" fail {bad}"
             cells.append(c)
         lines.append(f"| {wl} | " + " | ".join(cells) + " |")
+    lines += per_repeat(rows, list(bins))
     s = "\n".join(lines) + "\n"
     print(s)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
