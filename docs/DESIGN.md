@@ -348,6 +348,13 @@ which every address space may share. Backward chained branches, jump-cache
 lookups and ISB test the CPU's exit request, so no loop of translated code
 keeps a CPU from its dispatcher.
 
+EL0 code has each guest call translated once (`CodeCache::call_limit`, `CRATE_JIT_CALL_ONCE=0`: off). Blocks
+overlap (each starts wherever a branch went), so a call used to be copied into several, but the jump cache has one
+entry for its return point: returns to the other copies did not match the return stack and were mispredicted (16%
+of python's). Now each call is an entry of its own, and a block that comes to a call which already has one ends
+there with a chain to it. Templates and kept translations (`pcache`) longer than that are not taken. Natively this
+took 10-13% of the cycles off python's compute loop and 2% off gzip's.
+
 **System registers** that are plain state (TPIDR, SP_EL0, ELR, SPSR, ESR, FAR,
 VBAR, PAR, CPACR, CONTEXTIDR), the host's own (NZCV, FPCR, FPSR, and the
 counter, which guest and host share), constants (CTR, DCZID, MIDR, MPIDR,
