@@ -5,7 +5,7 @@ set -euxo pipefail
 A=$1; H=$(cd "$(dirname "$0")" && pwd)
 curl -sSfL https://github.com/oneamendez/arm64-desktop-images/releases/download/2026.12.01-8/ubuntu-gnome-disk.img.xz.part00 | xz -T0 -dc > disk.img
 M=/mnt/g; sudo mkdir -p $M; sudo mount -o loop disk.img $M
-KV=$(zstd -dc "$A/fm16k2-modules.tar.zst" | tar -t | awk -F/ 'NF>=3 && $3!="" {print $3; exit}')
+KV=$(zstd -dc "$A/fm16k2-modules.tar.zst" | tar -t | awk -F/ 'NF>=3 && $3!="" && !n++ {print $3}')
 zstd -dc "$A/fm16k2-modules.tar.zst" | sudo tar -x --no-same-owner --strip-components=2 -C "$M/usr/lib/modules" "lib/modules/$KV"
 sudo depmod -b $M "$KV" || true
 sudo touch $M/etc/cloud/cloud-init.disabled
