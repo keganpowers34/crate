@@ -2015,6 +2015,15 @@ impl Block {
                 // Succeeds only if the reservation is for this address and
                 // memory still holds what the load-exclusive read; the check
                 // and the store are one compare-and-swap.
+                // Always an acquiring one, though a store-exclusive is not:
+                // between a real pair no other CPU wrote the location, so
+                // whatever the load-exclusive's acquire ordered after it is
+                // as new as the store. Here another CPU may have taken and
+                // released the lock in between (the same value again), and
+                // the swap still succeeds; the loads after it, already done
+                // early (after the load-exclusive's acquire, which is all
+                // that held them), would miss what that CPU wrote inside the
+                // lock. With the swap's own acquire they come after it.
                 let fail = self.asm.label();
                 let done = self.asm.label();
                 self.asm.emit(ldr_imm(3, c, SP, offsets::MONITOR));
@@ -2024,7 +2033,7 @@ impl Block {
                 let copy = free.unwrap_or(va);
                 self.asm.emit(ldr_imm(3, c, SP, offsets::MONITOR_VALUE));
                 self.asm.emit(mov(copy, c));
-                self.asm.emit(cas(m.size, false, m.release, c, m.rt, b));
+                self.asm.emit(cas(m.size, true, m.release, c, m.rt, b));
                 self.asm.emit(emit::sub_reg(true, c, c, copy));
                 self.asm.cbnz(true, c, fail);
                 self.asm.emit(movz(false, m.rs, 0, 0));
@@ -3427,6 +3436,42 @@ mod tests {
             fastmem: false,
         };
         Block::new(ctx, 0x4000_0000, Spare::default())
+    }
+
+    /// A store-exclusive's compare-and-swap acquires, with or without
+    /// fastmem, whatever the pair asks for: see `emit_access`. (No test here
+    /// can show the difference at run time -- an x86 host does not reorder
+    /// the loads -- so the instruction itself is looked at; the lock test of
+    /// the guest stress program shows it on ARM.)
+    #[test]
+    fn a_store_exclusive_swaps_with_acquire() {
+        for fastmem in [false, true] {
+            // stlxr w9, w8, [x0] ; stxr w9, w8, [x0] ; stlxr w9, x8, [x0]
+            for (word, size, release) in [
+                (0x8809_fc08u32, 2u32, true),
+                (0x8809_7c08, 2, false),
+                (0xc809_fc08, 3, true),
+            ] {
+                let mut t = block();
+                t.ctx.el = 0;
+                t.ctx.fastmem = fastmem;
+                let Op::Memory(m) = crate::decode::decode(word, 0) else {
+                    panic!("{word:#x} is a store-exclusive")
+                };
+                t.emit_memory_with(m, None, word, 0x4000_0000);
+                let swaps: Vec<u32> = t
+                    .asm
+                    .words
+                    .iter()
+                    .copied()
+                    .filter(|w| w & 0x3fa0_7c00 == 0x08a0_7c00)
+                    .collect();
+                assert_eq!(swaps.len(), 1);
+                assert_eq!(swaps[0] >> 30, size);
+                assert_eq!(swaps[0] >> 22 & 1, 1, "acquire");
+                assert_eq!(swaps[0] >> 15 & 1, release as u32, "release");
+            }
+        }
     }
 
     #[test]
