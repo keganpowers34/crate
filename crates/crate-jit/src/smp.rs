@@ -365,6 +365,17 @@ impl Smp {
         }
     }
 
+    /// Whether a TLB operation is posted to CPU `cpu` and not taken yet. As
+    /// for `peek_tlb`: call after publishing a new ASID.
+    pub fn tlb_posted(&self, cpu: usize) -> bool {
+        fence(Ordering::SeqCst);
+        let slot = &self.slots[cpu];
+        slot.pending.load(Ordering::Acquire) && {
+            let q = slot.queue.lock().unwrap();
+            q.tlb_all || !q.tlb.is_empty()
+        }
+    }
+
     /// Posts `op` to every CPU but `from` that may hold what it invalidates.
     /// A TLB operation returns once none of them can still be using the old
     /// translation; a code one only asks them to look at their next ISB.

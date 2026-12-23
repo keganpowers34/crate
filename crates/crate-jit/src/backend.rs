@@ -486,6 +486,10 @@ fn el0_jc_key(ctx: u16) -> u64 {
 /// (`state::KICK_KEY`) is in none, and no spoiled key matches any tag.
 const CONTEXTS: u16 = 0x4000;
 
+/// The most pages with code `JcBook::pages` lists per EL before the jump
+/// cache is flushed with the keys in it, which empties the list.
+const JC_PAGES: usize = 1 << 16;
+
 impl FetchTlb {
     fn new() -> Self {
         FetchTlb {
@@ -1471,6 +1475,7 @@ impl Cpu {
     /// Empties the jump cache for `el`.
     fn jc_flush(&mut self, el: usize) {
         self.jc_clear(el);
+        self.jc_forget_pages(el);
         // Guarded chains compare keys with these numbers in them, so the
         // ones in use go: every EL0 context's, and the EL1 generation.
         if el == 0 {
@@ -1486,12 +1491,34 @@ impl Cpu {
         }
     }
 
+    /// Forgets which pages had code in the jump cache of `el`: only once no
+    /// guarded chain's key is good any more either (the numbers in them were
+    /// retired, or are about to be forgotten). A TLBI must reach the chains
+    /// into its page as it does the jump cache's entries, and these are its
+    /// only record of them.
+    fn jc_forget_pages(&mut self, el: usize) {
+        self.jc.pages[el].clear();
+        self.jc.large[el] = Some(Vec::new());
+        if el == 1 {
+            self.jc.el1_low = false;
+        } else {
+            self.jc.el0_shared = false;
+        }
+    }
+
     /// Translated code was dropped: so are the jump caches' entries, some of
     /// which may lead to it. The guards of chains into it fail by themselves
-    /// (the code cache resets their keys), so the keys' numbers stay.
+    /// (the code cache resets their keys), so the keys' numbers stay -- and
+    /// so does the record of the pages with code (`JcBook::pages`), which
+    /// the chains into other pages still need.
     fn code_dropped(&mut self) {
         self.jc_clear(0);
         self.jc_clear(1);
+        for el in 0..2 {
+            if self.jc.pages[el].len() > JC_PAGES {
+                self.jc_flush(el);
+            }
+        }
     }
 
     /// Empties the jump caches if the code cache was emptied since they were
@@ -1523,13 +1550,6 @@ impl Cpu {
             entries[i] = JcEntry { tag: 0, host: miss };
         });
         self.jc.filled[el].clear();
-        self.jc.pages[el].clear();
-        self.jc.large[el] = Some(Vec::new());
-        if el == 1 {
-            self.jc.el1_low = false;
-        } else {
-            self.jc.el0_shared = false;
-        }
     }
 
     /// Empties software TLB `t` of the entries `drop` picks (given an entry's
@@ -1623,6 +1643,7 @@ impl Cpu {
                     self.jc.contexts.clear();
                     self.jc.next_context = 1;
                     self.jc_clear(0);
+                    self.jc_forget_pages(0);
                     self.jc.forget_chains = true;
                 }
                 let c = self.jc.next_context;
@@ -1632,6 +1653,17 @@ impl Cpu {
             }
         };
         self.state.set_el0_key(el0_jc_key(ctx));
+        // TLB operations other CPUs posted while this CPU ran another
+        // address space (they do not wait for it, nor kick it, then): its
+        // jump-cache entries and chains of the one it now runs, and its walk
+        // cache, outlived the switch and may be what they invalidate. The
+        // dispatcher applies them before more guest code runs (a write of
+        // TTBR0 from translated code leaves at the next instruction when an
+        // exit is requested). Seen here or waited for by the poster:
+        // `Smp::peek_tlb`, after `set_asid`.
+        if self.smp().is_some_and(|smp| smp.tlb_posted(self.cpu)) {
+            self.state.kick();
+        }
         if self.fm.is_some() {
             // TLB maintenance other CPUs posted here while this CPU ran
             // another address space (they wait only for the CPUs running
@@ -4697,6 +4729,124 @@ mod tests {
             (300, Stop::Brk(3)),
             "global, remapped"
         );
+    }
+
+    /// A TLBI for an address space this CPU does not run is posted without a
+    /// kick. Its jump-cache entries and chains of that space outlive the
+    /// switch back to it, which may happen inside translated code: the
+    /// switch asks for the dispatcher, which applies the operation first.
+    #[test]
+    fn switching_to_an_address_space_with_a_tlbi_posted_leaves_translated_code() {
+        use crate_core::memory::{HeapRam, RamBlock};
+        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x1_0000).unwrap());
+        let mem = Arc::new(GuestMemory::new(vec![(0x4000_0000, block)]).unwrap());
+        let mut cpu = Cpu::new(mem);
+        let smp = Smp::new(2, Arc::new(crate_core::run::RunControl::new()));
+        smp.attach(0, &mut *cpu.state);
+        cpu.smp = &smp as *const Smp;
+        cpu.state.mmu.sctlr_el1 = 1;
+        let mut switch = |asid: u64| {
+            cpu.state.exit_request().store(0, Ordering::Relaxed);
+            cpu.state.mmu.ttbr0_el1 = 0x4000_0000 | asid << 48;
+            cpu.context_changed();
+            cpu.state.exit_request().load(Ordering::Relaxed) != 0
+        };
+        assert!(!switch(1));
+        assert!(!switch(2));
+        smp.broadcast(1, Remote::FlushVa(0x5000, Some(1), true));
+        assert!(switch(1), "a TLBI waits for this CPU");
+        assert_eq!(smp.take(0).len(), 1);
+        assert!(!switch(2));
+        assert!(!switch(1), "applied");
+        // A code operation waits for a context synchronization, not this.
+        smp.note_code(0x4000_0000);
+        smp.broadcast(1, Remote::CodePage(0x4000_0000));
+        assert!(!switch(2));
+        cpu.smp = std::ptr::null();
+    }
+
+    /// Dropping one page's code empties the jump caches, but not the guarded
+    /// chains into other pages: a TLBI of such a page must still reach them.
+    /// (The pages with code in the jump cache were forgotten with its
+    /// entries, so after any IC IVAU a page unmapped and mapped again kept
+    /// running its old code through the chains into it.)
+    #[test]
+    fn a_tlbi_after_dropped_code_reaches_the_chains_into_its_page() {
+        use crate::asm;
+        use crate_core::memory::{HeapRam, RamBlock};
+        const RAM: u64 = 0x4000_0000;
+        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10_0000).unwrap());
+        let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
+        let (va_a, va_b, va_c) = (0x10_0000u64, 0x10_3000u64, 0x10_5000u64);
+        let (pa_a, pa_b1, pa_b2, pa_c) = (RAM + 0x1000, RAM + 0x2000, RAM + 0x3000, RAM + 0x4000);
+        let words = |at: u64, words: &[u32]| {
+            for (i, &w) in words.iter().enumerate() {
+                mem.write_u32(at + 4 * i as u64, w).unwrap();
+            }
+        };
+        // A: x1 += 1; b B.  B: x0 += k; cmp x1, #3; b.ne A; brk #id.  C: brk #7.
+        words(
+            pa_a,
+            &[
+                asm::add_imm(true, 1, 1, 1, false),
+                asm::b((va_b - va_a - 4) as i64),
+            ],
+        );
+        let b_code = |k: u32, id: u32| {
+            [
+                asm::add_imm(true, 0, 0, k, false),
+                0xf100_0c3f, // subs xzr, x1, #3
+                asm::b_cond(asm::NE, va_a as i64 - (va_b + 8) as i64),
+                asm::brk(id),
+            ]
+        };
+        words(pa_b1, &b_code(1, 1));
+        words(pa_b2, &b_code(10, 2));
+        words(pa_c, &[asm::brk(7)]);
+        let t = [0u64, 1, 2, 3].map(|i| RAM + 0x8_0000 + i * 0x1000);
+        for level in 0..3 {
+            let shift = 39 - 9 * level;
+            mem.write_u64(t[level] + ((va_a >> shift) & 0x1ff) * 8, t[level + 1] | 3)
+                .unwrap();
+        }
+        let leaf = |va: u64, pa: u64| {
+            mem.write_u64(
+                t[3] + ((va >> 12) & 0x1ff) * 8,
+                pa | 3 | 1 << 10 | 1 << 6 | 1 << 11,
+            )
+            .unwrap()
+        };
+        leaf(va_a, pa_a);
+        leaf(va_b, pa_b1);
+        leaf(va_c, pa_c);
+        let mut cpu = Cpu::new(mem.clone());
+        let mut cache = CodeCache::new(1 << 20).unwrap();
+        cpu.state.mmu = MmuRegs {
+            sctlr_el1: 1,
+            tcr_el1: 16,
+            ttbr0_el1: t[0] | 1 << 48,
+            ..Default::default()
+        };
+        cpu.context_changed();
+        cpu.flush_low();
+        let run = |cpu: &mut Cpu, cache: &mut CodeCache, pc: u64| {
+            cpu.state.pstate = 0; // EL0t
+            cpu.state.x[0] = 0;
+            cpu.state.x[1] = 0;
+            cpu.state.pc = pc;
+            let stop = cpu.run(cache);
+            (cpu.state.x[0], stop)
+        };
+        for _ in 0..3 {
+            assert_eq!(run(&mut cpu, &mut cache, va_a), (3, Stop::Brk(1)));
+            assert_eq!(run(&mut cpu, &mut cache, va_c), (0, Stop::Brk(7)));
+        }
+        // An unrelated page's code goes (IC IVAU)...
+        cpu.apply(Remote::CodePage(pa_c), &mut cache, false);
+        // ...then B's page is another one, with TLBI VAE1.
+        leaf(va_b, pa_b2);
+        cpu.flush_va(va_b, Some(1));
+        assert_eq!(run(&mut cpu, &mut cache, va_a), (30, Stop::Brk(2)));
     }
 
     /// The block of a fetch abort that finds the code cache full empties it,
