@@ -295,7 +295,10 @@ fn a_load_exclusive_into_its_own_base_register_keeps_the_reservation() {
         cpu.state.x[0] = RAM + 0x800;
         cpu.state.pc = RAM;
         assert_eq!(cpu.run(&mut cache), Stop::Brk(0));
-        assert_eq!(cpu.state.x[2], 0, "the store-exclusive succeeds (round {round})");
+        assert_eq!(
+            cpu.state.x[2], 0,
+            "the store-exclusive succeeds (round {round})"
+        );
         assert_eq!(cpu.mem.read_u32(RAM + 0x800).unwrap(), 5 + round);
     }
 }
@@ -371,6 +374,43 @@ fn an_indirect_call_follows_each_target_it_is_given() {
             }
             assert_eq!(cpu.run(&mut cache), Stop::Brk(1), "call {i}");
             assert_eq!(cpu.state.x[0], 10 + add, "call {i} kicked {kicked}");
+        }
+    }
+}
+
+#[test]
+fn a_call_reached_from_two_blocks_links_and_returns() {
+    // The second block to come to a call goes on to the first one's (see
+    // `CodeCache::call_limit`), wherever the target is: BL, and BLR of a
+    // register that lives in the host's, in the state only (X15..X18), or
+    // is the link itself.
+    //   0: add x3, x3, #1 ; 4: add x0, x0, #1 ; 8: call ; c: add x0, x0, #2 ; brk #1
+    //   0x100: mov x6, x30 ; ret
+    let blr = |r: u32| 0xd63f0000 | r << 5;
+    let mut calls = vec![(0x9400003e, 0)];
+    calls.extend([2, 15, 16, 17, 18, 29, 30].map(|r| (blr(r), r as usize)));
+    for (call, r) in calls {
+        let mut words = vec![0xd503201f; 0x110 / 4];
+        words[..5].copy_from_slice(&[0x91000463, 0x91000400, call, 0x91000800, 0xd4200020]);
+        words[0x40] = 0xaa1e03e6;
+        words[0x41] = 0xd65f03c0;
+        let (mut cpu, mut cache) = setup(&words);
+        for (i, start) in [4u64, 0, 4, 0, 8, 0].into_iter().enumerate() {
+            for kicked in [false, true] {
+                cpu.state.x = [0; 32];
+                if r != 0 {
+                    cpu.state.x[r] = RAM + 0x100;
+                }
+                cpu.state.pc = RAM + start;
+                if kicked {
+                    cpu.state.kick();
+                }
+                let what = format!("call {call:#x}, run {i}, kicked {kicked}");
+                assert_eq!(cpu.run(&mut cache), Stop::Brk(1), "{what}");
+                assert_eq!(cpu.state.x[3], (start == 0) as u64, "{what}");
+                assert_eq!(cpu.state.x[0], 2 + (start < 8) as u64, "{what}");
+                assert_eq!(cpu.state.x[6], RAM + 0xc, "{what}");
+            }
         }
     }
 }

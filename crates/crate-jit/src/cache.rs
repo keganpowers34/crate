@@ -2239,6 +2239,90 @@ mod tests {
         assert_eq!(cache.block_count(), 0);
     }
 
+    #[test]
+    fn an_el0_block_goes_on_to_a_call_another_has() {
+        if !translate::call_once() {
+            return;
+        }
+        let region = JitRegion::new_dual(1 << 20).unwrap();
+        let mut cache = CodeCache::with_region(region, 0x1000, true);
+        let ctx = Ctx {
+            el: 0,
+            ..el1_ctx(&cache, 0)
+        };
+        // 0: add ; 4: add ; 8: bl +0x100 ; c: bl +0x100 ; 10: add ; 14: ret
+        let words = [
+            0x9100_0400,
+            0x9100_0400,
+            0x9400_0040,
+            0x9400_0040,
+            0x9100_0800,
+            0xd65f_03c0,
+        ];
+        let base = 0x4000_0000u64;
+        let k = |off: u64, mode| BlockKey {
+            pa: base + off,
+            mode,
+        };
+        let go = |c: &mut CodeCache, off: u64, mode| {
+            c.translate(k(off, mode), base + off, &words[off as usize / 4..], ctx)
+        };
+        go(&mut cache, 4, 0);
+        // Its start, both calls and the return points (the first call's is
+        // the second call).
+        let at = |c: &CodeCache, off| c.lookup(&k(off, 0));
+        let (call, ret1, ret2) = (at(&cache, 8), at(&cache, 0xc), at(&cache, 0x10));
+        assert!(call.is_some() && ret1.is_some() && ret2.is_some());
+        assert_eq!(cache.block_count(), 4);
+        // A block from further up stops at the call; what it has of the
+        // others' stays as it was.
+        let n = cache.call_limit(k(0, 0), &words);
+        assert_eq!(n, 2);
+        go(&mut cache, 0, 0);
+        assert_eq!(
+            (at(&cache, 8), at(&cache, 0xc), at(&cache, 0x10)),
+            (call, ret1, ret2)
+        );
+        assert_eq!(cache.block_count(), 5);
+        // Another kind of block shares nothing with it, nor does EL1's.
+        assert_eq!(cache.call_limit(k(0, 8), &words), MAX_BLOCK);
+        assert_eq!(cache.call_limit(k(0, 1), &words), MAX_BLOCK);
+        // Only the second call translated: the first is not cut off from its
+        // return point, which moves to the new block.
+        cache.reset();
+        go(&mut cache, 0xc, 0);
+        let old = at(&cache, 0xc);
+        assert_eq!(cache.call_limit(k(4, 0), &words[1..]), MAX_BLOCK);
+        go(&mut cache, 4, 0);
+        assert_ne!(at(&cache, 0xc), old);
+    }
+
+    #[test]
+    fn a_template_longer_than_asked_for_stays_for_others() {
+        let templates = Templates::new(3);
+        let mut caches: Vec<CodeCache> = (0..2)
+            .map(|_| {
+                let region = JitRegion::new_dual(1 << 20).unwrap();
+                let mut c = CodeCache::with_region(region, 0x1000, true);
+                c.share(templates.clone());
+                c
+            })
+            .collect();
+        let words = [0x9100_0400, 0x9400_0040, 0x9100_0800, 0xd65f_03c0];
+        let key = BlockKey {
+            pa: 0x4000_0000,
+            mode: 0,
+        };
+        let ctx = Ctx {
+            el: 0,
+            ..el1_ctx(&caches[0], 0)
+        };
+        caches[0].translate(key, key.pa, &words, ctx);
+        let (tkey, layout) = (Templates::key(key, key.pa, true), caches[1].layout());
+        assert!(templates.take(tkey, &words, 1, &layout).is_none());
+        assert!(templates.take(tkey, &words, 4, &layout).is_some());
+    }
+
     fn el1_ctx(cache: &CodeCache, mpidr: u64) -> Ctx {
         Ctx {
             el: 1,
