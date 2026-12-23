@@ -29,6 +29,12 @@ def native(root, wl):
             "tail": "" if r.returncode == 0 else (out + r.stderr.decode())[-800:]}
 
 
+def fm_active(err):
+    """The identity map's 48-bit TCR early in boot always logs 'stays idle' once: only the last line counts."""
+    g = [l for l in err.splitlines() if "guest kernel:" in l]
+    return bool(g) and "serve it" in g[-1] and "mapped=" in err
+
+
 def crate(path, initrd, wl, cpus, mem, env):
     argv = [path, "--backend", "jit", "--kernel", f"{A}/vmlinuz", "--initrd", initrd, "--cmdline",
             f"console=ttyAMA0 rdinit=/init quiet wl={wl}", "--cpus", str(cpus), "--memory", str(mem)]
@@ -70,7 +76,7 @@ def crate(path, initrd, wl, cpus, mem, env):
             for k, v in re.findall(r"(\S+)=(\d+)", s[1]):
                 sysr[k] = sysr.get(k, 0) + int(v)
     res.update(churn=ch, counters=cn, sysregs=dict(sorted(sysr.items(), key=lambda x: -x[1])[:10]),
-               fm=[l[:900] for l in err.splitlines() if "fastmem" in l][:12], idle="stays idle" in err)
+               fm=[l[:900] for l in err.splitlines() if "fastmem" in l][:12], idle=not fm_active(err))
     res["ok"] = rc == 0 and "BENCH-END" in out and not res["fail"]
     if not res["ok"]:
         res["tail"] = out[-800:] + err[-800:]
