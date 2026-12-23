@@ -8,7 +8,7 @@ on:
         description: "comma-separated branches/commits to compare (first = baseline)"
         default: "kegan8"
       suite:
-        description: "boot | mp | pcache | exc | custom"
+        description: "boot | mp | pcache | exc | wait16 | gnome16 | custom"
         default: "mp"
       initrd:
         description: "custom suite: initrd file (bench-initrd.cpio, mp-initrd.cpio, exc-initrd.cpio, pcache-initrd.cpio)"
@@ -73,7 +73,7 @@ jobs:
         with: { name: bins, path: bins }
       - name: deps + assets
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd kmod xz-utils linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd kmod xz-utils
           sudo sysctl -w kernel.perf_event_paranoid=-1 || true
           chmod +x bins/crate-run-*
           mkdir assets && cd assets
@@ -96,6 +96,18 @@ jobs:
             mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
             pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
             exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
+            wait16) zstd -q -d ci/ci/wait16/ov.cpio.zst -o ov.cpio && cat assets/bench-initrd.cpio ov.cpio > assets/wait16-initrd.cpio
+                    # refs = baseline, the change as first written, the change as it is now
+                    b() { echo "bins/crate-run-${R[$1]//\//_}"; }
+                    python3 ci/ci/wait16/bench.py --bin base=$(b 0) --bin off=$(b 2) --bin first=$(b 1) --bin on=$(b 2) \
+                      --env first=CRATE_JIT_WFE_ADAPTIVE=1 --env on=CRATE_JIT_WFE_ADAPTIVE=1 $E \
+                      --initrd assets/wait16-initrd.cpio -n $N --cpus $C --stop 5 --out r-wait16.json \
+                      --wl start,spawn,pspawn,idle5,busy5,bwait5,wfelat4000,longlat1000,timerlat1000,futexlat4000,mix ;;
+            gnome16) (cd assets && base=https://github.com/${{ github.repository }}/releases/download/bench-assets \
+                        && for f in fm16k2-vmlinuz fm16k2-modules.tar.zst ubuntu-lean-initrd.raw.zst; do curl -sSfLO $base/$f; done && zstd -q -d ubuntu-lean-initrd.raw.zst)
+                    df -h . ; bash ci/ci/wait16/prep.sh $PWD/assets
+                    X=bins/crate-run-${R[0]//\//_}
+                    python3 ci/ci/wait16/gnome.py --bin off=$X --bin on=$X --env on=CRATE_JIT_WFE_ADAPTIVE=1 -n $N --out r-gnome16.json ;;
             custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
                     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
           esac
