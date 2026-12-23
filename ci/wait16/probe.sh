@@ -16,28 +16,31 @@ started=$(journalctl -b -o short-monotonic --no-pager 2>/dev/null | grep -m1 "GN
 echo "WAIT16 desktop=$started seen=$(up) kernel=$(uname -r) cpus=$(nproc)"
 echo "MARK boot end up=$(up)"
 sleep 6
-ph idle sleep 15; pe idle
+T=$(sed -n 's/.*wait16threads=\([0-9]*\).*/\1/p' /proc/cmdline)
+[ -n "$T" ] || { ph idle sleep 15; pe idle; }
 apps() {
   for a in nautilus gnome-text-editor gnome-calculator ptyxis gnome-control-center gnome-system-monitor; do
     [ -x /usr/bin/$a ] || continue
     $U $a & sleep 3
   done
 }
+if [ -z "$T" ]; then
 ph apps apps; pe apps
 $U gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.FocusSearch >/dev/null 2>&1
+fi
 # windows open: the desktop with a browser-like mix of short processes, pipes and python beside it
 work() {
   for j in 1 2 3; do ( for i in $(seq 1 300); do /bin/true; done ) & done
   ( for i in $(seq 1 15); do python3 -c 'import json,re,subprocess' ; done ) &
   wait $(jobs -p | tail -4)
 }
-ph work work; pe work
+[ -n "$T" ] || { ph work work; pe work; }
 par() {
   for j in 1 2 3 4; do find /usr/share -type f -size -200k 2>/dev/null | head -4000 | xargs -P2 -n 50 sha256sum & p="$p $!"; done
   tar -C /usr/lib/python3 -cf - . | gzip -1 | gunzip | sha256sum & p="$p $!"
   wait $p
 }
-ph par par; pe par
+[ -n "$T" ] || { ph par par; pe par; }
 threads() { python3 - <<'PY'
 import threading, queue, mmap, os
 q, r = queue.Queue(8), queue.Queue()
@@ -50,8 +53,13 @@ for i in range(3000): q.put(i)
 [q.put(None) for _ in ts]; [t.join() for t in ts]
 PY
 }
-ph threads threads; pe threads
-ph idle2 sleep 10; pe idle2
+if [ -n "$T" ]; then
+  # only the threaded mmap load, T times (does it ever take many times longer?)
+  for k in $(seq 1 $T); do ph threads$k threads; pe threads$k; done
+else
+  ph threads threads; pe threads
+  ph idle2 sleep 10; pe idle2
+fi
 if grep -q wait16syms /proc/cmdline; then
   echo KSYMS-BEGIN
   awk '$2 ~ /^[tT]$/ && $4 == "" {print $1, $3}' /proc/kallsyms | gzip -9 | base64 >/dev/ttyAMA0

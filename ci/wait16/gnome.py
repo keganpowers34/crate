@@ -86,6 +86,46 @@ def boot(path, env, extra=""):
     return r
 
 
+def threads(path, env, k):
+    """One boot that only repeats the threaded mmap load k times: seconds and CPU s of each, and what the engine says
+    each CPU is doing (SIGUSR1) when one takes over 15 s."""
+    argv = [path, "--backend", "jit", "--kernel", f"{A}/fm16k2-vmlinuz", "--initrd", f"{A}/ubuntu-lean-initrd.raw",
+            "--cmdline", CMD + f" wait16threads={k}", "--cpus", "4", "--memory", "6144", "--balloon", "--disk", "disk.img",
+            "--display", "2d", "--modes", "1368x1024,1280x800"]
+    err = open("gerr.tmp", "w")
+    p = subprocess.Popen(argv, env=dict(os.environ, CRATE_JIT_FASTMEM="1", **env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+    seen = open(f"/proc/{p.pid}/environ").read().split("\0")
+    dog = threading.Timer(1200, p.kill)
+    dog.start()
+    begun, done = {}, threading.Event()
+
+    def watch():
+        n = 0
+        while not done.wait(1):
+            b = begun
+            if b and time.time() - max(b.values()) > 15 and n < 6:
+                p.send_signal(signal.SIGUSR1)
+                n += 1
+    threading.Thread(target=watch, daemon=True).start()
+    res, end = [], False
+    for raw in p.stdout:
+        line = raw.decode("utf-8", "replace")
+        m = re.search(r"MARK threads(\d+) (begin|end)", line)
+        if m and m[2] == "begin":
+            begun = {m[1]: time.time()}
+            c0 = cpu(p.pid)
+            t0 = time.time()
+        elif m:
+            res.append((round(time.time() - t0, 2), round(cpu(p.pid) - c0, 1)))
+            begun = {}
+        end |= "WAIT16-END" in line
+    rc = p.wait()
+    done.set()
+    dog.cancel()
+    dumps = [l for l in open("gerr.tmp").read().splitlines() if "crate-dump" in l or "last pc" in l]
+    return {"rc": rc, "end": end, "runs": res, "adaptive": "CRATE_JIT_WFE_ADAPTIVE=1" in seen, "dumps": dumps}
+
+
 def med(xs, f="{:.2f}"):
     xs = [x for x in xs if x is not None]
     return f"{f.format(statistics.median(xs))} ({f.format(min(xs))}-{f.format(max(xs))})" if xs else "-"
@@ -96,6 +136,7 @@ def main():
     ap.add_argument("--bin", action="append", required=True)
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("-n", type=int, default=5)
+    ap.add_argument("--threads", type=int, default=0, help="only the threaded mmap load, this many times per boot")
     ap.add_argument("--out", default="r-gnome16.json")
     a = ap.parse_args()
     bins = dict(b.split("=", 1) for b in a.bin)
@@ -105,6 +146,24 @@ def main():
         envs[t][k] = v
     tags, rows = list(bins), []
     r = boot(bins[tags[0]], envs[tags[0]], " wait16syms")
+    if a.threads:
+        for i in range(a.n):
+            for t in tags if i % 2 == 0 else tags[::-1]:
+                x = dict(threads(bins[t], envs[t], a.threads), tag=t, i=i)
+                rows.append(x)
+                print(f"{i} {t:6} rc={x['rc']} end={x['end']} adaptive={x['adaptive']} wall/cpu s: {x['runs']}", flush=True)
+                for l in x["dumps"]:
+                    print("   ", l[:900], flush=True)
+                json.dump(rows, open(a.out, "w"))
+        L = [f"### threaded mmap load beside the GNOME desktop, {a.threads} per boot, {a.n} boots each", "", "| | runs | median s | min | max | over 10 s |", "|---|---|---|---|---|---|"]
+        for t in tags:
+            v = [w for x in rows if x["tag"] == t for w, _ in x["runs"]]
+            L.append(f"| {t} | {len(v)} | {statistics.median(v)} | {min(v)} | {max(v)} | {sum(w > 10 for w in v)} |")
+        s = "\n".join(L) + "\n"
+        print(s)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(s + "\n")
+        return
     print("warm-up", {k: v for k, v in r.items() if k not in ("phases", "tail")}, r.get("tail", ""), flush=True)
     for i in range(a.n):
         for t in tags if i % 2 == 0 else tags[::-1]:

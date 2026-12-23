@@ -108,6 +108,11 @@ jobs:
                     df -h . ; bash ci/ci/wait16/prep.sh $PWD/assets
                     X=bins/crate-run-${R[0]//\//_}
                     python3 ci/ci/wait16/gnome.py --bin off=$X --bin on=$X --env on=CRATE_JIT_WFE_ADAPTIVE=1 -n $N --out r-gnome16.json ;;
+            threads16) (cd assets && base=https://github.com/${{ github.repository }}/releases/download/bench-assets \
+                        && for f in fm16k2-vmlinuz fm16k2-modules.tar.zst ubuntu-lean-initrd.raw.zst; do curl -sSfLO $base/$f; done && zstd -q -d ubuntu-lean-initrd.raw.zst)
+                    bash ci/ci/wait16/prep.sh $PWD/assets
+                    X=bins/crate-run-${R[1]//\//_}
+                    python3 ci/ci/wait16/gnome.py --bin base=bins/crate-run-${R[0]//\//_} --bin off=$X --bin on=$X --env on=CRATE_JIT_WFE_ADAPTIVE=1 -n $N --threads 12 --out r-threads16.json ;;
             custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
                     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
           esac
