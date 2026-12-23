@@ -3289,7 +3289,7 @@ impl Cpu {
                     );
                 }
                 eprintln!(
-                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} scounts={:?} shared={} templates={}K tcounts={:?} verified={} code={}K sysregs: {}",
+                    "crate: cpu{} {c:?} blocks={} views={} scode={}K sblocks={} scounts={:?} shared={} templates={}K tcounts={:?} verified={} code={}K {:?} sysregs: {}",
                     self.cpu,
                     cache.block_count(),
                     cache.shared_views,
@@ -3301,6 +3301,7 @@ impl Cpu {
                     cache.template_counts(),
                     crate::cache::VERIFIED.load(Ordering::Relaxed),
                     cache.used() >> 10,
+                    cache.churn,
                     top.join(" ")
                 );
                 if let Some(p) = std::env::var_os("CRATE_JIT_DUMP") {

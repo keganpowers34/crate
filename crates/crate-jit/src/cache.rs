@@ -174,6 +174,36 @@ pub struct CodeCache {
     pub shared_views: u64,
     /// Translations kept from earlier runs, and for later ones (`pcache`).
     pcache: Option<Arc<PCache>>,
+    /// What guest writes to code cost (statistics).
+    pub churn: Churn,
+    /// With `CRATE_JIT_STATS`: every block made so far, to its length in
+    /// guest words and their hash, to tell translations made again.
+    made_before: Option<FastMap<BlockKey, (u32, u64)>>,
+}
+
+/// What dropping code, and translating it again, cost one CPU's cache.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Churn {
+    /// Invalidations of a page, and those that dropped any block.
+    pub drops: u64,
+    pub hits: u64,
+    /// Block entries dropped.
+    pub entries: u64,
+    /// Blocks made again for a key that had one, and of those the ones whose
+    /// guest words were still the same (`CRATE_JIT_STATS` only).
+    pub again: u64,
+    pub again_same: u64,
+    /// Bytes of code written into the region.
+    pub bytes: u64,
+    /// Times the region was emptied.
+    pub resets: u64,
+}
+
+/// A hash of guest words (statistics only).
+fn words_hash(words: &[u32]) -> u64 {
+    let mut h = FastHasher::default();
+    words.iter().for_each(|&w| h.write_u32(w));
+    h.finish()
 }
 
 /// The code all of a machine's CPUs run: kernel (EL1) blocks, translated
@@ -964,6 +994,8 @@ impl CodeCache {
             shared_views: 0,
             own_chains,
             pcache: None,
+            churn: Churn::default(),
+            made_before: std::env::var_os("CRATE_JIT_STATS").map(|_| FastMap::default()),
             fm_sites: FastMap::default(),
             fm_code: Default::default(),
         };
@@ -1153,6 +1185,7 @@ impl CodeCache {
         w.write_words(self.cursor, words);
         drop(w);
         self.dirty.push((self.cursor, bytes));
+        self.churn.bytes += bytes as u64;
         self.cursor += bytes;
         // Keep blocks 16-byte aligned.
         self.cursor = self.cursor.next_multiple_of(16);
@@ -1173,6 +1206,12 @@ impl CodeCache {
     /// epoch).
     pub fn translate(&mut self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> u64 {
         let limit = if ctx.debug { 1 } else { MAX_BLOCK };
+        if let Some(&(n, hash)) = self.made_before.as_ref().and_then(|m| m.get(&key)) {
+            self.churn.again += 1;
+            if words.len() >= n as usize && words_hash(&words[..n as usize]) == hash {
+                self.churn.again_same += 1;
+            }
+        }
         // Kernel code: the block every CPU runs, if it may be shared.
         if let Some(code) = &self.scode {
             let seen_gen = match self.read_gen.take() {
@@ -1196,6 +1235,7 @@ impl CodeCache {
             if let Some(t) = templates.take(tkey, words, &self.layout()) {
                 templates.hits.fetch_add(1, Ordering::Relaxed);
                 self.shared_hits += 1;
+                self.note_made(key, t.guest());
                 let entry = self.install_template(key, &t).unwrap_or_else(|_| {
                     self.reset();
                     self.install_template(key, &t)
@@ -1228,6 +1268,7 @@ impl CodeCache {
         };
         let spare = std::mem::take(&mut self.spare);
         let block = translate::translate(ctx, pc, words, limit, spare);
+        self.note_made(key, &words[..block.guest_len().min(words.len())]);
         let k = keep(self);
         let p = store.as_deref().map(|store| Persist {
             store,
@@ -1257,6 +1298,13 @@ impl CodeCache {
             self.install_kept(key, block, k, p)
                 .expect("a block in an empty cache")
         })
+    }
+
+    /// Notes, with `CRATE_JIT_STATS`, the words `key`'s block was made from.
+    fn note_made(&mut self, key: BlockKey, guest: &[u32]) {
+        if let Some(m) = &mut self.made_before {
+            m.insert(key, (guest.len() as u32, words_hash(guest)));
+        }
     }
 
     /// Places the block for `key` from `store` if it has it, for the words
@@ -1294,6 +1342,7 @@ impl CodeCache {
                 return None;
             }
         };
+        self.note_made(key, e.guest);
         if store.verify {
             self.verify_persisted(entry, &e, ctx, words, limit);
         }
@@ -1886,6 +1935,7 @@ impl CodeCache {
     /// Drops every block translated from the 4 KiB physical page at `pa`.
     /// Returns whether there were any.
     pub fn invalidate_page(&mut self, pa: u64) -> bool {
+        self.churn.drops += 1;
         if let Some(literals) = self.into.remove(&(pa >> 12)) {
             self.forget(&literals);
         }
@@ -1907,6 +1957,8 @@ impl CodeCache {
         viewed
             | match self.pages.remove(&(pa >> 12)) {
                 Some(keys) => {
+                    self.churn.hits += 1;
+                    self.churn.entries += keys.len() as u64;
                     for k in keys {
                         if let Some(off) = self.blocks.remove(&k) {
                             self.entry_pages.remove(&off);
@@ -1939,6 +1991,7 @@ impl CodeCache {
         if !self.guard_set.is_empty() {
             self.forget_shared_guards();
         }
+        self.churn.resets += 1;
         // What was written before is gone; the stubs written next are dirty.
         self.dirty.clear();
         self.epoch += 1;
