@@ -638,6 +638,11 @@ fn exact_drop() -> bool {
     *ON.get_or_init(|| std::env::var("CRATE_JIT_EXACT_DROP").map_or(true, |v| v != "0"))
 }
 
+fn fm_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FASTMEM_CHECK").is_ok_and(|v| v == "1"))
+}
+
 /// Debug switches read once from the environment.
 #[derive(Clone, Default)]
 struct Trace {
@@ -767,6 +772,9 @@ pub struct Cpu {
     /// Redirects per (block, guest 16 KiB page), to tell a block that keeps
     /// faulting on the same page from one paging new memory in.
     fm_page_redirects: HashMap<(u64, u64), u32>,
+    /// The last TLB operations applied, numbered (`fm_check`).
+    tlb_log: std::collections::VecDeque<(u64, Remote)>,
+    tlb_log_n: u64,
 }
 
 /// A block's redirects on one guest page that count as one repeat
@@ -819,6 +827,8 @@ impl Cpu {
             fm_demote: Vec::new(),
             fm_redirects: HashMap::default(),
             fm_page_redirects: HashMap::new(),
+            tlb_log: Default::default(),
+            tlb_log_n: 0,
         });
         if let Some(fm) = cpu.fm.as_deref_mut() {
             cpu.state.fm_base = fm.switch(None);
@@ -1538,6 +1548,64 @@ impl Cpu {
         });
     }
 
+    fn log_tlb(&mut self, op: Remote) {
+        if fm_check() && !matches!(op, Remote::CodePage(_) | Remote::CodeAll) {
+            self.tlb_log_n += 1;
+            if self.tlb_log.len() >= 4096 {
+                self.tlb_log.pop_front();
+            }
+            self.tlb_log.push_back((self.tlb_log_n, op));
+        }
+    }
+
+    /// `CRATE_JIT_FASTMEM_CHECK=1` (a debugging aid): at each timer kick,
+    /// every page of the running window must be what the guest's tables say,
+    /// unless a TLBI for it is on its way. Reports the ones that are not.
+    fn fm_check(&mut self) {
+        let Some(fm) = self.fm.as_deref() else { return };
+        let regs = self.state.mmu;
+        let pages = fm.window_pages();
+        let bad = |mem: &GuestMemory, va: u64, pa: u64, wr: bool| {
+            let t = mmu::translate(mem, &regs, 0, va, Access::Read);
+            match &t {
+                Ok(t) if t.pa & !0xfff == pa && (t.writable || !wr) => None,
+                Ok(t) => Some(format!("pa {:#x} writable {}", t.pa, t.writable)),
+                Err(f) => Some(format!("fault {:#x}", f.fsc)),
+            }
+        };
+        let first: Vec<_> = pages
+            .iter()
+            .filter(|&&(va, pa, wr)| bad(&self.mem, va, pa, wr).is_some())
+            .copied()
+            .collect();
+        if first.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        if self.smp().is_some_and(|smp| smp.tlb_posted(self.cpu)) {
+            return;
+        }
+        for (va, pa, wr) in first.into_iter().take(4) {
+            if let Some(now) = bad(&self.mem, va, pa, wr) {
+                let ops: Vec<_> = self
+                    .tlb_log
+                    .iter()
+                    .filter(|(_, op)| match op {
+                        Remote::FlushVa(v, _, _) => v & !0x3fff == va & !0x3fff,
+                        _ => true,
+                    })
+                    .collect();
+                crate_core::warn!(
+                    "fm-check cpu{} asid {:?} va {va:#x}: window has pa {pa:#x} writable {wr}, the tables say {now}; tlb ops ({} so far) {:x?}",
+                    self.cpu,
+                    self.asid,
+                    self.tlb_log_n,
+                    &ops[ops.len().saturating_sub(6)..]
+                );
+            }
+        }
+    }
+
     /// Empties the jump cache for `el`.
     fn jc_flush(&mut self, el: usize) {
         self.jc_clear(el);
@@ -2008,6 +2076,7 @@ impl Cpu {
     /// The CPU that issues a code invalidation also drops the shared code it
     /// reaches, so every CPU translates the page afresh from then on.
     fn apply(&mut self, op: Remote, cache: &mut CodeCache, issuer: bool) {
+        self.log_tlb(op);
         match op {
             Remote::FlushAll => self.flush_all(),
             Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf, Some(cache)),
@@ -2202,6 +2271,9 @@ impl Cpu {
                     .and_then(|fm| fm.tick(&mut self.state.fm_base));
                 if let Some((asid, _)) = promoted {
                     self.retire_contexts(Some(asid));
+                }
+                if fm_check() {
+                    self.fm_check();
                 }
                 if self.fm.is_some() {
                     self.fm_sample(cache);
@@ -3734,6 +3806,7 @@ impl Cpu {
 
     /// A TLB operation (never a code one) on this CPU.
     fn apply_tlb(&mut self, op: Remote) {
+        self.log_tlb(op);
         match op {
             Remote::FlushAll => self.flush_all(),
             Remote::FlushVa(va, asid, leaf) => {

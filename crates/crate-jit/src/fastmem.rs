@@ -1631,6 +1631,21 @@ impl Fastmem {
         w.block_shifts = 0;
     }
 
+    /// The running window's pages, by 4 KiB piece (for `Cpu::fm_check`).
+    pub fn window_pages(&self) -> Vec<(u64, u64, bool)> {
+        let Some(w) = self.wins.get(self.current) else {
+            return Vec::new();
+        };
+        w.pages
+            .iter()
+            .flat_map(|(&hpn, &(pa, wr))| {
+                (0..self.hpage())
+                    .step_by(PIECE as usize)
+                    .map(move |o| ((hpn << self.hshift) + o, pa + o, wr))
+            })
+            .collect()
+    }
+
     /// Whether the running window has the host page of `va`.
     pub fn has(&self, va: u64) -> bool {
         self.current < self.nwin
