@@ -42,7 +42,17 @@ def boot(path, env, extra=""):
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
     dog = threading.Timer(600, p.kill)
     dog.start()
-    out, marks, sig = [], [("boot", "begin", t0, 0.0)], 0
+    out, marks = [], [("boot", "begin", t0, 0.0)]
+    sent, seen, slow, done = [], [], [], threading.Event()  # sent: True = a mark's signal
+
+    def watch():
+        while not done.wait(1):
+            name, what, t, _ = marks[-1]
+            if what == "begin" and name != "boot" and time.time() - t > 25 and len(slow) < 8:
+                slow.append(name)
+                sent.append(False)
+                p.send_signal(signal.SIGUSR1)
+    threading.Thread(target=watch, daemon=True).start()
     for raw in p.stdout:
         now = time.time()
         line = raw.decode("utf-8", "replace").rstrip()
@@ -50,8 +60,11 @@ def boot(path, env, extra=""):
         m = re.search(r"MARK (\S+) (begin|end)", line)
         if m:
             marks.append((m[1], m[2], now, cpu(p.pid)))
+            sent.append(True)
             p.send_signal(signal.SIGUSR1)
+            seen = seen or open(f"/proc/{p.pid}/environ").read().split("\0")
     rc = p.wait()
+    done.set()
     dog.cancel()
     text, etext = "\n".join(out), open("gerr.tmp").read()
     snaps = {c: [] for c in range(4)}
@@ -59,9 +72,12 @@ def boot(path, env, extra=""):
         x = parse(l)
         if x:
             snaps[x[0]].append(x[1])
+    if all(len(v) >= len(sent) for v in snaps.values()):
+        snaps = {c: [v[i] for i, mark in enumerate(sent) if mark] + v[-1:] for c, v in snaps.items()}
     zero = {"now": 0, "exits": 0, "parks": 0, "rows": [[(0, 0)] * 7] * 3, "long": {}}
     n = len(marks) - 1
-    r = {"rc": rc, "ok": rc == 0 and "WAIT16-END" in text and "TIMEOUT" not in text, "snaps": {c: len(s) for c, s in snaps.items()}, "marks": n, "phases": {}}
+    r = {"rc": rc, "ok": rc == 0 and "WAIT16-END" in text and "TIMEOUT" not in text, "snaps": {c: len(s) for c, s in snaps.items()}, "marks": n, "phases": {},
+         "adaptive": "CRATE_JIT_WFE_ADAPTIVE=1" in seen, "slow": slow, "dumps": [l for l in etext.splitlines() if "crate-dump" in l] if slow else []}
     m = re.search(r"WAIT16 desktop=([\d.]+)", text)
     r["desktop"] = float(m[1]) if m else None
     if all(len(s) >= n for s in snaps.values()):
@@ -94,7 +110,7 @@ def threads(path, env, k):
             "--display", "2d", "--modes", "1368x1024,1280x800"]
     err = open("gerr.tmp", "w")
     p = subprocess.Popen(argv, env=dict(os.environ, CRATE_JIT_FASTMEM="1", **env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
-    seen = open(f"/proc/{p.pid}/environ").read().split("\0")
+    seen = []
     dog = threading.Timer(1200, p.kill)
     dog.start()
     begun, done = {}, threading.Event()
@@ -111,6 +127,8 @@ def threads(path, env, k):
     for raw in p.stdout:
         line = raw.decode("utf-8", "replace")
         m = re.search(r"MARK threads(\d+) (begin|end)", line)
+        if m and not seen:
+            seen = open(f"/proc/{p.pid}/environ").read().split("\0")
         if m and m[2] == "begin":
             begun = {m[1]: time.time()}
             c0 = cpu(p.pid)
@@ -169,8 +187,10 @@ def main():
         for t in tags if i % 2 == 0 else tags[::-1]:
             r = dict(boot(bins[t], envs[t]), tag=t, i=i)
             rows.append(r)
-            print(f"{i} {t:6} ok={r['ok']} desktop={r['desktop']} snaps={r['snaps']}/{r['marks']} "
+            print(f"{i} {t:6} ok={r['ok']} adaptive={r['adaptive']} desktop={r['desktop']} snaps={r['snaps']}/{r['marks']} "
                   + " ".join(f"{k}:{p['wall']:.1f}s/{p['cpu']:.1f}cpu" for k, p in r["phases"].items()), r.get("tail", ""), flush=True)
+            for l in r["dumps"]:
+                print("   ", l[:1200], flush=True)
             json.dump(rows, open(a.out, "w"))
     good = {t: [r for r in rows if r["tag"] == t and r["ok"] and r["phases"]] for t in tags}
     L = [f"### GNOME desktop load, 4 vCPUs, n={a.n}", ""]
