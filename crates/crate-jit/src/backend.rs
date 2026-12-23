@@ -18,10 +18,10 @@ use crate_core::board::Board;
 use crate_core::memory::GuestMemory;
 use crate_host::jit::JitRegion;
 
-use crate::cache::{BlockKey, FastHasher};
+use crate::cache::{BlockKey, Dropped, FastHasher, FastMap};
 pub use crate::cache::{CodeCache, SharedCode};
 use crate::mmu::{self, Access};
-use crate::smp::{Remote, Smp};
+use crate::smp::{DROP_ALL, Remote, Smp};
 use crate::state::{
     CpuState, Exit, JC_ENTRIES, JcEntry, MONITOR_CLEAR, MmuRegs, TLB_BITS, TLB_ENTRIES,
     TLB_INVALID, TLB_SHIFT, TlbEntry, TlbKind, offsets, tlb_index,
@@ -570,7 +570,12 @@ impl FetchTlb {
 /// cache leaves it alone.
 struct JcBook {
     filled: [Filled; 2],
-    pages: [HashSet<u64, BuildHasherDefault<FastHasher>>; 2],
+    /// Per EL, the guest virtual pages (4 KiB; every piece of a larger page)
+    /// with code in the cache or with a guarded chain into them.
+    pages: [FastMap<u64, PageCode>; 2],
+    /// Per EL, the virtual pages of `pages` through which the code of each
+    /// physical page was entered (some may be gone from `pages` since).
+    vas: [FastMap<u64, Vec<u64>>; 2],
     /// The EL1 cache holds code from the lower half of the address space
     /// (TTBR0), which a change of TTBR0 makes stale.
     el1_low: bool,
@@ -596,6 +601,41 @@ struct JcBook {
     /// Context numbers or generations are about to be reused: every guarded
     /// chain's key must be forgotten before translated code runs again.
     forget_chains: bool,
+}
+
+/// What `JcBook` keeps about one virtual page with code.
+#[derive(Default)]
+struct PageCode {
+    /// Every jump-cache entry filled for a PC in the page (it may hold
+    /// another page's since, or be empty).
+    idx: Vec<u16>,
+    /// The physical pages it was mapped to when they were filled: where the
+    /// guarded chains into the page lead.
+    pas: Vec<u64>,
+}
+
+impl PageCode {
+    fn push(&mut self, i: usize) {
+        let i = i as u16;
+        if self.idx.last() == Some(&i) {
+            return;
+        }
+        if self.idx.len() == self.idx.capacity() && self.idx.len() >= 64 {
+            // Entries that evict each other are filled over and over.
+            self.idx.sort_unstable();
+            self.idx.dedup();
+        }
+        self.idx.push(i);
+    }
+}
+
+/// Dropping code, or a translation of a page with code, takes the
+/// jump-cache entries and chains that lead there with it, and no others.
+/// `CRATE_JIT_EXACT_DROP=0`: the whole jump cache, and for a TLBI every
+/// entry and chain of the address space.
+fn exact_drop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_EXACT_DROP").map_or(true, |v| v != "0"))
 }
 
 /// Debug switches read once from the environment.
@@ -755,7 +795,8 @@ impl Cpu {
             fetch: FetchTlb::new(),
             jc: JcBook {
                 filled: [Filled::new(), Filled::new()],
-                pages: [HashSet::default(), HashSet::default()],
+                pages: Default::default(),
+                vas: Default::default(),
                 el1_low: false,
                 el0_shared: false,
                 large: [Some(Vec::new()), Some(Vec::new())],
@@ -822,6 +863,7 @@ impl Cpu {
                 });
                 self.jc.filled[el].clear();
                 self.jc.pages[el].clear();
+                self.jc.vas[el].clear();
                 self.jc.large[el] = Some(Vec::new());
             }
             self.jc.el1_low = false;
@@ -1062,15 +1104,24 @@ impl Cpu {
             _ => {}
         }
         if cached {
-            self.jc_remember(el_i, pc, entry, size_shift, global);
+            self.jc_remember(el_i, pc, pa, entry, size_shift, global);
         }
         (entry, true)
     }
 
-    /// Puts the block at host `entry` for guest `pc` (fetched through a
-    /// mapping of `size_shift`, global or not) in the jump cache of `el_i`,
-    /// with what a TLBI that reaches it must know.
-    fn jc_remember(&mut self, el_i: usize, pc: u64, entry: u64, size_shift: u32, global: bool) {
+    /// Puts the block at host `entry` for guest `pc` (at physical `pa`,
+    /// fetched through a mapping of `size_shift`, global or not) in the jump
+    /// cache of `el_i`, with what a TLBI that reaches it, or an invalidation
+    /// of its code, must know.
+    fn jc_remember(
+        &mut self,
+        el_i: usize,
+        pc: u64,
+        pa: u64,
+        entry: u64,
+        size_shift: u32,
+        global: bool,
+    ) {
         {
             let tag = if el_i == 0 {
                 pc ^ self.state.el0_key()
@@ -1080,13 +1131,28 @@ impl Cpu {
             let i = JcEntry::index_el(el_i, tag);
             self.state.jc[el_i].entries[i] = JcEntry { tag, host: entry };
             self.jc.filled[el_i].push(i);
-            self.jc.pages[el_i].insert(pc >> 12);
-            if size_shift > 12 && size_shift <= mmu::PAGE_MAX_SHIFT {
+            let page = self.jc.pages[el_i].entry(pc >> 12).or_default();
+            page.push(i);
+            let noted = page.pas.contains(&(pa >> 12));
+            if !noted {
+                page.pas.push(pa >> 12);
+                let pages = &self.jc.pages[el_i];
+                let vas = self.jc.vas[el_i].entry(pa >> 12).or_default();
+                if vas.len() == vas.capacity() && vas.len() >= 16 {
+                    vas.retain(|va| pages.get(va).is_some_and(|p| p.pas.contains(&(pa >> 12))));
+                    vas.sort_unstable();
+                    vas.dedup();
+                }
+                vas.push(pc >> 12);
+            }
+            if noted && size_shift <= mmu::PAGE_MAX_SHIFT {
+                // Its pieces are listed with it.
+            } else if size_shift > 12 && size_shift <= mmu::PAGE_MAX_SHIFT {
                 // A page of a 16 or 64 KiB granule: a TLBI of any of its
                 // pieces reaches the code.
                 let first = pc >> size_shift << size_shift >> 12;
                 for piece in first..first + (1 << (size_shift - 12)) {
-                    self.jc.pages[el_i].insert(piece);
+                    self.jc.pages[el_i].entry(piece).or_default();
                 }
             } else if size_shift > 12 {
                 let region = (size_shift.min(63), pc >> size_shift.min(63));
@@ -1179,7 +1245,7 @@ impl Cpu {
             return 0;
         };
         let el_i = el.min(1) as usize;
-        self.jc_remember(el_i, pc, entry, size_shift, global);
+        self.jc_remember(el_i, pc, pa, entry, size_shift, global);
         // A record with an entry is an earlier chain's hit (in shared code,
         // or another region's block), left for the dispatcher; one without
         // is this lookup's own, a chain's miss.
@@ -1353,7 +1419,7 @@ impl Cpu {
             if let Some(fm) = self.fm.as_deref_mut() {
                 fm.stats.demoted += 1;
             }
-            self.maintain(Remote::CodePage(pa & !0xfff), true, cache);
+            self.maintain(Remote::CodePage(pa & !0xfff | DROP_ALL), true, cache);
         }
     }
 
@@ -1498,6 +1564,7 @@ impl Cpu {
     /// only record of them.
     fn jc_forget_pages(&mut self, el: usize) {
         self.jc.pages[el].clear();
+        self.jc.vas[el].clear();
         self.jc.large[el] = Some(Vec::new());
         if el == 1 {
             self.jc.el1_low = false;
@@ -1514,9 +1581,87 @@ impl Cpu {
     fn code_dropped(&mut self) {
         self.jc_clear(0);
         self.jc_clear(1);
+        self.jc_bound();
+    }
+
+    /// Keeps the list of pages with code bounded.
+    fn jc_bound(&mut self) {
         for el in 0..2 {
             if self.jc.pages[el].len() > JC_PAGES {
                 self.jc_flush(el);
+            }
+        }
+    }
+
+    /// The virtual page of a jump-cache tag, or of a guarded chain's key, of
+    /// EL0: the context number is in the top 16 bits, which a PC's own are
+    /// all zeros or all ones, and spread over lower ones (`el0_jc_key`).
+    fn el0_page_of(tag: u64) -> u64 {
+        let top = (tag >> 48) as u16;
+        let ctx = if top & 0x8000 != 0 { !top } else { top };
+        (tag ^ el0_jc_key(ctx)) >> 12
+    }
+
+    /// The code of the physical page `pa >> 12` was dropped: so are the
+    /// jump-cache entries of the virtual pages it was entered through, which
+    /// `JcBook::vas` lists: all of them, or those into the host code `gone`
+    /// (ranges in order). As for `code_dropped`, the guards of chains into
+    /// it fail by themselves.
+    fn page_code_dropped(&mut self, pa: u64, gone: Option<&[(u64, u64)]>) {
+        if !exact_drop() {
+            self.code_dropped();
+            return;
+        }
+        for el in 0..2 {
+            let Some(vas) = self.jc.vas[el].get(&(pa >> 12)) else {
+                continue;
+            };
+            let miss = self.jc.miss[el];
+            let entries = &mut self.state.jc[el].entries;
+            for va in vas {
+                let Some(page) = self.jc.pages[el].get_mut(va) else {
+                    continue; // a TLBI dropped it since
+                };
+                page.idx.retain(|&i| {
+                    let e = &mut entries[i as usize];
+                    let of = if el == 0 { Self::el0_page_of(e.tag) } else { e.tag >> 12 };
+                    if of != *va {
+                        return false; // another page's since
+                    }
+                    let stays = gone.is_some_and(|gone| {
+                        let i = gone.partition_point(|&(start, _)| start <= e.host);
+                        i == 0 || e.host >= gone[i - 1].1
+                    });
+                    if !stays {
+                        *e = JcEntry { tag: 0, host: miss };
+                    }
+                    stays
+                });
+            }
+        }
+        self.jc_bound();
+    }
+
+    /// A TLBI of the EL0 page whose 4 KiB pieces are `pieces`, some of which
+    /// may have code: the jump-cache entries for PCs in them go, and the
+    /// guards of the chains into them fail. Whoever is in the page's code
+    /// itself is not here: an EL0 TLBI runs at EL1, and a CPU that applies
+    /// another's looks its next block up again.
+    fn el0_pages_unmapped(&mut self, pieces: std::ops::Range<u64>, cache: &mut CodeCache) {
+        let miss = self.jc.miss[0];
+        let entries = &mut self.state.jc[0].entries;
+        for va in pieces {
+            let Some(page) = self.jc.pages[0].remove(&va) else {
+                continue;
+            };
+            for i in page.idx {
+                let e = &mut entries[i as usize];
+                if Self::el0_page_of(e.tag) == va {
+                    *e = JcEntry { tag: 0, host: miss };
+                }
+            }
+            for pa in page.pas {
+                cache.unchain_keys(pa, |key| Self::el0_page_of(key) == va);
             }
         }
     }
@@ -1767,14 +1912,22 @@ impl Cpu {
     /// piece of a block mapping that covers it.
     #[cfg(test)]
     fn flush_va(&mut self, va: u64, asid: Option<u16>) {
-        self.flush_va_level(va, asid, false);
+        self.flush_va_level(va, asid, false, None);
     }
 
     /// `flush_va`; with `leaf` (TLBI VALE1, VAALE1) the table descriptors the
     /// walk cache holds stay, as the architecture lets them (those forms need
     /// not reach any level but the last, so the guest uses them only when it
     /// changed a last-level entry). Otherwise the walk cache is emptied.
-    fn flush_va_level(&mut self, va: u64, asid: Option<u16>, leaf: bool) {
+    /// `cache`: this CPU's, for the chains into the page (without it, every
+    /// chain and jump-cache entry of the address space goes instead).
+    fn flush_va_level(
+        &mut self,
+        va: u64,
+        asid: Option<u16>,
+        leaf: bool,
+        mut cache: Option<&mut CodeCache>,
+    ) {
         let page = va >> 12;
         let half = ((va >> 55) & 1) as usize;
         // The EL0 TLBs hold the running address space's lower-half
@@ -1832,9 +1985,15 @@ impl Cpu {
                 Some(list) => list.iter().any(|&(shift, base)| va >> shift == base),
                 None => true,
             };
-            if in_large || self.jc.pages[el].contains(&page) {
+            if in_large || self.jc.pages[el].contains_key(&page) {
                 self.counters.jc_flush_reason[3] += 1;
-                if el == 0 && half == 0 {
+                if let (0, 0, false, true, Some(cache)) =
+                    (el, half, in_large, exact_drop(), cache.as_deref_mut())
+                {
+                    // (Entries of other address spaces for the page go too.)
+                    let first = first >> 12;
+                    self.el0_pages_unmapped(first..first + (1 << (page_shift - 12)), cache);
+                } else if el == 0 && half == 0 {
                     // A TLBI for one address space also drops global
                     // translations, which every address space shares.
                     self.retire_contexts(if self.jc.el0_shared { None } else { asid });
@@ -1851,7 +2010,7 @@ impl Cpu {
     fn apply(&mut self, op: Remote, cache: &mut CodeCache, issuer: bool) {
         match op {
             Remote::FlushAll => self.flush_all(),
-            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
+            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf, Some(cache)),
             Remote::FlushUser(asid) => self.flush_user(asid),
             Remote::CodePage(pa) => {
                 if issuer {
@@ -1859,9 +2018,36 @@ impl Cpu {
                         code.invalidate_page(pa);
                     }
                 }
-                if cache.invalidate_page(pa) {
-                    self.counters.jc_flush_reason[4] += 1;
-                    self.code_dropped();
+                let dropped = if pa & DROP_ALL != 0 {
+                    cache.drop_page_only(pa >> 12)
+                } else {
+                    let mem = &self.mem;
+                    cache.revalidate_page(pa, || {
+                        let host = mem.host_range(pa & !0xfff, 0x1000).ok()?;
+                        let mut words = Box::new([0u32; 1024]);
+                        // SAFETY: the page `host_range` checked; the guest's
+                        // other CPUs may be writing it, and then invalidate it
+                        // again (as where blocks are translated).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                host.cast::<u32>(),
+                                words.as_mut_ptr(),
+                                words.len(),
+                            );
+                        }
+                        Some(words)
+                    })
+                };
+                match dropped {
+                    Dropped::Nothing => {}
+                    Dropped::Some(gone) => {
+                        self.counters.jc_flush_reason[5] += 1;
+                        self.page_code_dropped(pa, Some(&gone));
+                    }
+                    Dropped::All => {
+                        self.counters.jc_flush_reason[4] += 1;
+                        self.page_code_dropped(pa, None);
+                    }
                 }
             }
             Remote::CodeAll => {
@@ -3550,7 +3736,12 @@ impl Cpu {
     fn apply_tlb(&mut self, op: Remote) {
         match op {
             Remote::FlushAll => self.flush_all(),
-            Remote::FlushVa(va, asid, leaf) => self.flush_va_level(va, asid, leaf),
+            Remote::FlushVa(va, asid, leaf) => {
+                // SAFETY: set while translated code runs, which called this;
+                // the dispatcher does not use the cache meanwhile.
+                let cache = unsafe { self.cache_ptr.as_mut() };
+                self.flush_va_level(va, asid, leaf, cache);
+            }
             Remote::FlushUser(asid) => self.flush_user(asid),
             Remote::CodePage(_) | Remote::CodeAll => unreachable!("not a TLB operation"),
         }
@@ -3609,13 +3800,17 @@ impl Cpu {
         1
     }
 
-    /// An IC IVAU at EL1 a block makes through the memory stub: nothing to
+    /// An IC IVAU a block makes through the memory stub: nothing to
     /// do when the address does not translate (as in `handle_system_word`)
     /// or no CPU ever translated code from its page (the shared bitmap
     /// `Smp::maybe_code`, noted before any CPU reads a page's code: the
     /// usual case of the kernel writing code it has not run yet, such as a
-    /// program's pages). Otherwise (code may have to be dropped, here and on
-    /// other CPUs) it sets up the exit for the dispatcher and returns 1.
+    /// program's pages). Otherwise code may have to be dropped, here and on
+    /// other CPUs, which this does as the dispatcher would -- the block that
+    /// called goes on, and what leads from it to other pages looks its way up
+    /// again -- unless it is the block's own page: then the code after the
+    /// block, which a chain in the page leads to, may be what goes, and the
+    /// dispatcher does it after an exit (returns 1).
     pub(crate) fn ic_ivau_call(&mut self, word: u32, pc: u64) -> u64 {
         if self.state.exc_slow == 0 && !self.smp.is_null() {
             let rt = (word & 31) as usize;
@@ -3626,8 +3821,39 @@ impl Cpu {
                 Err(_) => return 0,
                 Ok(t) => {
                     // SAFETY: set for the whole run.
-                    if !unsafe { &*self.smp }.maybe_code(t.pa & !0xfff) {
+                    let page = t.pa & !0xfff;
+                    if !unsafe { &*self.smp }.maybe_code(page) {
                         self.counters.ic_calls += 1;
+                        return 0;
+                    }
+                    let own = match self.fetch.lookup(el, pc) {
+                        Some((pa, _, _)) => Some(pa),
+                        None => mmu::translate_cached(
+                            &self.mem,
+                            &regs,
+                            el,
+                            pc,
+                            Access::Execute,
+                            &mut self.walk,
+                        )
+                        .ok()
+                        .map(|t| t.pa),
+                    };
+                    if crate::translate::fast_ic()
+                        && !self.cache_ptr.is_null()
+                        && own.is_some_and(|pa| pa & !0xfff != page)
+                    {
+                        // SAFETY: set by `dispatch` around the run of
+                        // translated code that called this; the dispatcher
+                        // does not use the cache meanwhile. Nothing here
+                        // writes over code or empties the cache.
+                        let cache = unsafe { &mut *self.cache_ptr };
+                        self.counters.ic_calls += 1;
+                        self.maintain(Remote::CodePage(page), true, cache);
+                        cache.sync();
+                        if self.jc.forget_chains {
+                            self.state.kick();
+                        }
                         return 0;
                     }
                 }
@@ -3730,7 +3956,7 @@ impl Cpu {
             r if r == sr::SPSEL => self.state.pstate & PSTATE_SPSEL,
             r if r == sr::MPIDR_EL1 => self.mpidr,
             r if r == sr::MIDR_EL1 => MIDR_EL1,
-            r if r == sr::CTR_EL0 => CTR_EL0,
+            r if r == sr::CTR_EL0 => ctr_el0(),
             r if r == sr::DCZID_EL0 => DCZID_EL0,
             r if r == sr::CLIDR_EL1 => 0, // no cache levels advertised
             // Implementation defined; nothing to say. Linux 7.x reads it into
@@ -3921,13 +4147,26 @@ fn debug_reg(r: SysReg) -> Option<(DebugReg, usize)> {
     }
 }
 
-/// CTR_EL0: 64-byte I- and D-cache lines (IminLine and DminLine 4), a PIPT
+/// CTR_EL0: 64-byte D-cache lines (DminLine 4), a PIPT
 /// instruction cache (L1Ip 0b11), and IDC
 /// set so no data-cache cleaning is needed for the instruction path. DIC is
 /// left 0 so the guest issues IC after writing code, which the dispatcher
 /// honours by dropping the page's translations; without that, rewritten code
 /// would run the stale translation.
-pub(crate) const CTR_EL0: u64 = (1 << 31) | (1 << 28) | (3 << 24) | (4 << 16) | (3 << 14) | 4;
+///
+/// The smallest I-cache line (IminLine) is 4 KiB, 2^10 words: an IC IVAU
+/// always looks at its whole 4 KiB page, so the guest need not issue 64 of
+/// them for it, each a call out of translated code. (The kernel flushes every
+/// program page it maps that way, and a JIT every function it makes.)
+/// Nothing but these loops uses the size. `CRATE_JIT_IC_PAGE=0`: 64 bytes.
+pub(crate) fn ctr_el0() -> u64 {
+    static CTR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CTR.get_or_init(|| {
+        let page = std::env::var("CRATE_JIT_IC_PAGE").map_or(true, |v| v != "0");
+        let imin = if page { 10 } else { 4 };
+        (1 << 31) | (1 << 28) | (3 << 24) | (4 << 16) | (3 << 14) | imin
+    })
+}
 /// DCZID_EL0: DC ZVA allowed, 64-byte blocks (4 words << 4).
 pub(crate) const DCZID_EL0: u64 = 0x4;
 /// MIDR_EL1: a generic Cortex-A.
@@ -4610,11 +4849,11 @@ mod tests {
         assert!(holds(&cpu, t, low + 0x1000), "another page");
         // The jump cache: EL0 code of the page, from a private mapping, then
         // from a global one.
-        cpu.jc.pages[0].insert(low >> 12);
+        cpu.jc.pages[0].entry(low >> 12).or_default();
         let context = cpu.state.jc_key[0];
         cpu.flush_va(low, Some(7));
         assert_eq!(cpu.state.jc_key[0], context, "another address space's");
-        cpu.jc.pages[0].insert(low >> 12);
+        cpu.jc.pages[0].entry(low >> 12).or_default();
         cpu.jc.el0_shared = true;
         cpu.flush_va(low, Some(7));
         assert_ne!(cpu.state.jc_key[0], context, "a global mapping's code");
@@ -4765,6 +5004,117 @@ mod tests {
         cpu.smp = std::ptr::null();
     }
 
+    /// EL0 code that rewrites its page: only the block whose words changed is
+    /// made again, the branches patched to it from its page's other blocks
+    /// (a plain and a conditional one) and from another page lead to the new
+    /// one, and nothing else is looked up or translated.
+    #[test]
+    fn a_rewritten_page_keeps_the_blocks_that_did_not_change() {
+        use crate::asm;
+        use crate_core::memory::{HeapRam, RamBlock};
+        const RAM: u64 = 0x4000_0000;
+        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10_0000).unwrap());
+        let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
+        let words = |at: u64, words: &[u32]| {
+            for (i, &w) in words.iter().enumerate() {
+                mem.write_u32(at + 4 * i as u64, w).unwrap();
+            }
+        };
+        let add = |k: u32| asm::add_imm(true, 0, 0, k, false);
+        // Page P: A (cbz x1 -> B, else falls to b B), B (+= k; b C), C (+= 100; brk 1).
+        // Page Q: D (b B), E (b C).
+        let (p, q) = (RAM + 0x1000, RAM + 0x2000);
+        let cbz_x1 = |delta: u32| 0xb400_0001 | (delta / 4) << 5;
+        words(p, &[add(1), cbz_x1(0xfc), asm::b(0xf8)]);
+        let b = |k: u32| words(p + 0x100, &[add(k), asm::b(0xfc)]);
+        b(10);
+        words(p + 0x200, &[add(100), asm::brk(1)]);
+        words(q, &[asm::b(-0xf00), asm::brk(9)]);
+        words(q + 0x40, &[asm::b(-0xe40), asm::brk(9)]);
+        let mut cpu = Cpu::new(mem.clone());
+        let mut cache = CodeCache::new(1 << 20).unwrap();
+        let run = |cpu: &mut Cpu, cache: &mut CodeCache, pc: u64, x1: u64| {
+            cpu.state.pstate = 0; // EL0t
+            cpu.state.x[0] = 0;
+            cpu.state.x[1] = x1;
+            cpu.state.pc = pc;
+            assert_eq!(cpu.run(cache), Stop::Brk(1));
+            cpu.state.x[0]
+        };
+        let all = |cpu: &mut Cpu, cache: &mut CodeCache| {
+            (0..3)
+                .map(|_| {
+                    [
+                        run(cpu, cache, p, 0),
+                        run(cpu, cache, p, 1),
+                        run(cpu, cache, q, 0),
+                        run(cpu, cache, q + 0x40, 0),
+                    ]
+                })
+                .next_back()
+                .unwrap()
+        };
+        assert_eq!(all(&mut cpu, &mut cache), [111, 111, 110, 100]);
+        // The first time the page's code goes whole.
+        b(20);
+        cpu.apply(Remote::CodePage(p), &mut cache, false);
+        assert!(cache.churn.entries >= 3);
+        assert_eq!(all(&mut cpu, &mut cache), [121, 121, 120, 100]);
+        for k in 3..40u64 {
+            let before = (cpu.counters.translated, cache.churn);
+            b(k as u32 * 10);
+            cpu.apply(Remote::CodePage(p), &mut cache, false);
+            assert_eq!(cache.churn.entries - before.1.entries, 1, "B alone");
+            assert!(cache.churn.kept - before.1.kept >= 2, "A and C stay");
+            let sum = k * 10;
+            assert_eq!(
+                all(&mut cpu, &mut cache),
+                [101 + sum, 101 + sum, 100 + sum, 100]
+            );
+            assert_eq!(cpu.counters.translated - before.0, 1, "B again");
+        }
+        // Written back before the invalidation, or data in the page: nothing goes.
+        let before = (cpu.counters.translated, cache.churn);
+        b(7);
+        b(390);
+        words(p + 0x800, &[0x1234_5678]);
+        cpu.apply(Remote::CodePage(p), &mut cache, false);
+        assert_eq!(cache.churn.entries, before.1.entries);
+        assert_eq!(all(&mut cpu, &mut cache), [491, 491, 490, 100]);
+        assert_eq!(cpu.counters.translated, before.0);
+        // Asked for its code to be made another way, all goes.
+        cpu.apply(Remote::CodePage(p | DROP_ALL), &mut cache, false);
+        assert!(!cache.has_code(p));
+        assert_eq!(all(&mut cpu, &mut cache), [491, 491, 490, 100]);
+        // And the cache emptied in between.
+        b(1);
+        cpu.apply(Remote::CodePage(p), &mut cache, false);
+        assert_eq!(all(&mut cpu, &mut cache), [102, 102, 101, 100]);
+        cache.reset();
+        cpu.forget_emptied_cache(&cache);
+        b(2);
+        cpu.apply(Remote::CodePage(p), &mut cache, false);
+        assert_eq!(all(&mut cpu, &mut cache), [103, 103, 102, 100]);
+    }
+
+    /// A TLBI of one page with code, and dropped code, take only the
+    /// jump-cache entries and chains that lead there; those of other pages
+    /// stay (the address space keeps its context number).
+    #[test]
+    fn el0_page_tags_name_their_page() {
+        for ctx in [1u16, 2, 0x1234, CONTEXTS - 1] {
+            for pc in [0x40_0000u64, 0x0000_ffff_f7e1_2ffc, 0xffff_8000_0001_0004] {
+                assert_eq!(Cpu::el0_page_of(pc ^ el0_jc_key(ctx)), pc >> 12);
+            }
+        }
+        let mut p = PageCode::default();
+        for i in 0..100_000usize {
+            p.push(i % 700);
+        }
+        assert!(p.idx.len() < 3000, "bounded: {}", p.idx.len());
+        assert!((0..700).all(|i| p.idx.contains(&i)));
+    }
+
     /// Dropping one page's code empties the jump caches, but not the guarded
     /// chains into other pages: a TLBI of such a page must still reach them.
     /// (The pages with code in the jump cache were forgotten with its
@@ -4845,8 +5195,26 @@ mod tests {
         cpu.apply(Remote::CodePage(pa_c), &mut cache, false);
         // ...then B's page is another one, with TLBI VAE1.
         leaf(va_b, pa_b2);
-        cpu.flush_va(va_b, Some(1));
+        let key = cpu.state.jc_key[0];
+        cpu.apply(Remote::FlushVa(va_b, Some(1), true), &mut cache, false);
         assert_eq!(run(&mut cpu, &mut cache, va_a), (30, Stop::Brk(2)));
+        // (Exactly them: the address space's other entries and chains stay.)
+        assert_eq!(cpu.state.jc_key[0] == key, exact_drop());
+        // The same without the code cache at hand, and back and forth.
+        cpu.apply(Remote::CodePage(pa_c), &mut cache, false);
+        leaf(va_b, pa_b1);
+        cpu.flush_va(va_b, Some(1));
+        assert_eq!(run(&mut cpu, &mut cache, va_a), (3, Stop::Brk(1)));
+        for _ in 0..3 {
+            for (pa, want) in [(pa_b2, (30, Stop::Brk(2))), (pa_b1, (3, Stop::Brk(1)))] {
+                leaf(va_b, pa);
+                cpu.apply(Remote::FlushVa(va_b, Some(1), true), &mut cache, false);
+                for _ in 0..2 {
+                    assert_eq!(run(&mut cpu, &mut cache, va_a), want);
+                    assert_eq!(run(&mut cpu, &mut cache, va_c), (0, Stop::Brk(7)));
+                }
+            }
+        }
     }
 
     /// The block of a fetch abort that finds the code cache full empties it,

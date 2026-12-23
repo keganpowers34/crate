@@ -174,11 +174,59 @@ pub struct CodeCache {
     pub shared_views: u64,
     /// Translations kept from earlier runs, and for later ones (`pcache`).
     pcache: Option<Arc<PCache>>,
+    /// The physical pages whose code the guest changes as it runs (a JIT's):
+    /// those an invalidation dropped code of, with what is needed to drop
+    /// only the blocks whose words changed the next time (`revalidate_page`).
+    rewritten: FastMap<u64, Rewritten>,
+    /// The entries of the block placed last (`add_entries`), for `rewritten`.
+    placed: Vec<(BlockKey, usize)>,
     /// What guest writes to code cost (statistics).
     pub churn: Churn,
     /// With `CRATE_JIT_STATS`: every block made so far, to its length in
     /// guest words and their hash, to tell translations made again.
     made_before: Option<FastMap<BlockKey, (u32, u64)>>,
+}
+
+/// The live code of a page the guest rewrites (the blocks of this CPU's own
+/// region: kernel code all CPUs share goes by the page).
+#[derive(Default)]
+struct Rewritten {
+    blocks: Vec<Live>,
+    /// The branches patched from one of the page's blocks to another: by
+    /// offset, the word before the patch and the entry it now goes to.
+    chains: FastMap<usize, (u32, usize)>,
+}
+
+/// One block of such a page.
+struct Live {
+    /// Where its guest words start in the page, and those words.
+    at: usize,
+    words: Box<[u32]>,
+    /// Its code (offsets, start to end).
+    code: (usize, usize),
+    /// The keys it was placed for, with the offsets of their entries.
+    entries: Vec<(BlockKey, usize)>,
+}
+
+/// What an invalidation of a page dropped (`CodeCache::revalidate_page`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// Nothing: no code, or all of it still what the guest's words say.
+    Nothing,
+    /// The code at these host addresses (start to end, in order).
+    Some(Vec<(u64, u64)>),
+    /// All the page's code.
+    All,
+}
+
+/// The most pages `CodeCache::rewritten` lists.
+const MAX_REWRITTEN: usize = 1 << 14;
+
+/// An IC IVAU keeps the blocks whose guest words did not change.
+/// `CRATE_JIT_KEEP_CODE=0`: it drops all of the page's.
+fn keep_code() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_KEEP_CODE").map_or(true, |v| v != "0"))
 }
 
 /// What dropping code, and translating it again, cost one CPU's cache.
@@ -189,6 +237,8 @@ pub struct Churn {
     pub hits: u64,
     /// Block entries dropped.
     pub entries: u64,
+    /// Blocks kept by invalidations of their page, their words unchanged.
+    pub kept: u64,
     /// Blocks made again for a key that had one, and of those the ones whose
     /// guest words were still the same (`CRATE_JIT_STATS` only).
     pub again: u64,
@@ -994,6 +1044,8 @@ impl CodeCache {
             shared_views: 0,
             own_chains,
             pcache: None,
+            rewritten: FastMap::default(),
+            placed: Vec::new(),
             churn: Churn::default(),
             made_before: std::env::var_os("CRATE_JIT_STATS").map(|_| FastMap::default()),
             fm_sites: FastMap::default(),
@@ -1241,6 +1293,7 @@ impl CodeCache {
                     self.install_template(key, &t)
                         .expect("a block in an empty cache")
                 });
+                self.note_live(key, entry, t.guest());
                 if verify_templates() {
                     self.verify(entry, &t, ctx, pc, words, limit);
                 }
@@ -1269,14 +1322,17 @@ impl CodeCache {
         let spare = std::mem::take(&mut self.spare);
         let block = translate::translate(ctx, pc, words, limit, spare);
         self.note_made(key, &words[..block.guest_len().min(words.len())]);
+        let mut guest_len = block.guest_len().min(words.len());
         let k = keep(self);
+        // (Not a JIT's code: no later run has the same.)
+        let store = store.filter(|_| !self.rewritten.contains_key(&(key.pa >> 12)));
         let p = store.as_deref().map(|store| Persist {
             store,
             mode: pmode,
             pc,
             words,
         });
-        self.install_kept(key, block, k, p).unwrap_or_else(|_| {
+        let entry = self.install_kept(key, block, k, p).unwrap_or_else(|_| {
             self.reset();
             let block = translate::translate(
                 Ctx {
@@ -1288,6 +1344,7 @@ impl CodeCache {
                 limit,
                 translate::Spare::default(),
             );
+            guest_len = block.guest_len().min(words.len());
             let k = keep(self);
             let p = store.as_deref().map(|store| Persist {
                 store,
@@ -1297,7 +1354,24 @@ impl CodeCache {
             });
             self.install_kept(key, block, k, p)
                 .expect("a block in an empty cache")
-        })
+        });
+        self.note_live(key, entry, &words[..guest_len]);
+        entry
+    }
+
+    /// Notes what `revalidate_page` needs about the block for `key` just
+    /// placed at `entry`, made from the guest words `guest`, if the guest
+    /// rewrites its page.
+    fn note_live(&mut self, key: BlockKey, entry: u64, guest: &[u32]) {
+        let off = (entry - self.exec(0)) as usize;
+        if let Some(r) = self.rewritten.get_mut(&(key.pa >> 12)) {
+            r.blocks.push(Live {
+                at: (key.pa & 0xfff) as usize / 4,
+                words: guest.into(),
+                code: (off, self.cursor),
+                entries: self.placed.clone(),
+            });
+        }
     }
 
     /// Notes, with `CRATE_JIT_STATS`, the words `key`'s block was made from.
@@ -1343,6 +1417,7 @@ impl CodeCache {
             }
         };
         self.note_made(key, e.guest);
+        self.note_live(key, entry, e.guest);
         if store.verify {
             self.verify_persisted(entry, &e, ctx, words, limit);
         }
@@ -1725,11 +1800,16 @@ impl CodeCache {
             (k, at)
         });
         let keys = self.pages.entry(key.pa >> 12).or_default();
+        let rewritten = self.rewritten.contains_key(&(key.pa >> 12));
+        self.placed.clear();
         for (k, at) in std::iter::once((key, 0)).chain(entries) {
             if self.blocks.insert(k, off + at).is_none() {
                 keys.push(k);
             }
             self.entry_pages.insert(off + at, key.pa >> 12);
+            if rewritten {
+                self.placed.push((k, off + at));
+            }
         }
     }
 
@@ -1782,11 +1862,38 @@ impl CodeCache {
             return;
         }
         let off = (site - base) as usize;
+        self.note_chain(off, (entry - base) as usize);
         let mut w = self.region.writer();
         w.patch_word(off, b(delta));
         drop(w);
         self.dirty.push((off, 4));
         self.chain_cond(off, entry - base);
+    }
+
+    /// The word at `off` of the used part of the region.
+    fn word(&self, off: usize) -> u32 {
+        // SAFETY: inside the region, which is mapped readable; this CPU
+        // alone writes it.
+        unsafe { (self.region.exec_base().add(off) as *const u32).read() }
+    }
+
+    /// The branch at `off` is about to be patched to go to the block entered
+    /// at `to` in its own page: noted, with the word it holds, if the guest
+    /// rewrites the page, so the chain can be undone when only that block
+    /// goes (`revalidate_page`).
+    fn note_chain(&mut self, off: usize, to: usize) {
+        if self.rewritten.is_empty() {
+            return;
+        }
+        let word = self.word(off);
+        if let Some(r) = self
+            .entry_pages
+            .get(&to)
+            .and_then(|page| self.rewritten.get_mut(page))
+        {
+            // Patched before and still so: the word before the first patch.
+            r.chains.entry(off).or_insert((word, to)).1 = to;
+        }
     }
 
     /// A chain that is the taken way of a conditional branch, marked by a
@@ -1798,18 +1905,13 @@ impl CodeCache {
         if off + 8 > self.cursor {
             return;
         }
-        let word = |o: usize| {
-            // SAFETY: inside the used part of the region, which is mapped
-            // readable; this CPU alone writes it.
-            unsafe { (self.region.exec_base().add(o) as *const u32).read() }
-        };
-        let marker = word(off + 4);
+        let marker = self.word(off + 4);
         let back = (marker & 0xffff) as usize * 4;
         if marker >> 16 != 0 || back == 0 || back > off {
             return;
         }
         let at = off - back;
-        let w = word(at);
+        let w = self.word(at);
         // B.cond, CBZ/CBNZ (imm19 at bit 5) or TBZ/TBNZ (imm14 at bit 5).
         let (shift, bits) = if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
             (5, 19)
@@ -1829,6 +1931,7 @@ impl CodeCache {
             return;
         }
         let patched = (w & !(mask << shift)) | ((delta as u32 & mask) << shift);
+        self.note_chain(at, entry as usize);
         let mut wr = self.region.writer();
         wr.patch_word(at, patched);
         drop(wr);
@@ -1970,6 +2073,149 @@ impl CodeCache {
             }
     }
 
+    /// The guest invalidated the code of the 4 KiB physical page at `pa`
+    /// (whose words `now` reads): drops the blocks whose words are no longer
+    /// the ones they were translated from, with the chains into them.
+    ///
+    /// A page's code goes whole the first time; from then on the page counts
+    /// as rewritten, and its blocks and the chains between them are noted.
+    ///
+    /// The blocks kept are the translations of what the guest's memory holds
+    /// now, as read by this CPU after the invalidation reached it, so they
+    /// are the ones it would make again (docs/DESIGN.md, "Rewritten code").
+    pub fn revalidate_page(
+        &mut self,
+        pa: u64,
+        now: impl FnOnce() -> Option<Box<[u32; 1024]>>,
+    ) -> Dropped {
+        let page = pa >> 12;
+        let mut noted = match self.rewritten.remove(&page) {
+            // Shared (kernel) blocks are dropped by the page.
+            Some(r) if keep_code() && !self.view_pages.contains_key(&page) => r,
+            _ => return self.drop_page(page),
+        };
+        if noted.blocks.is_empty() {
+            // Dropped, and none run since: a flush that comes line by line.
+            self.churn.drops += 1;
+            self.rewritten.insert(page, noted);
+            return Dropped::Nothing;
+        }
+        let Some(now) = now() else {
+            return self.drop_page(page);
+        };
+        let (kept, gone): (Vec<Live>, Vec<Live>) = noted
+            .blocks
+            .into_iter()
+            .partition(|l| now.get(l.at..l.at + l.words.len()).is_some_and(|w| same_words(w, &l.words)));
+        if kept.is_empty() {
+            // All of it is new: perhaps no JIT's page any more. It counts as
+            // rewritten again if this goes on.
+            return self.drop_page_only(page);
+        }
+        self.churn.drops += 1;
+        self.churn.kept += kept.len() as u64;
+        noted.blocks = kept;
+        if gone.is_empty() {
+            self.rewritten.insert(page, noted);
+            return Dropped::Nothing;
+        }
+        self.churn.hits += 1;
+        let mut ranges: Vec<(usize, usize)> = gone.iter().map(|l| l.code).collect();
+        ranges.sort_unstable();
+        let in_gone = |off: usize| {
+            let i = ranges.partition_point(|&(start, _)| start <= off);
+            i > 0 && off < ranges[i - 1].1
+        };
+        // The blocks' keys, unless a later block has them since.
+        for &(k, off) in gone.iter().flat_map(|l| &l.entries) {
+            self.entry_pages.remove(&off);
+            if self.blocks.get(&k) == Some(&off) {
+                self.blocks.remove(&k);
+                self.churn.entries += 1;
+            }
+        }
+        if let Some(keys) = self.pages.get_mut(&page) {
+            keys.retain(|k| self.blocks.contains_key(k));
+        }
+        // The chains into them from the page's other blocks: undone.
+        let mut undo = Vec::new();
+        noted.chains.retain(|&site, &mut (word, to)| {
+            if in_gone(to) && !in_gone(site) {
+                undo.push((site, word));
+            }
+            !in_gone(to) && !in_gone(site)
+        });
+        let mut w = self.region.writer();
+        for (site, word) in undo {
+            w.patch_word(site, word);
+            self.dirty.push((site, 4));
+        }
+        drop(w);
+        // And those from other pages: their guards fail.
+        if let Some(literals) = self.into.remove(&page) {
+            let (gone, kept): (Vec<usize>, Vec<usize>) = literals
+                .into_iter()
+                .partition(|&literal| self.guarded_target(literal).is_none_or(in_gone));
+            self.forget(&gone);
+            if !kept.is_empty() {
+                self.into.insert(page, kept);
+            }
+        }
+        self.rewritten.insert(page, noted);
+        let base = self.exec(0);
+        Dropped::Some(
+            ranges
+                .iter()
+                .map(|&(s, e)| (base + s as u64, base + e as u64))
+                .collect(),
+        )
+    }
+
+    /// Where the branch of the guarded chain with this literal goes, as an
+    /// offset in the region.
+    fn guarded_target(&self, literal: usize) -> Option<usize> {
+        let base = self.exec(0);
+        // SAFETY: a literal of this epoch's code: the key, then the address
+        // of the branch.
+        let site = unsafe { self.region.exec_base().add(literal + 8).cast::<u64>().read() };
+        let site = site.checked_sub(base)? as usize;
+        if site + 4 > self.cursor {
+            return None;
+        }
+        let word = self.word(site);
+        if word >> 26 != 0b000101 {
+            return None;
+        }
+        let delta = ((word << 6) as i32 >> 4) as isize;
+        site.checked_add_signed(delta)
+    }
+
+    /// Drops all of a page's code, after which the page counts as rewritten
+    /// if there was any of this CPU's own.
+    fn drop_page(&mut self, page: u64) -> Dropped {
+        let own = self.pages.contains_key(&page);
+        let dropped = self.drop_page_only(page);
+        if own && keep_code() {
+            if self.rewritten.len() >= MAX_REWRITTEN {
+                // (Their blocks then go whole at the next invalidation.)
+                self.rewritten.clear();
+            }
+            self.rewritten.insert(page, Rewritten::default());
+        }
+        dropped
+    }
+
+    /// Drops every block translated from the 4 KiB physical page numbered
+    /// `page`, with the chains into them.
+    pub fn drop_page_only(&mut self, page: u64) -> Dropped {
+        self.rewritten.remove(&page);
+        if self.invalidate_page(page << 12) {
+            Dropped::All
+        } else {
+            Dropped::Nothing
+        }
+    }
+
     /// Whether any block was translated from the 4 KiB physical page at `pa`.
     pub fn has_code(&self, pa: u64) -> bool {
         self.pages.contains_key(&(pa >> 12)) || self.view_pages.contains_key(&(pa >> 12))
@@ -1984,6 +2230,7 @@ impl CodeCache {
         self.guarded.clear();
         self.entry_pages.clear();
         self.into.clear();
+        self.rewritten.clear();
         self.views.clear();
         self.view_pages.clear();
         self.fm_sites.clear();
@@ -2049,6 +2296,28 @@ impl CodeCache {
         if let Some(literals) = self.into.remove(&(pa >> 12)) {
             self.forget(&literals);
         }
+    }
+
+    /// Makes the guarded chains into the blocks of the physical page
+    /// numbered `page` fail whose keys `gone` picks (a TLBI of one of the
+    /// virtual pages they lead to); the others stay.
+    pub fn unchain_keys(&mut self, page: u64, gone: impl Fn(u64) -> bool) {
+        let Some(literals) = self.into.get_mut(&page) else {
+            return;
+        };
+        let base = self.region.exec_base();
+        // SAFETY: literals of this epoch's code, inside the region, which
+        // this thread alone writes.
+        let key = |off: usize| unsafe { base.add(off).cast::<u64>().read() };
+        let mut picked = Vec::new();
+        literals.retain(|&off| {
+            let go = gone(key(off));
+            if go {
+                picked.push(off);
+            }
+            !go
+        });
+        self.forget(&picked);
     }
 
     /// The slow path of the fastmem access whose word is at host `pc`.

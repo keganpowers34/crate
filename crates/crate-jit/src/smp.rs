@@ -61,11 +61,16 @@ pub enum Remote {
     FlushVa(u64, Option<u16>, bool),
     /// TLBI ASIDE1(IS): every non-global translation of an address space.
     FlushUser(u16),
-    /// IC IVAU: code translated from this 4 KiB physical page.
+    /// IC IVAU: code translated from this 4 KiB physical page and not what
+    /// its words say any more; with `DROP_ALL` set in the address, all of it.
     CodePage(u64),
     /// IC IALLUIS: every translation of code.
     CodeAll,
 }
+
+/// In a `Remote::CodePage`'s address: the page's code goes even if its words
+/// did not change (its translations are to be made another way).
+pub const DROP_ALL: u64 = 1;
 
 impl Remote {
     /// The address space the operation is limited to, if it is.

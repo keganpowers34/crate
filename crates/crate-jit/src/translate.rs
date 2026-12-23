@@ -987,13 +987,13 @@ impl Block {
                 true
             }
             Op::System { .. }
-                if self.ctx.el == 1
-                    && self.ctx.fast_paths()
-                    && (is_tlbi_word(word) || is_ic_ivau_word(word))
-                    && fast_tlbi() =>
+                if self.ctx.fast_paths()
+                    && fast_tlbi()
+                    && (self.ctx.el == 1 && is_tlbi_word(word)
+                        || is_ic_ivau_word(word) && (self.ctx.el == 1 || fast_ic())) =>
             {
-                // A TLB invalidation (or an IC IVAU of a page no CPU has
-                // translated code from) through the memory stub's helper,
+                // A TLB invalidation, or an IC IVAU of another page than the
+                // block's own, through the memory stub's helper,
                 // which does what the dispatcher would; the block then goes
                 // on to the next instruction (a System op still ends the
                 // block). The helper leaves for the dispatcher otherwise.
@@ -2809,7 +2809,7 @@ impl Block {
             _ if !read => None,
             r if r == sr::CURRENT_EL && el1 => Some(1 << 2),
             r if r == sr::DCZID_EL0 => Some(crate::backend::DCZID_EL0),
-            r if r == sr::CTR_EL0 => Some(crate::backend::CTR_EL0),
+            r if r == sr::CTR_EL0 => Some(crate::backend::ctr_el0()),
             r if r == sr::MIDR_EL1 && el1 => Some(crate::backend::MIDR_EL1),
             r if r == sr::MPIDR_EL1 && el1 => {
                 self.per_cpu = true;
@@ -3199,6 +3199,13 @@ pub(crate) fn fast_exceptions() -> bool {
 pub(crate) fn fast_tlbi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CRATE_JIT_FAST_TLBI").map_or(true, |v| v != "0"))
+}
+
+/// IC IVAU at EL0, and at any level of a page with code, handled without
+/// leaving translated code (`CRATE_JIT_FAST_IC=0`: by the dispatcher).
+pub(crate) fn fast_ic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_FAST_IC").map_or(true, |v| v != "0"))
 }
 
 /// TLBI (SYS with op1 0, CRn 8) at EL1.
