@@ -421,14 +421,14 @@ impl SharedCode {
         let pmode = key.mode | (ctx.fast as u32) << 8 | pcache::SHARED;
         let mut placed = None;
         if let Some(store) = &kept {
-            if let Some(blob) = store.lookup(pmode, pc, words, &inner.cache.layout()) {
+            if let Some(blob) = store.lookup(pmode, pc, words, MAX_BLOCK, &inner.cache.layout()) {
                 match pcache::Entry::parse(blob.words()) {
                     Some(e) => match inner.cache.install_persisted(key, &e, ctx.guard_slots) {
                         Ok(entry) => {
                             if store.verify {
                                 inner
                                     .cache
-                                    .verify_persisted(entry, &e, ctx, words, MAX_BLOCK);
+                                    .verify_persisted(entry, &e, ctx, words, e.guest.len());
                             }
                             if verify_templates() {
                                 inner.guest.insert(key, e.guest.to_vec());
@@ -838,10 +838,21 @@ impl Templates {
 
     /// The template for `key` at `pc` if it was translated from `words` (a
     /// prefix of them) for the same stub layout, counting the use.
-    fn take(&self, k: TemplateKey, words: &[u32], layout: &[u64; 22]) -> Option<Arc<Template>> {
+    /// The template for `k` if it still fits, of at most `limit` guest
+    /// words (one longer stays, for the CPUs that can use it).
+    fn take(
+        &self,
+        k: TemplateKey,
+        words: &[u32],
+        limit: usize,
+        layout: &[u64; 22],
+    ) -> Option<Arc<Template>> {
         let mut store = self.store.lock().unwrap();
         let (t, uses) = store.get_mut(&k)?;
         let guest = t.guest();
+        if guest.len() > limit {
+            return None;
+        }
         let fits = guest.len() <= words.len()
             && same_words(guest, &words[..guest.len()])
             && t.layout == *layout;
@@ -1172,7 +1183,11 @@ impl CodeCache {
     /// full region the cache is emptied first (which the caller sees as a new
     /// epoch).
     pub fn translate(&mut self, key: BlockKey, pc: u64, words: &[u32], ctx: Ctx) -> u64 {
-        let limit = if ctx.debug { 1 } else { MAX_BLOCK };
+        let limit = if ctx.debug {
+            1
+        } else {
+            self.call_limit(key, words)
+        };
         // Kernel code: the block every CPU runs, if it may be shared.
         if let Some(code) = &self.scode {
             let seen_gen = match self.read_gen.take() {
@@ -1193,7 +1208,7 @@ impl CodeCache {
         let shared = if ctx.debug { None } else { self.shared.clone() };
         let tkey = Templates::key(key, pc, ctx.fast);
         if let Some(templates) = &shared {
-            if let Some(t) = templates.take(tkey, words, &self.layout()) {
+            if let Some(t) = templates.take(tkey, words, limit, &self.layout()) {
                 templates.hits.fetch_add(1, Ordering::Relaxed);
                 self.shared_hits += 1;
                 let entry = self.install_template(key, &t).unwrap_or_else(|_| {
@@ -1202,7 +1217,9 @@ impl CodeCache {
                         .expect("a block in an empty cache")
                 });
                 if verify_templates() {
-                    self.verify(entry, &t, ctx, pc, words, limit);
+                    // Its own length: another CPU may have stopped it at a
+                    // call this one has not translated (`call_limit`).
+                    self.verify(entry, &t, ctx, pc, words, t.guest().len());
                 }
                 return entry;
             }
@@ -1259,6 +1276,46 @@ impl CodeCache {
         })
     }
 
+    /// How many of `words` the EL0 block for `key` may cover: up to a call
+    /// (BL, BLR) that is translated already, in a live block of the same
+    /// kind. The new block goes on to that one (an unguarded chain in the
+    /// page) instead of having a copy of the call.
+    ///
+    /// The jump cache has one entry for the address a call returns to, but
+    /// each copy of the call is a host BL that pushes the address after
+    /// itself on the CPU's return stack: every return to any copy but the
+    /// one the entry names was mispredicted (measured: 16% of python's
+    /// returns). Which copy of a block runs is never more than a matter of
+    /// speed: each is correct on its own.
+    ///
+    /// Not at a call right after a call: the first one's return point would
+    /// be no entry (see `Block::emit_call`), and so mispredicted too.
+    fn call_limit(&self, key: BlockKey, words: &[u32]) -> usize {
+        if key.mode & 7 != 0 || !self.fast || !translate::call_once() {
+            return MAX_BLOCK;
+        }
+        let mut after_call = true;
+        for (i, &w) in words.iter().enumerate().take(MAX_BLOCK) {
+            let call = w >> 26 == 0b100101 || w & 0xffff_fc1f == 0xd63f_0000;
+            if call && !after_call {
+                let k = BlockKey {
+                    pa: key.pa + 4 * i as u64,
+                    mode: key.mode,
+                };
+                if self.blocks.contains_key(&k) {
+                    return i;
+                }
+            }
+            // B, BR and RET, which end every block.
+            if w >> 26 == 0b000101 || w & 0xff9f_fc1f == 0xd61f_0000 && !call {
+                break;
+            }
+            // The first word is the block's own start, never a stop.
+            after_call = call;
+        }
+        MAX_BLOCK
+    }
+
     /// Places the block for `key` from `store` if it has it, for the words
     /// at `pc`; None to translate it.
     #[allow(clippy::too_many_arguments)]
@@ -1272,7 +1329,7 @@ impl CodeCache {
         ctx: Ctx,
         limit: usize,
     ) -> Option<u64> {
-        let blob = store.lookup(mode, pc, words, &self.layout())?;
+        let blob = store.lookup(mode, pc, words, limit, &self.layout())?;
         let Some(e) = pcache::Entry::parse(blob.words()) else {
             store.refuse();
             return None;
@@ -1295,7 +1352,8 @@ impl CodeCache {
             }
         };
         if store.verify {
-            self.verify_persisted(entry, &e, ctx, words, limit);
+            // Its own length: it may have been stopped at a call.
+            self.verify_persisted(entry, &e, ctx, words, e.guest.len());
         }
         Some(entry)
     }
@@ -1582,7 +1640,8 @@ impl CodeCache {
         for s in &block.fm_sites {
             let (to_cold, to) = asm.label_pos(s.slow);
             for w in (s.start..s.end).step_by(4) {
-                self.fm_sites.insert(at(s.cold, w), (at(to_cold, to), key.pa));
+                self.fm_sites
+                    .insert(at(s.cold, w), (at(to_cold, to), key.pa));
                 if keep.is_some() {
                     fm.push((s.cold, at(s.cold, w), to_cold, at(to_cold, to)));
                 }
@@ -2010,7 +2069,8 @@ impl CodeCache {
     }
 
     /// Profiling aid (`CRATE_JIT_DUMP=path`): writes the used part of the
-    /// region to `path.cpuN`, after a header line with its executable address.
+    /// region to `path.cpuN`, after a header line with its executable address,
+    /// and the live blocks to `path.cpuN.blocks`.
     pub fn dump_to(&self, path: &str) {
         let len = self.capacity;
         // SAFETY: the region is mapped readable for its whole length.
@@ -2018,6 +2078,18 @@ impl CodeCache {
         let mut out = format!("{:#x} {}\n", self.region.exec_base() as u64, len).into_bytes();
         out.extend_from_slice(bytes);
         let _ = std::fs::write(path, out);
+        // And the live blocks: entry offset, guest physical address, mode.
+        let mut map: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|(k, &o)| (o, k.pa, k.mode))
+            .collect();
+        map.sort_unstable();
+        let map: String = map
+            .iter()
+            .map(|(o, pa, m)| format!("{o:#x} {pa:#x} {m}\n"))
+            .collect();
+        let _ = std::fs::write(format!("{path}.blocks"), map);
     }
 
     /// Bytes of the region taken: all of it below the cursor, and the
@@ -2079,16 +2151,49 @@ mod tests {
         };
         // ldr x0, [x1] ; ldr x2, [x3, #8] ; b +8 (a chain within the page) ;
         // (skipped) ; br x4
-        let words = [0xf940_0020, 0xf940_0462, 0x1400_0002, 0xd503_201f, 0xd61f_0080];
+        let words = [
+            0xf940_0020,
+            0xf940_0462,
+            0x1400_0002,
+            0xd503_201f,
+            0xd61f_0080,
+        ];
         let (c0, c1) = (ctx(false), ctx(true));
-        let tlb = cache.translate(BlockKey { pa: 0x4000_0000, mode: 0 }, 0x1000, &words, c0);
-        let fm = cache.translate(BlockKey { pa: 0x4000_0000, mode: 8 }, 0x1000, &words, c1);
-        let tlb2 = cache.translate(BlockKey { pa: 0x4000_0010, mode: 0 }, 0x1010, &words[4..], c0);
+        let tlb = cache.translate(
+            BlockKey {
+                pa: 0x4000_0000,
+                mode: 0,
+            },
+            0x1000,
+            &words,
+            c0,
+        );
+        let fm = cache.translate(
+            BlockKey {
+                pa: 0x4000_0000,
+                mode: 8,
+            },
+            0x1000,
+            &words,
+            c1,
+        );
+        let tlb2 = cache.translate(
+            BlockKey {
+                pa: 0x4000_0010,
+                mode: 0,
+            },
+            0x1010,
+            &words[4..],
+            c0,
+        );
         assert!(!cache.is_fm_code(tlb) && !cache.is_fm_code(tlb + 8));
         assert!(cache.is_fm_code(fm) && cache.is_fm_code(fm + 8));
         assert!(!cache.is_fm_code(tlb2));
         // Its slow paths (cold code) too.
-        let slow = cache.fm_slow_site(cache.fm_sites.keys().copied().min().unwrap()).unwrap().0;
+        let slow = cache
+            .fm_slow_site(cache.fm_sites.keys().copied().min().unwrap())
+            .unwrap()
+            .0;
         assert!(cache.is_fm_code(slow));
         cache.reset();
         assert!(!cache.is_fm_code(fm));

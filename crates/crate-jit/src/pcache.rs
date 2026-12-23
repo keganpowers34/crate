@@ -791,7 +791,15 @@ impl PCache {
 
     /// The kept block for `mode` at `pc`, whose words to the end of the page
     /// are `words`, for a cache whose stubs are laid out as `layout`.
-    pub fn lookup(&self, mode: u32, pc: u64, words: &[u32], layout: &Layout) -> Option<Blob<'_>> {
+    /// At most `limit` guest words of it (`CodeCache::call_limit`).
+    pub fn lookup(
+        &self,
+        mode: u32,
+        pc: u64,
+        words: &[u32],
+        limit: usize,
+        layout: &Layout,
+    ) -> Option<Blob<'_>> {
         let hash = key_hash(mode, pc, words);
         let mut stale = false;
         if let Some(f) = self
@@ -806,12 +814,13 @@ impl PCache {
                 }
                 let w = f.entry(off, len);
                 match Entry::parse_parts(w) {
-                    Some(e) if e.fits(mode, pc, words) => {
+                    Some(e) if e.guest.len() <= limit && e.fits(mode, pc, words) => {
                         f.used[first + i].store(1, Ordering::Relaxed);
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         return Some(Blob::File(w));
                     }
-                    Some(_) => stale = true,
+                    // Longer than asked for, or of other words.
+                    Some(e) => stale |= e.guest.len() <= limit,
                     None => {
                         self.bad.fetch_add(1, Ordering::Relaxed);
                     }
@@ -822,7 +831,11 @@ impl PCache {
         if let Some(list) = new.by_hash.get(&hash) {
             for &i in list {
                 let w = new.entry(i as usize);
-                if Entry::parse_parts(w).is_some_and(|e| e.fits(mode, pc, words)) {
+                let e = Entry::parse_parts(w);
+                if e.as_ref().is_some_and(|e| e.guest.len() > limit) {
+                    continue;
+                }
+                if e.is_some_and(|e| e.fits(mode, pc, words)) {
                     self.new_hits.fetch_add(1, Ordering::Relaxed);
                     return Some(Blob::New(w.to_vec()));
                 }
@@ -1182,7 +1195,7 @@ mod tests {
         }
         let again = PCache::open(&path, Some(&key)).unwrap();
         assert!(
-            again.lookup(1, pc, &guest, &layout).is_some(),
+            again.lookup(1, pc, &guest, 512, &layout).is_some(),
             "missing live checkpoint"
         );
         assert!(!partial.exists(), "abandoned partial file not reclaimed");
@@ -1202,7 +1215,11 @@ mod tests {
         assert_eq!(store.new.lock().unwrap().chunks.len(), pinned.len() + 1);
         assert_eq!(store.save().unwrap().0, 2);
         let final_store = PCache::open(&path, Some(&key)).unwrap();
-        assert!(final_store.lookup(1, pc + 4, &guest, &layout).is_some());
+        assert!(
+            final_store
+                .lookup(1, pc + 4, &guest, 512, &layout)
+                .is_some()
+        );
         std::fs::remove_file(path.with_extension("lock")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
@@ -1216,7 +1233,7 @@ mod tests {
         let layout = [3u64; LAYOUT_LEN];
         let pc = 0xffff_8000_1234_5100;
         let store = PCache::open(&path, Some(&key)).unwrap();
-        assert!(store.lookup(1, pc, &guest, &layout).is_none());
+        assert!(store.lookup(1, pc, &guest, 512, &layout).is_none());
         store.record(&Made {
             mode: 1,
             pc,
@@ -1235,7 +1252,7 @@ mod tests {
             layout,
         });
         // In the same run, from another page at another address.
-        let blob = store.lookup(1, 0x4000_0100, &guest, &layout).unwrap();
+        let blob = store.lookup(1, 0x4000_0100, &guest, 512, &layout).unwrap();
         let e = Entry::parse(blob.words()).unwrap();
         assert_eq!(e.fm_sites().collect::<Vec<_>>(), vec![(false, 4, true, 0)]);
         assert_eq!(store.new_hits.load(Ordering::Relaxed), 1);
@@ -1248,7 +1265,7 @@ mod tests {
             "{:?}",
             again.refused.lock().unwrap()
         );
-        let b = again.lookup(1, pc, &guest, &layout).expect("kept");
+        let b = again.lookup(1, pc, &guest, 512, &layout).expect("kept");
         let e = Entry::parse(b.words()).unwrap();
         assert_eq!(e.code, &code[..]);
         assert_eq!(e.relocs().collect::<Vec<_>>(), relocs);
@@ -1257,13 +1274,17 @@ mod tests {
         // words and the hashed ones count); other words in it: not.
         let mut other = guest.clone();
         other[12] ^= 1;
-        assert!(again.lookup(1, pc, &other, &layout).is_some());
+        assert!(again.lookup(1, pc, &other, 512, &layout).is_some());
         other[3] ^= 1;
-        assert!(again.lookup(1, pc, &other, &layout).is_none());
+        assert!(again.lookup(1, pc, &other, 512, &layout).is_none());
         // Another mode, page offset, layout: not.
-        assert!(again.lookup(0, pc, &guest, &layout).is_none());
-        assert!(again.lookup(1, pc + 4, &guest, &layout).is_none());
-        assert!(again.lookup(1, pc, &guest, &[4u64; LAYOUT_LEN]).is_none());
+        assert!(again.lookup(0, pc, &guest, 512, &layout).is_none());
+        assert!(again.lookup(1, pc + 4, &guest, 512, &layout).is_none());
+        assert!(
+            again
+                .lookup(1, pc, &guest, 512, &[4u64; LAYOUT_LEN])
+                .is_none()
+        );
 
         // Another key, or any byte changed: the file is not used.
         let bg = PCache::open_in_background(&path, Some(&key)).unwrap();
@@ -1342,7 +1363,9 @@ mod tests {
             layout: [0; LAYOUT_LEN],
         };
         store.record(&m);
-        let blob = store.lookup(0, 0x1000, &guest, &[0; LAYOUT_LEN]).unwrap();
+        let blob = store
+            .lookup(0, 0x1000, &guest, 512, &[0; LAYOUT_LEN])
+            .unwrap();
         let good = blob.words().to_vec();
         assert!(Entry::parse(&good).is_some());
         // Every single-word change of the header or the relocations either

@@ -1246,7 +1246,11 @@ impl Cpu {
         use crate::fastmem::Redirect;
         let (mut mapped, mut why) = (false, Redirect::MapFailed);
         if va.is_none() {
-            why = if fm.has_window() { Redirect::Outside } else { Redirect::Dead };
+            why = if fm.has_window() {
+                Redirect::Outside
+            } else {
+                Redirect::Dead
+            };
         } else if repeat {
             why = Redirect::Repeat;
         } else if debug {
