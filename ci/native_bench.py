@@ -12,7 +12,7 @@ not passed to crate-run) splits TAG into three columns: TAG (no cache path: off)
 empty cache file: the first run with the cache on) and TAG~warm (the cache file made by one untimed
 seeding run of the same workload just before, as when the program ran in the previous session).
 `--env TAG=PCACHE_SEED=boot` seeds TAG~warm with that workload instead (e.g. only the boot cached)."""
-import argparse, hashlib, json, os, re, shutil, statistics, subprocess, tempfile, time
+import argparse, hashlib, json, os, random, re, shutil, statistics, subprocess, tempfile, time
 
 A = os.environ.get("ASSETS", "assets")
 # L1I refills, front-end and back-end stall cycles, and mispredicted branches of an Arm PMUv3 core.
@@ -100,31 +100,50 @@ def med(xs):
 
 
 def per_repeat(rows, tags):
-    """(wl2 - wl1) of each counter: medians, the range from pairing the i-th runs, and the change against the first tag."""
+    """Per repeat of each workload run at two sizes (gz1 and gz8: (gz8 - gz1) / 7): medians of each size subtracted,
+    with a bootstrap 95% interval of the change in cycles against the first tag."""
+    sizes = {}
+    for r in rows:
+        m = re.fullmatch(r"([a-z]+)(\d+)", r["wl"])
+        if m:
+            sizes.setdefault(m[1], set()).add(int(m[2]))
     out = []
-    for base in sorted({r["wl"][:-1] for r in rows if r["wl"][-1:] == "2"}):
-        reps = 4 if base == "sha" else 1
-        out += ["", f"#### {base} per repeat (wl2 - wl1)", "",
-                "| tag | cycles M (range) | vs first | insns M | IPC | cpu ms | guest s | L1I refill M | br-miss M | stall fe/be M |",
+    rnd = random.Random(1)
+    for base, ks in sorted(sizes.items()):
+        if len(ks) < 2:
+            continue
+        lo, hi = min(ks), max(ks)
+        reps = (5 if hi == 2 else hi) - 1 if base == "sha" else hi - lo
+        out += ["", f"#### {base} per repeat ({base}{hi} - {base}{lo}) / {reps}", "",
+                "| tag | cycles M | change (95%) | insns M | IPC | cpu ms | guest s | L1I refill M | br-miss M | stall fe/be M |",
                 "|---|---|---|---|---|---|---|---|---|---|"]
         first = None
         for tag in tags:
-            by = {k: {r["i"]: r for r in rows if r["tag"] == tag and r["wl"] == base + k and r["ok"]} for k in "12"}
-            ids = sorted(set(by["1"]) & set(by["2"]))
-            if not ids:
+            def vals(k, f):
+                return [f(r) or 0 for r in rows if r["tag"] == tag and r["wl"] == f"{base}{k}" and r["ok"]]
+            def per(f):
+                a, b = vals(lo, f), vals(hi, f)
+                return (statistics.median(b) - statistics.median(a)) / reps if a and b else 0
+            def e(key, sc=1e6):
+                return per(lambda r: r.get(key, 0) / sc)
+            a, b = vals(lo, lambda r: r.get("cycles", 0)), vals(hi, lambda r: r.get("cycles", 0))
+            if not a or not b:
                 out.append(f"| {tag} | FAILED |")
                 continue
-            def d(f):
-                v = [((f(by["2"][i]) or 0) - (f(by["1"][i]) or 0)) / reps for i in ids]
-                return statistics.median(v), min(v), max(v)
-            def e(k, sc=1e6):
-                return d(lambda r: r.get(k, 0) / sc)
-            cy, ins = e("cycles"), e("insns")
-            first = first or cy
-            g = d(lambda r: sum(r["gsecs"].values()))
-            out.append(f"| {tag} | {cy[0]:.0f} ({cy[1]:.0f}-{cy[2]:.0f}) | {100 * (cy[0] / first[0] - 1) if first[0] else 0:+.1f}% "
-                       f"| {ins[0]:.0f} ({ins[1]:.0f}-{ins[2]:.0f}) | {ins[0] / cy[0] if cy[0] else 0:.2f} | {e('cpu_ms', 1)[0]:.0f} ({e('cpu_ms', 1)[1]:.0f}-{e('cpu_ms', 1)[2]:.0f}) "
-                       f"| {g[0]:.2f} ({g[1]:.2f}-{g[2]:.2f}) | {e('l1i_refill')[0]:.1f} | {e('br_mis')[0]:.2f} | {e('stall_fe')[0]:.0f}/{e('stall_be')[0]:.0f} |")
+            change = "base"
+            if first is None:
+                first = (a, b)
+            else:
+                d = []
+                for _ in range(4000):
+                    q = [statistics.median(rnd.choices(x, k=len(x))) for x in (*first, a, b)]
+                    d.append(100 * ((q[3] - q[2]) / (q[1] - q[0]) - 1))
+                d.sort()
+                m0 = statistics.median(first[1]) - statistics.median(first[0])
+                change = f"{100 * ((statistics.median(b) - statistics.median(a)) / m0 - 1):+.1f}% ({d[100]:+.1f}..{d[3899]:+.1f})"
+            cy = e("cycles")
+            out.append(f"| {tag} | {cy:.0f} | {change} | {e('insns'):.0f} | {e('insns') / cy if cy else 0:.2f} | {e('cpu_ms', 1):.1f} "
+                       f"| {per(lambda r: sum(r['gsecs'].values())):.3f} | {e('l1i_refill'):.1f} | {e('br_mis'):.2f} | {e('stall_fe'):.0f}/{e('stall_be'):.0f} |")
     return out
 
 

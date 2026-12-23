@@ -8,7 +8,7 @@ on:
         description: "comma-separated branches/commits to compare (first = baseline)"
         default: "kegan8"
       suite:
-        description: "boot | mp | pcache | exc | custom"
+        description: "boot | mp | mpl | pcache | exc | custom"
         default: "mp"
       initrd:
         description: "custom suite: initrd file (bench-initrd.cpio, mp-initrd.cpio, exc-initrd.cpio, pcache-initrd.cpio)"
@@ -94,7 +94,12 @@ jobs:
           for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
           sha256sum -c SHA256SUMS
           for f in *.zst; do zstd -q -d --rm "$f"; done
-          if [ "${{ inputs.native }}" = true ]; then mkdir root && (cd root && sudo cpio -idm --quiet < ../mp-initrd.cpio); sudo mkdir -p root/tmp root/proc root/dev; sudo mount -t tmpfs tmpfs root/tmp; sudo mount -t proc proc root/proc; ls root; fi
+          # The mp tree with longer runs (gz8, py8, sha8 = 32 passes), so that the compute outweighs the boot.
+          mkdir root && (cd root && sudo cpio -idm --quiet < ../mp-initrd.cpio
+            sed 's/-lt 1 /-lt 8 /' mp/gz1.sh | sudo tee mp/gz8.sh > /dev/null; sed 's/pycpu.py 1/pycpu.py 8/' mp/py1.sh | sudo tee mp/py8.sh > /dev/null
+            sed 's/-lt 1 /-lt 8 /' mp/sha1.sh | sudo tee mp/sha8.sh > /dev/null; tail -n 5 mp/gz8.sh mp/py8.sh mp/sha8.sh
+            sudo find . | sudo cpio -o -H newc --quiet > ../mpl-initrd.cpio); ls -la *.cpio
+          if [ "${{ inputs.native }}" = true ]; then sudo mkdir -p root/tmp root/proc root/dev; sudo mount -t tmpfs tmpfs root/tmp; sudo mount -t proc proc root/proc; ls root; fi
           if [ -n "${{ inputs.shmem_thp }}" ]; then echo "${{ inputs.shmem_thp }}" | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled; fi
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
@@ -110,6 +115,7 @@ jobs:
           case "${{ inputs.suite }}" in
             boot)   python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd bench-initrd.cpio --wl boot --out r-boot.json ;;
             mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 $NAT --out r-mp.json ;;
+            mpl)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mpl-initrd.cpio --wl boot --wl gz1 --wl gz8 --wl py1 --wl py8 --wl sha1 --wl sha8 $NAT --out r-mpl.json ;;
             pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
             exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
             custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
