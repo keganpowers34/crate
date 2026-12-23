@@ -20,7 +20,7 @@ def native(root, wl):
         cmd = ["/usr/bin/jitstress"] + k[1:]
     else:
         return None
-    r = subprocess.run(["sudo", "chroot", root, "/usr/bin/env", "HOME=/root", "PATH=/usr/bin:/bin"] + cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+    r = subprocess.run(["sudo", "chroot", root, "/bin/env", "HOME=/root", "PATH=/usr/bin:/bin"] + cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
     out = r.stdout.decode()
     import hashlib
     body = "".join(l + "\n" for l in (out + r.stderr.decode()).splitlines() if not l.startswith("T "))
@@ -60,7 +60,7 @@ def crate(path, initrd, wl, cpus, mem, env):
     res["hash"] = {x[0]: x[1] for x in b}
     res["gsec"] = {x[0]: round(float(x[3]) - float(x[2]), 3) for x in b}
     res["jt"] = [l.strip() for l in re.findall(r"^JT (.*)$", out, re.M)]
-    res["fail"] = re.findall(r"^R.*FAIL.*|^RC .*", out, re.M)
+    res["fail"] = re.findall(r"^R.*FAIL.*|^RC .*|^DM .*", out, re.M)
     ch, sysr, cn = {}, {}, {}
     for l in err.splitlines():
         m = re.search(r"Churn \{(.*?)\}", l)

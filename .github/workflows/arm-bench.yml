@@ -90,7 +90,10 @@ jobs:
           grep -h -E " (fm16k2-vmlinuz|$I.zst)$" GJIT17-SHA256SUMS SHA256SUMS | sort -u > S && cat S && sha256sum -c S
           mv fm16k2-vmlinuz vmlinuz
           zstd -q -d --rm "$I.zst"
-          mkdir root && (cd root && sudo cpio -idm --quiet < "../$I") && sudo mount -t proc proc root/proc && sudo mount --bind /dev root/dev && ls root
+          # The guest's init, workloads and probes of this branch over the asset's (later archives win).
+          (cd ../ci/ci/gjit && find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0) > ov.cpio
+          case "$I" in gjit17*) cat ov.cpio >> "$I" ;; esac
+          mkdir root && (cd root && sudo cpio -idmu --quiet < "../$I" && sudo cpio -idmu --quiet < ../ov.cpio) && sudo mount -t proc proc root/proc && sudo mount --bind /dev root/dev && ls root
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
         run: |
