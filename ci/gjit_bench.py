@@ -85,7 +85,7 @@ def crate(path, initrd, wl, cpus, mem, env):
             for k, v in re.findall(r"(\S+)=(\d+)", s[1]):
                 sysr[k] = sysr.get(k, 0) + int(v)
     res.update(churn=ch, counters=cn, sysregs=dict(sorted(sysr.items(), key=lambda x: -x[1])[:10]),
-               fm=[l[:900] for l in err.splitlines() if "fastmem" in l][:12], idle=not fm_active(err))
+               fm=[l[:700] for l in err.splitlines() if "CPU's totals" in l or "fault_ms" in l][:8], idle=not fm_active(err))
     res["ok"] = rc == 0 and "BENCH-END" in out and not res["fail"]
     res["check"] = [l for l in err.splitlines() if "fm-check" in l][:12]
     if rc is None:
@@ -140,7 +140,7 @@ def main():
                 if i == 0:
                     print("  churn", r["churn"], "sys", r["sysregs"], flush=True)
                     print("  counters", {k: v for k, v in r["counters"].items() if v}, flush=True)
-                    for l in r["fm"][:6]:
+                    for l in r["fm"][:8]:
                         print("  fm|", l, flush=True)
     json.dump(rows, open(a.out, "w"))
     tags = (["native"] if a.root else []) + list(bins)
