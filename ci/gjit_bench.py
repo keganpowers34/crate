@@ -87,6 +87,7 @@ def crate(path, initrd, wl, cpus, mem, env):
     res.update(churn=ch, counters=cn, sysregs=dict(sorted(sysr.items(), key=lambda x: -x[1])[:10]),
                fm=[l[:900] for l in err.splitlines() if "fastmem" in l][:12], idle=not fm_active(err))
     res["ok"] = rc == 0 and "BENCH-END" in out and not res["fail"]
+    res["check"] = [l for l in err.splitlines() if "fm-check" in l][:12]
     if rc is None:
         res["fail"].append("HANG")
         res["fail"] += [l for l in err.splitlines() if "crate-dump" in l]
@@ -134,7 +135,7 @@ def main():
                 r.update(tag=tag, wl=wl, i=i)
                 rows.append(r)
                 print(json.dumps({k: r.get(k) for k in ("tag", "wl", "ok", "wall", "task-clock", "jt", "gsec", "tail") if r.get(k)}), flush=True)
-                for l in r["fail"]:
+                for l in r["fail"] + r["check"]:
                     print("  !", l.strip()[:900], flush=True)
                 if i == 0:
                     print("  churn", r["churn"], "sys", r["sysregs"], flush=True)
