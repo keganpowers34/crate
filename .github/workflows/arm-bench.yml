@@ -8,7 +8,7 @@ on:
         description: "comma-separated branches/commits to compare (first = baseline)"
         default: "kegan8"
       suite:
-        description: "boot | mp | pcache | exc | custom"
+        description: "gjit | custom"
         default: "mp"
       initrd:
         description: "custom suite: initrd file (bench-initrd.cpio, mp-initrd.cpio, exc-initrd.cpio, pcache-initrd.cpio)"
@@ -28,6 +28,9 @@ on:
       tests:
         description: "also run the test suite on each ref (true/false)"
         default: "false"
+      prof:
+        description: "gjit suite: perf-profile this workload on each ref too"
+        default: ""
 
 jobs:
   build:
@@ -46,7 +49,9 @@ jobs:
           mkdir -p slirpstub && cc -O2 -fPIC -c ci/ci/slirp_stub.c -o slirpstub/s.o && ar rcs slirpstub/libslirp.a slirpstub/s.o
           export SLIRP_LIB_DIR=$PWD/slirpstub
           mkdir -p bins
-          IFS=, read -ra R <<< "${{ inputs.refs }}"
+          # REF@VARIANT shares REF's binary (a guest cmdline variant): build each base ref once.
+          IFS=, read -ra R0 <<< "${{ inputs.refs }}"
+          R=(); for r in "${R0[@]}"; do b="${r%%@*}"; [[ " ${R[*]} " == *" $b "* ]] || R+=("$b"); done
           for ref in "${R[@]}"; do
             rm -rf src && git clone -q https://github.com/${{ github.repository }} src && git -C src checkout -q "$ref"
             echo "$ref = $(git -C src rev-parse --short HEAD) $(git -C src log -1 --format=%s | cut -c1-80)" | tee -a bins/REFS.txt
@@ -75,30 +80,44 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq zstd linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd
           sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          sudo sysctl -w kernel.kptr_restrict=0 || true
           chmod +x bins/crate-run-*
           mkdir assets && cd assets
           base=https://github.com/${{ github.repository }}/releases/download/bench-assets
-          curl -sSfLO $base/vmlinuz -O $base/SHA256SUMS
-          for f in bench-initrd mp-initrd exc-initrd pcache-initrd; do curl -sSfLO $base/$f.cpio.zst; done
-          sha256sum -c SHA256SUMS
-          for f in *.zst; do zstd -q -d --rm "$f"; done
+          curl -sSfLO $base/fm16k2-vmlinuz -O $base/GJIT17-SHA256SUMS -O $base/SHA256SUMS
+          I="${{ inputs.initrd }}"
+          curl -sSfLO $base/$I.zst
+          grep -h -E " (fm16k2-vmlinuz|$I.zst)$" GJIT17-SHA256SUMS SHA256SUMS | sort -u > S && cat S && sha256sum -c S
+          mv fm16k2-vmlinuz vmlinuz
+          zstd -q -d --rm "$I.zst"
+          mkdir root && (cd root && sudo cpio -idm --quiet < "../$I") && sudo mount -t proc proc root/proc && sudo mount --bind /dev root/dev && ls root
           nproc; lscpu | grep -i -E "model name|vendor"
       - name: bench
         run: |
           cat bins/REFS.txt | tee -a $GITHUB_STEP_SUMMARY
           B=""; IFS=, read -ra R <<< "${{ inputs.refs }}"
-          for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
+          for ref in "${R[@]}"; do b="${ref%%@*}"; B="$B --bin $ref=bins/crate-run-${b//\//_}"; done
           E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
-          N=${{ inputs.n }}; C=${{ inputs.cpus }}
+          W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
           export ASSETS=assets
           case "${{ inputs.suite }}" in
-            boot)   python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd bench-initrd.cpio --wl boot --out r-boot.json ;;
-            mp)     python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd mp-initrd.cpio --wl boot --wl gz1 --wl gz2 --wl py1 --wl py2 --wl sha1 --wl sha2 --out r-mp.json ;;
-            pcache) python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd pcache-initrd.cpio --wl boot --wl pystart1 --wl pystart2 --wl pyimp1 --wl pyimp2 --wl sql1 --out r-pcache.json ;;
-            exc)    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd exc-initrd.cpio --wl boot --wl fork200 --wl exec100 --wl pipe1000 --out r-exc.json ;;
-            custom) W=""; IFS=, read -ra WL <<< "${{ inputs.workloads }}"; for w in "${WL[@]}"; do W="$W --wl $w"; done
-                    python3 ci/ci/native_bench.py $B $E -n $N --cpus $C --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
+            gjit) python3 ci/ci/gjit_bench.py $B $E -n ${{ inputs.n }} --cpus ${{ inputs.cpus }} --initrd "assets/${{ inputs.initrd }}" --root assets/root $W --out r-gjit.json ;;
+            custom) # as main's custom suite, with fastmem on for every ref
+                    for ref in "${R[@]}"; do E="$E --env $ref=CRATE_JIT_FASTMEM=1 --env $ref=CRATE_JIT_FASTMEM_HOST_PAGE=16384"; done
+                    python3 ci/ci/native_bench.py $B $E -n ${{ inputs.n }} --cpus ${{ inputs.cpus }} --initrd ${{ inputs.initrd }} $W --out r-custom.json ;;
           esac
+      - name: profile
+        if: inputs.prof != ''
+        run: |
+          IFS=, read -ra R <<< "${{ inputs.refs }}"
+          for ref in "${R[@]}"; do
+            b="${ref%%@*}"
+            unset X; X=(CRATE_JIT_SINGLE_MAP=1 CRATE_JIT_FASTMEM=1 CRATE_JIT_FASTMEM_HOST_PAGE=16384)
+            for e in ${{ inputs.env }}; do [ "${e%%=*}" = "$ref" ] && X+=("${e#*=}"); done
+            env "${X[@]}" perf record -q -F 15000 -o p.data bins/crate-run-${b//\//_} --backend jit --kernel assets/vmlinuz --initrd "assets/${{ inputs.initrd }}" --cmdline "console=ttyAMA0 rdinit=/init quiet wl=${{ inputs.prof }}" --cpus ${{ inputs.cpus }} --memory 1536 < /dev/null > out.txt 2>&1 || true
+            echo "=== profile $ref ${{ inputs.prof }}"; grep -a "BENCH\|^JT" out.txt | head
+            perf report -i p.data --stdio --no-children --sort sym --percent-limit 0.4 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results, path: "r-*.json" }

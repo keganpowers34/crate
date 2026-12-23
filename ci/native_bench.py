@@ -11,7 +11,13 @@ Persistent translation cache (kegan-pcache): `--env TAG=PCACHE_WARM=1` (a direct
 not passed to crate-run) splits TAG into three columns: TAG (no cache path: off), TAG~first (a fresh,
 empty cache file: the first run with the cache on) and TAG~warm (the cache file made by one untimed
 seeding run of the same workload just before, as when the program ran in the previous session).
-`--env TAG=PCACHE_SEED=boot` seeds TAG~warm with that workload instead (e.g. only the boot cached)."""
+`--env TAG=PCACHE_SEED=boot` seeds TAG~warm with that workload instead (e.g. only the boot cached).
+
+Guest kernel cmdline variants: a tag `REF@NAME` runs REF's binary with the extra kernel arguments of
+`--variant NAME=ARGS` (or the CMDLINE_VARIANTS env, `NAME=ARGS;NAME2=ARGS2`) appended to the cmdline, so
+one binary is benchmarked under several cmdlines (e.g. `--bin k8=.. --bin k8@mitoff=.. --variant
+mitoff=mitigations=off`). `--dump REGEX` (or DUMP env) prints the console lines of each tag's first run
+that match REGEX (e.g. a variant with loglevel=7 and --dump 'KPTI|Spectre|mitigat')."""
 import argparse, json, os, re, shutil, statistics, subprocess, tempfile, time
 
 A = os.environ.get("ASSETS", "assets")
@@ -24,18 +30,35 @@ def perf_ok():
     return r.returncode == 0 and "not supported" not in r.stderr and "<not counted>" not in r.stderr
 
 
-def run_one(binpath, initrd, wl, cpus, mem, env, use_perf):
+def run_one(binpath, initrd, wl, cpus, mem, env, use_perf, extra="", dump=None):
+    cmdline = f"console=ttyAMA0 rdinit=/init quiet wl={wl}" + (f" {extra}" if extra else "")
     argv = [binpath, "--backend", "jit", "--kernel", f"{A}/vmlinuz", "--initrd", f"{A}/{initrd}",
-            "--cmdline", f"console=ttyAMA0 rdinit=/init quiet wl={wl}", "--cpus", str(cpus), "--memory", str(mem)]
+            "--cmdline", cmdline, "--cpus", str(cpus), "--memory", str(mem)]
     pfile = "perf.tmp"
     if use_perf:
         argv = ["perf", "stat", "-x,", "-o", pfile, "-e", "instructions:u,cycles:u,task-clock"] + argv
     e = dict(os.environ, **env)
     t = time.time()
-    r = subprocess.run(argv, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
+    p = subprocess.Popen(argv, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    try:
+        so, se = p.communicate(timeout=float(os.environ.get("RUN_TIMEOUT", "600")))
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, 9)  # perf and crate-run both
+        so, se = p.communicate()
+        out = (so or b"").decode("utf-8", "replace")
+        if os.path.exists(pfile):
+            os.unlink(pfile)
+        return {"wall": round(time.time() - t, 3), "rc": None, "ok": False, "hashes": {}, "gsecs": {},
+                "up_start": None, "cmdline": cmdline, "tail": "TIMEOUT " + out[-600:]}
+    r = subprocess.CompletedProcess(argv, p.returncode, so, se)
     wall = time.time() - t
     out = r.stdout.decode("utf-8", "replace")
-    res = {"wall": round(wall, 3), "rc": r.returncode}
+    res = {"wall": round(wall, 3), "rc": r.returncode, "cmdline": cmdline}
+    if dump:
+        for line in (out + "\n" + r.stderr.decode("utf-8", "replace")).splitlines():
+            if re.search(dump, line, re.I):
+                print(f"  console| {line.strip()}", flush=True)
     if use_perf and os.path.exists(pfile):
         for line in open(pfile):
             f = line.strip().split(",")
@@ -71,6 +94,8 @@ def main():
     ap.add_argument("--mem", type=int, default=1024)
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--out", default="results.json")
+    ap.add_argument("--variant", action="append", default=[])
+    ap.add_argument("--dump", default=os.environ.get("DUMP", ""))
     a = ap.parse_args()
     bins = dict(b.split("=", 1) for b in a.bin)
     envs = {t: {} for t in bins}
@@ -88,6 +113,19 @@ def main():
                 bins[t] = bins[tag]
                 envs[t] = dict(envs[tag])
                 pmode[t] = (v, seed)
+    variants = {}
+    for v in [x for x in os.environ.get("CMDLINE_VARIANTS", "").split(";") if x.strip()] + a.variant:
+        name, args = v.strip().split("=", 1)
+        variants[name] = args.strip()
+    extras = {}
+    for tag in bins:
+        if "@" in tag.split("~")[0]:
+            name = tag.split("~")[0].split("@", 1)[1]
+            if name not in variants:
+                raise SystemExit(f"no cmdline variant {name!r} for {tag} (have {sorted(variants)})")
+            extras[tag] = variants[name]
+    for t, x in extras.items():
+        print(f"cmdline variant {t}: {x}", flush=True)
     use_perf = perf_ok()
     print(f"perf counters: {'yes' if use_perf else 'NO (wall/cpu time only)'}", flush=True)
     rows = []
@@ -101,8 +139,11 @@ def main():
                     env["CRATE_JIT_PCACHE_PATH"] = f"{work}/cache.bin"
                     v, seed = pmode[tag]
                     if v == "warm":
-                        run_one(path, a.initrd, seed or wl, a.cpus, a.mem, env, False)
-                r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf)
+                        run_one(path, a.initrd, seed or wl, a.cpus, a.mem, env, False, extras.get(tag, ""))
+                dump = a.dump if (a.dump and i == 0) else None
+                if dump:
+                    print(f"--- {tag} {wl} console matching {dump!r}", flush=True)
+                r = run_one(path, a.initrd, wl, a.cpus, a.mem, env, use_perf, extras.get(tag, ""), dump)
                 if work:
                     p = f"{work}/cache.bin"
                     r["cache_bytes"] = os.path.getsize(p) if os.path.exists(p) else 0
