@@ -1037,6 +1037,7 @@ impl Cpu {
                     self.counters.translate_us += t.elapsed().as_micros() as u64;
                 }
                 self.forget_emptied_cache(cache);
+                self.follow_displaced(cache, pc, key);
                 e
             }
         };
@@ -1061,6 +1062,27 @@ impl Cpu {
             self.jc_remember(el_i, pc, entry, size_shift, global);
         }
         (entry, true)
+    }
+
+    /// After translating the EL0 block for `key` at guest `pc`: where it
+    /// replaced the entry of another address in its page (a call's return
+    /// point), the running address space's jump-cache entry for it, if any,
+    /// goes to the new one. The address and what a TLBI must know of it stay
+    /// the same.
+    fn follow_displaced(&mut self, cache: &mut CodeCache, pc: u64, key: BlockKey) {
+        for pa in cache.take_displaced() {
+            if key.mode & 7 != 0 || pa >> 12 != key.pa >> 12 {
+                continue;
+            }
+            let tag = pc.wrapping_add(pa.wrapping_sub(key.pa)) ^ self.state.el0_key();
+            let i = JcEntry::index_el(0, tag);
+            if self.state.jc[0].entries[i].tag != tag {
+                continue;
+            }
+            if let Some(host) = cache.lookup(&BlockKey { pa, mode: key.mode }) {
+                self.state.jc[0].entries[i].host = host;
+            }
+        }
     }
 
     /// Puts the block at host `entry` for guest `pc` (fetched through a

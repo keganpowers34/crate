@@ -174,6 +174,9 @@ pub struct CodeCache {
     pub shared_views: u64,
     /// Translations kept from earlier runs, and for later ones (`pcache`).
     pcache: Option<Arc<PCache>>,
+    /// The guest physical addresses whose live block the last blocks placed
+    /// replaced (`take_displaced`).
+    displaced: Vec<u64>,
 }
 
 /// The code all of a machine's CPUs run: kernel (EL1) blocks, translated
@@ -975,6 +978,7 @@ impl CodeCache {
             shared_views: 0,
             own_chains,
             pcache: None,
+            displaced: Vec::new(),
             fm_sites: FastMap::default(),
             fm_code: Default::default(),
         };
@@ -1738,9 +1742,19 @@ impl CodeCache {
         for (k, at) in std::iter::once((key, 0)).chain(entries) {
             if self.blocks.insert(k, off + at).is_none() {
                 keys.push(k);
+            } else if k.mode & 7 == 0 && translate::call_once() {
+                self.displaced.push(k.pa);
             }
             self.entry_pages.insert(off + at, key.pa >> 12);
         }
+    }
+
+    /// The guest physical addresses of the EL0 entries replaced since the
+    /// last call: the jump cache may still lead to the blocks before them,
+    /// which are as correct, but returns to them are mispredicted (see
+    /// `call_limit`).
+    pub fn take_displaced(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.displaced)
     }
 
     /// Finds room for a block of at most `hot` bytes of code that runs and
