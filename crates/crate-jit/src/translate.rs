@@ -391,6 +391,15 @@ fn jit_stats() -> bool {
     *ON.get_or_init(|| std::env::var_os("CRATE_JIT_STATS").is_some())
 }
 
+/// Whether EL0 code has each guest call translated once
+/// (`CodeCache::call_limit`), so that the return point the jump cache finds is
+/// the one after the host BL that ran, which the CPU's return stack predicts
+/// (`CRATE_JIT_CALL_ONCE=0`: no).
+pub fn call_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRATE_JIT_CALL_ONCE").map_or(true, |v| v != "0"))
+}
+
 /// Whether a group of accesses may span the conditional branches a block goes
 /// on past (`CRATE_JIT_GROUP_PAST=0`: no).
 fn group_past_branches() -> bool {
@@ -631,7 +640,8 @@ pub struct Block {
     /// The guest PC the block starts at.
     pub start: u64,
     /// Further entries: where each call in the block returns to, with the
-    /// guest PC of the instruction there (see `emit_call`).
+    /// guest PC of the instruction there (see `emit_call`), and the calls
+    /// themselves (see `call_entry`).
     pub entries: Vec<(u64, Label)>,
     /// The calls' tails, emitted after the block's code: the label each
     /// call's BL goes to, the link value, the call's PC, and the target
@@ -2533,7 +2543,15 @@ impl Block {
         let link = pc.wrapping_add(4);
         if target.is_some() {
             self.sync();
+            self.call_entry(pc);
         } else {
+            // A target in X15..X17 is in its host register by now, not only
+            // in its slot, as an entry would have it.
+            self.need(rn, true, false);
+            self.sync();
+            if !(15..=17).contains(&rn) {
+                self.call_entry(pc);
+            }
             // Before the BL, which overwrites X30 (BLR X30).
             self.target_into_jump_reg(rn);
         }
@@ -2545,6 +2563,24 @@ impl Block {
         // ends with otherwise (a branch to the block for the link value) must
         // not be that block itself.
         self.returns_to = Some(link);
+    }
+
+    /// Makes the call at `pc`, about to be emitted with every register in
+    /// place as at a block's start, an entry: the block for its PC, which
+    /// other blocks that come to the call go on to instead of translating it
+    /// again (`call_once`, `CodeCache::call_limit`).
+    fn call_entry(&mut self, pc: u64) {
+        if self.ctx.el != 0 || !call_once() || pc == self.start {
+            return;
+        }
+        debug_assert!(self.pinned == 0 && !self.asm.is_cold() && !self.copying);
+        if self.entries.last().is_some_and(|e| e.0 == pc) {
+            // The return point of the call before it.
+            return;
+        }
+        let entry = self.asm.label();
+        self.asm.bind(entry);
+        self.entries.push((pc, entry));
     }
 
     /// The calls' tails: the link value in X30, then the jump to the target.
