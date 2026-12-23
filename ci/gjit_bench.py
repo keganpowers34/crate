@@ -16,11 +16,13 @@ def native(root, wl):
         cmd = ["/usr/bin/jitprobe", k[1], k[2]]
     elif k[0] == "js":
         cmd = ["/usr/bin/" + k[1], "/jsb.js", k[2].replace("+", ","), str(int(k[3]) / 100)]
+    elif k[0] == "sg":
+        return None
     elif k[0] == "st":
         cmd = ["/usr/bin/jitstress"] + k[1:]
     else:
         return None
-    r = subprocess.run(["sudo", "chroot", root, "/bin/env", "HOME=/root", "PATH=/usr/bin:/bin"] + cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+    r = subprocess.run(["sudo", "chroot", root, "/bin/env", "HOME=/root", "PATH=/usr/bin:/bin"] + cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     out = r.stdout.decode()
     import hashlib
     body = "".join(l + "\n" for l in (out + r.stderr.decode()).splitlines() if not l.startswith("T "))
@@ -42,13 +44,20 @@ def crate(path, initrd, wl, cpus, mem, env):
     e.update(env)
     p = tempfile.mktemp()
     t = time.time()
+    P = subprocess.Popen(["perf", "stat", "-x,", "-o", p, "-e", "instructions:u,task-clock,task-clock:u"] + argv, env=e,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        r = subprocess.run(["perf", "stat", "-x,", "-o", p, "-e", "instructions:u,task-clock,task-clock:u"] + argv, env=e,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
-        out, err, rc = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), r.returncode
-    except subprocess.TimeoutExpired as x:
-        subprocess.run(["pkill", "crate-run"])
-        out, err, rc = (x.stdout or b"").decode("utf-8", "replace"), "TIMEOUT", None
+        o, x = P.communicate(timeout=float(os.environ.get("RUN_TIMEOUT", "60")))
+        rc = P.returncode
+    except subprocess.TimeoutExpired:
+        # A hang: where every CPU is (SIGUSR1 twice), then gone.
+        kids = subprocess.run(["pgrep", "-P", str(P.pid)], capture_output=True, text=True).stdout.split()
+        for sig in ("-USR1", "-USR1", "-KILL"):
+            subprocess.run(["kill", sig] + kids)
+            time.sleep(2)
+        o, x = P.communicate()
+        rc = None
+    out, err = o.decode("utf-8", "replace"), x.decode("utf-8", "replace")
     res = {"wall": round(time.time() - t, 2), "rc": rc}
     if os.path.exists(p):
         for l in open(p):
@@ -60,7 +69,7 @@ def crate(path, initrd, wl, cpus, mem, env):
     res["hash"] = {x[0]: x[1] for x in b}
     res["gsec"] = {x[0]: round(float(x[3]) - float(x[2]), 3) for x in b}
     res["jt"] = [l.strip() for l in re.findall(r"^JT (.*)$", out, re.M)]
-    res["fail"] = re.findall(r"^R.*FAIL.*|^RC .*|^DM .*", out, re.M)
+    res["fail"] = re.findall(r"^R.*FAIL.*|^RC .*|^SEGV .*", out, re.M)
     ch, sysr, cn = {}, {}, {}
     for l in err.splitlines():
         m = re.search(r"Churn \{(.*?)\}", l)
@@ -78,8 +87,11 @@ def crate(path, initrd, wl, cpus, mem, env):
     res.update(churn=ch, counters=cn, sysregs=dict(sorted(sysr.items(), key=lambda x: -x[1])[:10]),
                fm=[l[:900] for l in err.splitlines() if "fastmem" in l][:12], idle=not fm_active(err))
     res["ok"] = rc == 0 and "BENCH-END" in out and not res["fail"]
+    if rc is None:
+        res["fail"].append("HANG")
+        res["fail"] += [l for l in err.splitlines() if "crate-dump" in l]
     if not res["ok"]:
-        res["tail"] = out[-800:] + err[-800:]
+        res["tail"] = out[-300:]
     return res
 
 
@@ -104,8 +116,8 @@ def main():
     rows = []
     for i in range(a.n):
         for wl in a.wl:
-            if a.root and wl != "boot":
-                r = native(a.root, wl)
+            r = native(a.root, wl) if a.root and wl != "boot" else None
+            if r:
                 r.update(tag="native", wl=wl, i=i)
                 rows.append(r)
                 print(json.dumps({k: r.get(k) for k in ("tag", "wl", "ok", "jt", "tail")}), flush=True)
@@ -121,7 +133,9 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 r.update(tag=tag, wl=wl, i=i)
                 rows.append(r)
-                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "ok", "wall", "task-clock", "jt", "gsec", "fail", "tail") if r.get(k)}), flush=True)
+                print(json.dumps({k: r.get(k) for k in ("tag", "wl", "ok", "wall", "task-clock", "jt", "gsec", "tail") if r.get(k)}), flush=True)
+                for l in r["fail"]:
+                    print("  !", l.strip()[:900], flush=True)
                 if i == 0:
                     print("  churn", r["churn"], "sys", r["sysregs"], flush=True)
                     print("  counters", {k: v for k, v in r["counters"].items() if v}, flush=True)

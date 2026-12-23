@@ -3,6 +3,7 @@
 #   boot                 nothing
 #   jp-MODE-N            jitprobe MODE N
 #   js-ENGINE-PHASE-S    jsb.js PHASE at scale S/100 with node, js140 or gjs (+ in PHASE = comma)
+#   sg-ENGINE-PHASE-S    as js, under segvtrace
 #   st-N                 jitstress N (patch vs execute)
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/root
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mount -t tmpfs tmp /tmp; mkdir -p /dev/shm; mount -t tmpfs shm /dev/shm
@@ -18,7 +19,7 @@ run() {
   echo "BENCH $n hash=$(grep -v '^T ' /tmp/out | sha256sum | cut -c1-16) t0=$t0 t1=$t1"
   [ $rc = 0 ] || { echo "RC $n $rc"; tail -5 /tmp/out; dmesg | grep -v 'Modules linked' | tail -${DM:-14} | sed 's/^/DM /'; }
   sed -n "s/^T /JT $n /p" /tmp/out
-  grep '^R.*FAIL' /tmp/out
+  grep '^R.*FAIL\|^SEGV' /tmp/out
 }
 for w in $(echo "$WL" | tr , ' '); do
   IFS=- read -r k a b c <<X
@@ -28,6 +29,7 @@ X
     boot) ;;
     jp) run $w jitprobe $a $b ;;
     js) run $w $a /jsb.js $(echo $b | tr + ,) $(echo $c | sed 's/^\(.*\)$/00\1/; s/\(..\)$/.\1/') ;;
+    sg) run $w segvtrace $a /jsb.js $(echo $b | tr + ,) $(echo $c | sed 's/^\(.*\)$/00\1/; s/\(..\)$/.\1/') ;;
     st) run $w jitstress $a ${b:-} ;;
   esac
 done
