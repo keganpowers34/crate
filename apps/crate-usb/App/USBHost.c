@@ -26,9 +26,10 @@ struct device {
     io_connect_t connection;
     uint8_t *maps[BUFFERS];
     pthread_mutex_t lock;
-    /* These are only used on the queue, or guarded by the host's lock. */
-    uint64_t entry;
+    /* Changed with both locks held, read with either. */
     uint32_t number;
+    /* Guarded by the host's lock, but for `entry`, which only the queue uses. */
+    uint64_t entry;
     bool attached;
     char text[TEXT];
 };
@@ -219,7 +220,9 @@ static void event(void *context, uint32_t event, uint32_t value) {
     } else {
         struct device *d = find(h, value);
         if (d) {
+            pthread_mutex_lock(&h->lock);
             d->attached = event == CRATE_USBIP_ATTACHED;
+            pthread_mutex_unlock(&h->lock);
         }
         note(h, event == CRATE_USBIP_ATTACHED ? "Linux has device %u" : "Linux let go of device %u", value);
     }
@@ -345,7 +348,9 @@ static void add(usb_host *h, io_service_t service) {
     pthread_mutex_lock(&h->lock);
     int n = crate_usbip_server_add(h->server, speeds[speed].usbip, dev, dev_length, conf, conf_length, NULL);
     if (n > 0) {
+        pthread_mutex_lock(&d->lock);
         d->number = (uint32_t)n;
+        pthread_mutex_unlock(&d->lock);
         d->used = true;
     }
     pthread_mutex_unlock(&h->lock);
@@ -365,10 +370,12 @@ static void take_away(usb_host *h, struct device *d) {
     note(h, "device %u unplugged", d->number);
     /* The server forgets its transfers, and starts no new ones. */
     crate_usbip_server_remove(h->server, d->number);
+    pthread_mutex_lock(&h->lock);
     pthread_mutex_lock(&d->lock);
+    d->number = 0;
+    pthread_mutex_unlock(&h->lock);
     io_connect_t c = d->connection;
     d->connection = IO_OBJECT_NULL;
-    d->number = 0;
     for (uint32_t i = 0; i < BUFFERS; i++) {
         if (d->maps[i]) {
             IOConnectUnmapMemory64(c, i, mach_task_self(), (mach_vm_address_t)(uintptr_t)d->maps[i]);

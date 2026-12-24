@@ -122,10 +122,19 @@ impl Job {
         }
     }
 
+    /// Data comes from the device.
+    fn reads(&self) -> bool {
+        match &self.request {
+            Request::Write { .. } => false,
+            Request::Control { setup, .. } => setup[0] & 0x80 != 0,
+            _ => true,
+        }
+    }
+
     fn finish(self, status: Status) {
-        match self.request {
-            Request::Write { .. } => self.done.wrote(status, self.written),
-            _ => self.done.read(status, self.got),
+        match self.reads() {
+            false => self.done.wrote(status, self.written),
+            true => self.done.read(status, self.got),
         }
     }
 }
@@ -133,6 +142,7 @@ impl Job {
 fn piece_length(request: &Request) -> usize {
     match request {
         Request::Write { data, .. } => data.len(),
+        Request::Control { data, length, .. } => data.len().max(*length),
         other => other.read_length(),
     }
 }
@@ -215,7 +225,7 @@ impl<P: Pipe> Shared<P> {
         let Some(at) = state.started.iter().position(|s| s.slot == slot) else { return };
         // Not swap_remove: what goes back to the queue does so in its order.
         let Started { mut job, length, cancelled, aborted, .. } = state.started.remove(at);
-        let reads = matches!(job.request, Request::Read { .. } | Request::Control { .. });
+        let reads = job.reads();
         let mut overflow = false;
         if reads {
             overflow = data.len() > length;

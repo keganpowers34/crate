@@ -157,6 +157,8 @@ fn lists_and_imports_once() {
     assert_eq!(import(&server, "9-9").err(), Some(1));
     let r = c.control([0x80, 6, 0, 1, 0, 0, 18, 0], &[]);
     assert_eq!((r.status, r.data.len(), r.data[1]), (0, 18, 1));
+    let r = c.control([0x21, 0x20, 0, 0, 0, 0, 7, 0], &[0; 7]);
+    assert_eq!((r.status, r.actual), (0, 7));
     drop(c);
     reimport(&server, "1-1");
 }
