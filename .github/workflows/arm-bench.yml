@@ -28,6 +28,18 @@ on:
       tests:
         description: "also run the test suite on each ref (true/false)"
         default: "false"
+      shards:
+        description: "soak18: JSON list of shard seeds, one runner each"
+        default: "[1]"
+      minutes:
+        description: "soak18: minutes of sessions per shard"
+        default: "20"
+      mix:
+        description: "soak18: flavour:weight,.. (ci/soak18/soak.py)"
+        default: "ipad:6,std:5,region:2,balloon:2,stop:2,pkill:2"
+      first:
+        description: "soak18: flavours to run first, in this order"
+        default: ""
 
 jobs:
   build:
@@ -62,8 +74,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: bins, path: bins }
 
+  soak:
+    needs: build
+    if: ${{ inputs.suite == 'soak18' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - uses: actions/download-artifact@v4
+        with: { name: bins, path: bins }
+      - name: deps + assets
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd kmod xz-utils gdb e2fsprogs linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq zstd kmod xz-utils gdb
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.yama.ptrace_scope=0 || true
+          chmod +x bins/crate-run-*
+          mkdir assets && cd assets && base=https://github.com/${{ github.repository }}/releases/download/bench-assets
+          for f in fm16k2-vmlinuz fm16k2-modules.tar.zst ubuntu-lean-initrd.raw.zst; do curl -sSfLO --retry 4 $base/$f; done && zstd -q -d ubuntu-lean-initrd.raw.zst
+          cd .. ; bash ci/ci/soak18/prep.sh $PWD/assets
+          nproc; lscpu | grep -i -E "model name|vendor"; free -g; df -h .; cat /proc/sys/vm/max_map_count; uname -r
+      - name: soak
+        run: |
+          cat bins/REFS.txt | tee -a $GITHUB_STEP_SUMMARY
+          B=""; IFS=, read -ra R <<< "${{ inputs.refs }}"
+          for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
+          E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
+          ASSETS=assets python3 -u ci/ci/soak18/soak.py $B $E --minutes ${{ inputs.minutes }} --seed ${{ matrix.shard }} --mix "${{ inputs.mix }}" --first "${{ inputs.first }}" --out soak-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "soak-${{ matrix.shard }}", path: soak-out }
+
   bench:
     needs: build
+    if: ${{ inputs.suite != 'soak18' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
     steps:
