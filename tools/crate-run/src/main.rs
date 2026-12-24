@@ -60,6 +60,9 @@ usage: crate-run --kernel IMAGE [options]
                            PATH ends in .dts)
   --jit-cache PATH         keep translations in PATH from one run to the next
                            (jit; key in PATH.key; CRATE_JIT_PCACHE=0 turns it off)
+  --code-mib N             all CPUs' translated code in one region of N MiB,
+                           cut into equal parts, as an app on iOS runs them
+                           (jit; default: a region of its own for each CPU)
   --log LEVEL              error, warn, info (default) or debug
 
 The serial console (ttyAMA0) is this terminal. Ctrl-A x quits.";
@@ -83,6 +86,7 @@ struct Args {
     log: Level,
     raw: bool,
     jit_cache: Option<PathBuf>,
+    code_mib: Option<usize>,
     backend: Backend,
     balloon: bool,
     /// (MiB, seconds after start)
@@ -172,6 +176,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
         log: Level::Info,
         raw: false,
         jit_cache: None,
+        code_mib: None,
         balloon: false,
         balloon_targets: Vec::new(),
         balloon_stats: None,
@@ -228,6 +233,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
             }
             "--raw" => args.raw = true,
             "--jit-cache" => args.jit_cache = Some(value()?.into()),
+            "--code-mib" => {
+                args.code_mib = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--code-mib needs a number of MiB")?,
+                )
+            }
             "--backend" => {
                 args.backend = match value()?.as_str() {
                     "hvf" => Backend::Hvf,
@@ -527,7 +539,10 @@ fn run(args: Args) -> Result<StopReason> {
             return Err(Error::Unsupported("hvf is macOS only".into()));
         }
         Backend::Jit => {
-            let jit = crate_jit::backend::Jit::new();
+            let mut jit = crate_jit::backend::Jit::new();
+            if let Some(mib) = args.code_mib {
+                jit = jit.in_region(crate_host::jit::JitRegion::shared(mib << 20)?);
+            }
             Box::new(match &args.jit_cache {
                 Some(p) => jit.with_translation_cache(p, None),
                 None => jit,
