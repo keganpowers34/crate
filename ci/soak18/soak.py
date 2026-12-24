@@ -312,6 +312,9 @@ def session(i, tag, path, env, fl, rnd, extra=""):
     rec["fm"] = [l[-700:] for l in etext.splitlines() if "fastmem: a CPU's" in l][:8]
     rec["stats"] = [l[:1500] for l in etext.splitlines() if l.startswith("crate: cpu") and "last pc" not in l]
     rec["cache"] = [l[:300] for l in etext.splitlines() if "pcache" in l or "checkpoint" in l][-6:]
+    # (work.py's flush deletes the runs before the last one when it starts, so only the last two runs' files must be there)
+    keep = sorted({k.split("-")[0] for k in syncs})[-2:]
+    syncs = {k: v for k, v in syncs.items() if k.split("-")[0] in keep}
     rec["disk"] = fsck("disk.img", bool(rec["killed"]), syncs) if (rec["killed"] or i % 4 == 0 or bad) else {}
     d = rec["disk"]
     if d.get("sync_bad") or d.get("fsck_odd") or d.get("fsck_after") or (not rec["killed"] and d.get("fsck")):
