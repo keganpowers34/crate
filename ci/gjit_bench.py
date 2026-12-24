@@ -6,7 +6,10 @@ same initrd (tag `native`).
 
   gjit_bench.py --bin TAG=PATH .. [--env TAG=VAR=VAL ..] --initrd F --root DIR --wl W .. -n N --cpus C --out F
 A tag's env PCACHE=first|warm gives crate-run a persistent cache file (fresh, or seeded by one run)."""
+import sys
 import argparse, json, os, re, shutil, statistics, subprocess, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import timeline
 A = os.environ.get("ASSETS", "assets")
 
 
@@ -16,7 +19,7 @@ def native(root, wl):
         cmd = ["/usr/bin/jitprobe", k[1], k[2]]
     elif k[0] == "js":
         cmd = ["/usr/bin/" + k[1], "/jsb.js", k[2].replace("+", ","), str(int(k[3]) / 100)]
-    elif k[0] == "sg":
+    elif k[0] in ("sg", "tl"):
         return None
     elif k[0] == "st":
         cmd = ["/usr/bin/jitstress"] + k[1:]
@@ -43,6 +46,9 @@ def crate(path, initrd, wl, cpus, mem, env):
     e = dict(os.environ, CRATE_JIT_SINGLE_MAP="1", CRATE_JIT_FASTMEM="1", CRATE_JIT_FASTMEM_HOST_PAGE="16384", CRATE_JIT_STATS="1")
     e.update(env)
     p = tempfile.mktemp()
+    tl = tempfile.mkdtemp() if wl.startswith("tl-") else None
+    if tl:
+        e["CRATE_JIT_TIMELINE"] = tl + "/t"
     t = time.time()
     P = subprocess.Popen(["perf", "stat", "-x,", "-o", p, "-e", "instructions:u,task-clock,task-clock:u"] + argv, env=e,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -68,7 +74,15 @@ def crate(path, initrd, wl, cpus, mem, env):
     b = re.findall(r"BENCH (\S+) hash=(\S+) t0=(\S+) t1=(\S+)", out)
     res["hash"] = {x[0]: x[1] for x in b}
     res["gsec"] = {x[0]: round(float(x[3]) - float(x[2]), 3) for x in b}
-    res["jt"] = [l.strip() for l in re.findall(r"^JT (.*)$", out, re.M)]
+    if tl:
+        try:
+            an = timeline.analyse(out, tl + "/t")
+            res["tl"] = an
+            res["tl_report"] = timeline.report(an) if an else "no frames"
+        except Exception as x:
+            res["tl_report"] = f"timeline: {x!r}"
+        shutil.rmtree(tl, ignore_errors=True)
+    res["jt"] = [l.strip() for l in re.findall(r"^JT (.*)$", out, re.M) if l.split()[1:2] not in (["ft"], ["gc"])]
     res["fail"] = re.findall(r"^R.*FAIL.*|^RC .*|^SEGV .*", out, re.M)
     ch, sysr, cn = {}, {}, {}
     for l in err.splitlines():
@@ -137,6 +151,8 @@ def main():
                 print(json.dumps({k: r.get(k) for k in ("tag", "wl", "ok", "wall", "task-clock", "jt", "gsec", "tail") if r.get(k)}), flush=True)
                 for l in r["fail"] + r["check"]:
                     print("  !", l.strip()[:900], flush=True)
+                if r.get("tl_report"):
+                    print(f"== timeline {tag} {wl} run {i}\n" + r["tl_report"], flush=True)
                 if i == 0:
                     print("  churn", r["churn"], "sys", r["sysregs"], flush=True)
                     print("  counters", {k: v for k, v in r["counters"].items() if v}, flush=True)
@@ -154,13 +170,13 @@ def main():
             for r in R[t]:
                 for l in r["jt"]:
                     f = l.split()
-                    if (f[0], f[1]) not in keys:
+                    if len(f) > 2 and re.fullmatch(r"[\d.]+", f[2]) and (f[0], f[1]) not in keys:
                         keys.append((f[0], f[1]))
         def cell(v, d=1):
             return f"{med(v):.{d}f} ({min(v):.{d}f}-{max(v):.{d}f})" if v else "-"
         for k in keys:
             vals = {t: [l.split() for r in R[t] for l in r["jt"] if tuple(l.split()[:2]) == k] for t in tags}
-            L.append(f"| {k[0]} | {k[1]} | " + " | ".join(cell([float(f[2]) for f in vals[t]]) for t in tags) + " |")
+            L.append(f"| {k[0]} | {k[1]} | " + " | ".join(cell([float(f[2]) for f in vals[t] if re.fullmatch(r"[\d.]+", f[2])]) for t in tags) + " |")
             if k[1] == "frames":
                 for j, nm in ((4, "p50"), (6, "p95"), (8, "p99"), (10, "max")):
                     L.append(f"| | {nm} | " + " | ".join(cell([float(f[j]) for f in vals[t]], 2) for t in tags) + " |")

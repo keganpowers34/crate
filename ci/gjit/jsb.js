@@ -15,6 +15,13 @@ else if (typeof dateNow === 'function') now = dateNow;
 else now = function () { return imports.gi.GLib.get_monotonic_time() / 1000; };
 var phases = (args[0] || 'load,steady,frames').split(',');
 var scale = +(args[1] || 1);
+// "times": also each frame's start and length and node's collections, on CLOCK_MONOTONIC (us, for ci/timeline.py).
+var times = args[2] === 'times' && isNode, gcs = [];
+if (times) {
+  var PH = require('perf_hooks');
+  new PH.PerformanceObserver(function (l) { l.getEntries().forEach(function (e) { gcs.push(e); }); }).observe({ entryTypes: ['gc'] });
+}
+function mono() { return Number(process.hrtime.bigint()) / 1000; }
 
 var seed = 12345;
 function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; }
@@ -102,9 +109,10 @@ for (var pi = 0; pi < phases.length; pi++) {
     out('R steady ' + w);
     out('T steady ' + (t1 - t0).toFixed(2));
   } else if (ph === 'frames') {
-    var fr = [], z = 0, kept = [];
+    var fr = [], z = 0, kept = [], ft = [];
     z = work(40);
     for (var f = 0; f < 300 * scale; f++) {
+      if (times) ft.push(mono());
       t0 = now();
       z = (z * 31 + work(1)) | 0;
       for (var g = 0; g < 2; g++) {
@@ -114,6 +122,13 @@ for (var pi = 0; pi < phases.length; pi++) {
       }
       for (g = Math.max(0, kept.length - 40); g < kept.length; g++) z = (z + kept[g](f, 20)) | 0;
       fr.push(now() - t0);
+    }
+    if (times) {
+      out('T ft ' + ft.map(function (t, i) { return t.toFixed(0) + ',' + (fr[i] * 1000).toFixed(0); }).join(' '));
+      var off = mono() - now() * 1000;
+      setTimeout(function () {
+        out('T gc ' + gcs.map(function (e) { return (e.startTime * 1000 + off).toFixed(0) + ',' + (e.duration * 1000).toFixed(0) + ',' + e.detail.kind; }).join(' '));
+      }, 20);
     }
     var tot = fr.reduce(function (a, b) { return a + b; }, 0);
     fr.sort(function (a, b) { return a - b; });

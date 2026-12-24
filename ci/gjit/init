@@ -29,6 +29,7 @@ X
     boot) ;;
     jp) run $w jitprobe $a $b ;;
     js) run $w $a /jsb.js $(echo $b | tr + ,) $(echo $c | sed 's/^\(.*\)$/00\1/; s/\(..\)$/.\1/') ;;
+    tl) clk; run $w $a /jsb.js $(echo $b | tr + ,) $(echo $c | sed 's/^\(.*\)$/00\1/; s/\(..\)$/.\1/') times ;;
     sg) run $w segvtrace $a /jsb.js $(echo $b | tr + ,) $(echo $c | sed 's/^\(.*\)$/00\1/; s/\(..\)$/.\1/') ;;
     st) run $w jitstress $a ${b:-} ;;
   esac
