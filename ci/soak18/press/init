@@ -1,0 +1,14 @@
+#!/bin/sh
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/root
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mount -t tmpfs tmp /tmp
+exec </dev/console >/dev/console 2>&1
+arg() { sed -n "s/.*$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+echo "PRESS-START up=$(cut -d' ' -f1 /proc/uptime) thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+[ -n "$(arg thp)" ] && echo $(arg thp) > /sys/kernel/mm/transparent_hugepage/enabled
+P=""; i=0
+while [ $i -lt $(arg procs) ]; do python3 /press.py $(arg mib) $(arg secs) $i & P="$P $!"; i=$((i+1)); done
+wait $P
+grep -E 'balloon|compact_success|thp_split_pmd|thp_fault_alloc|pgmigrate_success|thp_collapse_alloc |oom_kill' /proc/vmstat | tr '\n' ' '; echo
+echo "PRESS-END up=$(cut -d' ' -f1 /proc/uptime)"
+OFF=power; OFF=${OFF}off
+$OFF -f

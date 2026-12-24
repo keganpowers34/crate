@@ -76,7 +76,7 @@ jobs:
 
   soak:
     needs: build
-    if: ${{ inputs.suite == 'soak18' }}
+    if: ${{ inputs.suite == 'soak18' || inputs.suite == 'press18' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     strategy:
@@ -95,7 +95,7 @@ jobs:
           chmod +x bins/crate-run-*
           mkdir assets && cd assets && base=https://github.com/${{ github.repository }}/releases/download/bench-assets
           for f in fm16k2-vmlinuz fm16k2-modules.tar.zst ubuntu-lean-initrd.raw.zst; do curl -sSfLO --retry 4 $base/$f; done && zstd -q -d ubuntu-lean-initrd.raw.zst
-          cd .. ; bash ci/ci/soak18/prep.sh $PWD/assets
+          if [ "${{ inputs.suite }}" = press18 ]; then curl -sSfLO --retry 4 $base/bench-initrd.cpio.zst; zstd -q -d bench-initrd.cpio.zst; cd ..; else cd ..; bash ci/ci/soak18/prep.sh $PWD/assets; fi
           nproc; lscpu | grep -i -E "model name|vendor"; free -g; df -h .; cat /proc/sys/vm/max_map_count; uname -r
       - name: soak
         run: |
@@ -103,6 +103,9 @@ jobs:
           B=""; IFS=, read -ra R <<< "${{ inputs.refs }}"
           for ref in "${R[@]}"; do B="$B --bin $ref=bins/crate-run-${ref//\//_}"; done
           E=""; for e in ${{ inputs.env }}; do E="$E --env $e"; done
+          if [ "${{ inputs.suite }}" = press18 ]; then
+            mkdir -p soak-out; ASSETS=assets python3 -u ci/ci/soak18/press/run.py $B -n ${{ inputs.n }} --only "${{ inputs.mix }}" --seed ${{ matrix.shard }} ${{ inputs.first }} --out soak-out/r-press.json; exit
+          fi
           ASSETS=assets python3 -u ci/ci/soak18/soak.py $B $E --minutes ${{ inputs.minutes }} --seed ${{ matrix.shard }} --mix "${{ inputs.mix }}" --first "${{ inputs.first }}" --out soak-out
       - uses: actions/upload-artifact@v4
         if: always()
@@ -110,7 +113,7 @@ jobs:
 
   bench:
     needs: build
-    if: ${{ inputs.suite != 'soak18' }}
+    if: ${{ inputs.suite != 'soak18' && inputs.suite != 'press18' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
     steps:

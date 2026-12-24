@@ -22,6 +22,7 @@ echo yes | sudo tee $M/home/u/.config/gnome-initial-setup-done >/dev/null
 sudo chroot $M chown -R u:u /home/u
 sudo install -m 755 "$H/probe.sh" $M/usr/local/sbin/soak18-probe
 sudo install -m 755 "$H/work.py" $M/usr/local/lib/soak18-work.py
+sudo install -m 755 "$H/press/press.py" $M/usr/local/lib/soak18-press.py
 sudo tee $M/etc/systemd/system/soak18-probe.service >/dev/null <<'UNIT'
 [Unit]
 Description=soak18 probe

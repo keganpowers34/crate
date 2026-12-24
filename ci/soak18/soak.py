@@ -14,14 +14,18 @@ CMD = "console=ttyAMA0 root=/dev/vda rw quiet init_on_alloc=0 kpti=0 systemd.mas
 FULL = "idle5,apps,work,par,threads1,check,flush,threads2,busy,idle3"
 SHORT = "apps,work,par,threads,flush,check"
 # as the iPad runs it: 16 KiB host pages, one small window a CPU, one code region cut in five, the translation cache
-IPAD = {"CRATE_JIT_FASTMEM_HOST_PAGE": "16384", "CRATE_JIT_FASTMEM_BITS": "34", "CRATE_JIT_FASTMEM_WINDOWS": "1"}
+IPAD = {"CRATE_JIT_FASTMEM_HOST_PAGE": "16384", "CRATE_JIT_FASTMEM_BITS": "33", "CRATE_JIT_FASTMEM_WINDOWS": "1"}
 FLAVOURS = {
     "std": dict(ph=FULL, env={}),
     "ipad": dict(ph=FULL, env=IPAD, cache="ipad.pc", code=320),
     "region": dict(ph=SHORT, env=dict(IPAD, CRATE_JIT_SHARED_MB="5"), code=90),
     "balloon": dict(ph="apps,press900,work,par,press700,threads,flush,check", env=IPAD, mem=3072, balloon=True),
+    "balnofm": dict(ph="apps,press900,work,press700,check", env={"CRATE_JIT_FASTMEM": "0"}, mem=3072, balloon=True),
+    "balstill": dict(ph="apps,press900,work,press700,check", env=IPAD, mem=3072),
     "stop": dict(ph="apps,busy,busy2,busy3", env={}, stop=True),
     "pkill": dict(ph="apps,busy,work", env=dict(IPAD, CRATE_JIT_PCACHE_CHECKPOINT="4"), cache="pk.pc", code=320, pkill=True),
+    # other work on the host taking CPUs from the vCPU threads during a phase (N busy processes)
+    "hogs": dict(ph="apps,threads1,threads2,threads3,threads4,threads5,work1,work2,par1,par2,idle3", env={}, hogs={"threads2": 1, "threads3": 2, "threads4": 4, "work2": 4, "par2": 4}),
     "warm": dict(ph=SHORT, env=dict(IPAD, CRATE_JIT_PCACHE_VERIFY="1"), cache="pk.pc", code=320),
 }
 SEED_MEDIAN = {"boot": 20, "apps": 19, "work": 3.2, "par": 4.2, "threads": 4.5, "check": 12, "flush": 8, "busy": 16, "press": 28, "off": 6}
@@ -154,7 +158,7 @@ def fsck(img, killed, syncs):
         # the journal and orphans are what a kill leaves; anything else is not
         odd = [l for l in o.splitlines() if l.strip() and not re.search(
             r"recovering journal|^e2fsck |^Pass |Clearing orphaned inode|Truncating orphaned|orphan(ed)? (inode|file)|files \(|FILE SYSTEM WAS MODIFIED|"
-            r"Free (blocks|inodes) count wrong|Fix\? yes|^\s*$|has been mounted|Setting free|Superblock last", l)]
+            r"Free (blocks|inodes) count wrong|Fix\? yes|orphan_present is set|Clear\? yes|^\s*$|has been mounted|Setting free|Superblock last", l)]
         r["fsck"], r["fsck_after"] = rc, rc2
         if odd or rc2:
             r["fsck_out"] = o[-3000:] + o2[-1500:]
@@ -174,7 +178,7 @@ def fsck(img, killed, syncs):
 
 def session(i, tag, path, env, fl, rnd, extra=""):
     f = FLAVOURS[fl]
-    e = dict(os.environ, CRATE_JIT_FASTMEM="1", CRATE_JIT_STATS="1", **f["env"], **env)
+    e = {**os.environ, "CRATE_JIT_FASTMEM": "1", "CRATE_JIT_STATS": "1", **f["env"], **env}
     argv = [path, "--backend", "jit", "--kernel", f"{A}/fm16k2-vmlinuz", "--initrd", f"{A}/ubuntu-lean-initrd.raw", "--cmdline", CMD + f["ph"] + extra,
             "--cpus", "4", "--memory", str(f.get("mem", 6144)), "--balloon", "--disk", "disk.img", "--display", "2d", "--modes", "1368x1024,1280x800"]
     if f.get("cache"):
@@ -238,7 +242,7 @@ def session(i, tag, path, env, fl, rnd, extra=""):
                 return
     w = threading.Thread(target=watch, daemon=True)
     w.start()
-    inblob = False
+    inblob, hogs = False, []
     for raw in p.stdout:
         line = raw.decode("utf-8", "replace").rstrip()
         text.append(line)
@@ -253,6 +257,13 @@ def session(i, tag, path, env, fl, rnd, extra=""):
                     rec["phases"][m[1]] = d
                     seen[(tag + fl, kind(m[1]))].append(d["wall"])
                 now.update(name=m[1] if m[2] == "begin" else "after-" + m[1], h=n, dumps=0)
+                if f.get("hogs"):
+                    for x in hogs:
+                        x.kill(); x.wait()
+                    hogs = [subprocess.Popen(["sh", "-c", "while :; do :; done"]) for _ in range(f["hogs"].get(m[1], 0) if m[2] == "begin" else 0)]
+                    if m[2] == "begin" and m[1].startswith("threads"):
+                        pr = f"{out}/perf-s{i}-{tag}-{m[1]}"
+                        subprocess.Popen(f"sleep 0.7; sudo perf record -q -F 499 -p {p.pid} -o {pr}.data -- sleep 2 >/dev/null 2>&1; sudo perf report -i {pr}.data --no-children --sort comm,dso,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 > {pr}.txt; sudo rm -f {pr}.data", shell=True)
                 if m[1] == "busy" and m[2] == "begin":
                     now["busy0"] = n["t"]
                 p.send_signal(signal.SIGUSR1)
@@ -260,7 +271,7 @@ def session(i, tag, path, env, fl, rnd, extra=""):
             syncs[m[1]] = m[2]
         elif m := re.search(r"CHECK (\S+) ([0-9a-f]{64})", line):
             checks[m[1]] = m[2]
-        elif "BADRESULT" in line or "SOAK-TIMEOUT" in line or (BAD.search(line) and "LOGCHECK" not in line):
+        elif "BADRESULT" in line or "BADPAGE" in line or "SOAK-TIMEOUT" in line or (BAD.search(line) and "LOGCHECK" not in line):
             bad.append(line[:400])
         elif m := re.search(r"SOAK desktop=([\d.]+)", line):
             rec["desktop"] = float(m[1])
@@ -269,6 +280,8 @@ def session(i, tag, path, env, fl, rnd, extra=""):
         elif m := re.search(r"LOGCHECK (.*)", line):
             rec["log"] = m[1]
     rc = p.wait()
+    for x in hogs:
+        x.kill(); x.wait()
     if now["name"] == "off":
         rec["phases"]["off"] = {"wall": round(time.time() - now["h"]["t"], 2)}
     done.set()

@@ -28,7 +28,7 @@ ph() { # NAME LIMIT CMD..
   echo "MARK $N begin up=$(up)"; sleep 0.2; "$@" >/tmp/soak18.out 2>&1
   echo "MARK $N end up=$(up)"
   kill $D; pkill -P $D
-  grep -a "^CHECK\|^BADRESULT\|Error\|error" /tmp/soak18.out | head -20 >/dev/ttyAMA0
+  grep -a "^CHECK\|^BADRESULT\|^BADPAGE\|^PRESS\|Error\|error" /tmp/soak18.out | head -20 >/dev/ttyAMA0
 }
 echo 1 >/proc/sys/kernel/sysrq
 t=0
@@ -79,7 +79,7 @@ for x in ${LIST//,/ }; do
     check*) ph $x 45 python3 $W check;;
     flush*) ph $x 45 python3 $W flush /var/soak18 25;;
     busy*) ph $x 60 busy;;
-    press*) ph $x 90 python3 $W press ${x#press} 25;;
+    press*) ph $x 90 python3 /usr/local/lib/soak18-press.py ${x#press} 25 0;;
     syms) echo "BLOB-BEGIN ksyms"; awk '$2 ~ /^[tT]$/ && $4 == "" {print $1, $3}' /proc/kallsyms | gzip -9 | base64 >/dev/ttyAMA0; echo "BLOB-END";;
   esac
 done
