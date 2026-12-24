@@ -15,6 +15,7 @@
 set -eu
 cd "$(dirname "$0")"
 team=${1:?usage: sign.sh TEAMID (developer.apple.com > Membership details)}
+PATH=$HOME/.cargo/bin:$HOME/tools/xcodegen/bin:$PATH; export PATH
 IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build --manifest-path ../../Cargo.toml -p crate-usbip --release --target aarch64-apple-ios
 xcodegen generate --quiet
 xcodebuild -project CrateUSB.xcodeproj -scheme CrateUSB -configuration Release -destination 'generic/platform=iOS' \
