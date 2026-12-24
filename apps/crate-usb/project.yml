@@ -55,7 +55,8 @@ targets:
       - sdk: IOKit.framework
       - target: CrateUSBDriver
         embed: true
-        codeSign: true
+        # The driver is signed by its own target; copying must not change that.
+        codeSign: false
         copy:
           destination: productsDirectory
           subpath: $(SYSTEM_EXTENSIONS_FOLDER_PATH)
