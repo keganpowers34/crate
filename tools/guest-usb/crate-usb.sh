@@ -271,6 +271,7 @@ Nice=5
 WantedBy=multi-user.target
 UNIT
 
+mkdir -p "$(dirname $RULES)"
 cat > $RULES <<'RULES'
 # Devices that crate attached: whoever sits at the screen may use a serial
 # adapter without being in the group dialout, and ModemManager leaves it alone.
