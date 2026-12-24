@@ -17,6 +17,13 @@ pub const OP_REP_IMPORT: u16 = 0x0003;
 pub const OP_REQ_DEVLIST: u16 = 0x8005;
 pub const OP_REP_DEVLIST: u16 = 0x0005;
 
+/// Not part of USB/IP: waits until the devices have changed. The request ends
+/// with the change number the client knows (4 bytes, 0 at first), the reply
+/// with the current one. It spares a guest's helper asking for the list again
+/// and again; a server that doesn't know it hangs up, as for any other code.
+pub const OP_REQ_CHANGE: u16 = 0x80ca;
+pub const OP_REP_CHANGE: u16 = 0x00ca;
+
 pub const CMD_SUBMIT: u32 = 1;
 pub const CMD_UNLINK: u32 = 2;
 pub const RET_SUBMIT: u32 = 3;

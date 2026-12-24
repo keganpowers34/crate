@@ -42,6 +42,8 @@ const MAX_SKIP: usize = 64 << 20;
 const MAX_ISO_PACKETS: i32 = 1024;
 /// How long a client may take to say what it wants.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long a client that waits for a change goes without an answer.
+const CHANGE: Duration = Duration::from_secs(60);
 /// How long a device may take to end a transfer it was told to end; after that
 /// the guest is told it has ended.
 const CANCEL: Duration = Duration::from_secs(5);
@@ -63,8 +65,8 @@ pub struct Server {
 
 struct Inner {
     state: Mutex<State>,
-    /// A connection ended.
-    ended: Condvar,
+    /// A connection ended, or the devices changed.
+    changed: Condvar,
     stop: AtomicBool,
     wake: UnixStream,
     observer: Box<dyn Fn(Event) + Send + Sync>,
@@ -76,6 +78,8 @@ struct State {
     last_number: u16,
     connections: HashMap<u64, TcpStream>,
     last_connection: u64,
+    /// Goes up when there is something new to import.
+    changes: u32,
 }
 
 struct Entry {
@@ -95,7 +99,7 @@ impl Server {
         let (wake, woken) = UnixStream::pair()?;
         let inner = Arc::new(Inner {
             state: Mutex::default(),
-            ended: Condvar::new(),
+            changed: Condvar::new(),
             stop: AtomicBool::new(false),
             wake,
             observer: Box::new(observer),
@@ -143,6 +147,9 @@ impl Server {
         info.busid = format!("1-{number}");
         info.interfaces.truncate(crate::descriptor::MAX_INTERFACES);
         state.devices.insert(number, Entry { info, device, claimed: None });
+        state.changes = state.changes.wrapping_add(1);
+        drop(state);
+        self.inner.changed.notify_all();
         Ok(number)
     }
 
@@ -172,7 +179,12 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::SeqCst);
+        {
+            // Under the lock, so that no waiter misses it.
+            let _state = lock(&self.inner.state);
+            self.inner.stop.store(true, Ordering::SeqCst);
+        }
+        self.inner.changed.notify_all();
         let _ = (&self.inner.wake).write_all(&[1]);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -184,7 +196,7 @@ impl Drop for Server {
         let deadline = Instant::now() + 2 * CANCEL;
         while !state.connections.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
-            state = match self.inner.ended.wait_timeout(state, left) {
+            state = match self.inner.changed.wait_timeout(state, left) {
                 Ok((s, _)) => s,
                 Err(e) => e.into_inner().0,
             };
@@ -279,13 +291,18 @@ fn start(inner: &Arc<Inner>, stream: TcpStream) {
 fn end(inner: &Inner, id: u64) {
     let mut state = lock(&inner.state);
     state.connections.remove(&id);
+    let mut freed = false;
     for entry in state.devices.values_mut() {
         if entry.claimed == Some(id) {
             entry.claimed = None;
+            freed = true;
         }
     }
+    if freed {
+        state.changes = state.changes.wrapping_add(1);
+    }
     drop(state);
-    inner.ended.notify_all();
+    inner.changed.notify_all();
 }
 
 fn serve(inner: &Arc<Inner>, stream: &TcpStream, id: u64) -> io::Result<()> {
@@ -333,6 +350,24 @@ fn serve(inner: &Arc<Inner>, stream: &TcpStream, id: u64) -> io::Result<()> {
             device.detached();
             (inner.observer)(Event::Detached(info.number));
             result
+        }
+        wire::OP_REQ_CHANGE => {
+            let mut known = [0; 4];
+            (&mut &*stream).read_exact(&mut known)?;
+            let deadline = Instant::now() + CHANGE;
+            let mut state = lock(&inner.state);
+            while state.changes == u32::from_be_bytes(known) && !inner.stop.load(Ordering::SeqCst) {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                state = match inner.changed.wait_timeout(state, left) {
+                    Ok((s, _)) => s,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+            let changes = state.changes;
+            drop(state);
+            let mut reply = wire::op_reply(wire::OP_REP_CHANGE, 0);
+            reply.extend(changes.to_be_bytes());
+            (&mut &*stream).write_all(&reply)
         }
         _ => Ok(()),
     }

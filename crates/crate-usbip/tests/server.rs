@@ -389,6 +389,68 @@ fn limits_are_errors_and_nonsense_hangs_up() {
     assert!(c.closed());
 }
 
+#[test]
+fn tells_a_waiting_client_of_changes() {
+    let server = Server::new(0, |_| {}).unwrap();
+    let ask = |known: u32| {
+        let mut s = connect(&server);
+        let mut b = wire::op_reply(wire::OP_REQ_CHANGE, 0);
+        b.extend(known.to_be_bytes());
+        s.write_all(&b).unwrap();
+        s
+    };
+    let answer = |mut s: TcpStream| {
+        let mut b = [0; 12];
+        s.read_exact(&mut b).unwrap();
+        u32::from_be_bytes(b[8..].try_into().unwrap())
+    };
+    let waiting = ask(0);
+    std::thread::sleep(Duration::from_millis(100));
+    let (d, i) = fake(Chip::Ch340);
+    server.add(i, d).unwrap();
+    assert_eq!(answer(waiting), 1);
+    assert_eq!(answer(ask(0)), 1);
+    let c = import(&server, "1-1").ok().unwrap();
+    let waiting = ask(1);
+    drop(c);
+    assert_eq!(answer(waiting), 2);
+    let start = Instant::now();
+    let waiting = ask(2);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(server);
+    assert_eq!(answer(waiting), 2);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Ends a transfer as done when it is told to cancel it: the result is not
+/// lost, and the unlink learns that it came too late.
+struct Late(std::sync::Mutex<Vec<(u64, Completion)>>);
+
+impl Device for Late {
+    fn submit(&self, id: u64, _: Request, done: Completion) {
+        self.0.lock().unwrap().push((id, done));
+    }
+    fn cancel(&self, id: u64) {
+        let mut held = self.0.lock().unwrap();
+        if let Some(at) = held.iter().position(|h| h.0 == id) {
+            held.remove(at).1.read(crate_usbip::Status::Ok, b"late".to_vec());
+        }
+    }
+}
+
+#[test]
+fn a_transfer_done_before_its_unlink_is_answered_first() {
+    let server = Server::new(0, |_| {}).unwrap();
+    server.add(fake(Chip::Ch340).1, Arc::new(Late(Default::default()))).unwrap();
+    let mut c = import(&server, "1-1").ok().unwrap();
+    let r = c.read(2, 64);
+    let u = c.unlink(r);
+    let x = c.reply(true);
+    assert_eq!((x.command, x.seq, x.status, x.data), (3, r, 0, b"late".to_vec()));
+    let x = c.reply(true);
+    assert_eq!((x.command, x.seq, x.status), (4, u, 0));
+}
+
 /// Random commands, valid or nearly, with random devices: the server lives.
 #[test]
 fn survives_random_clients() {
