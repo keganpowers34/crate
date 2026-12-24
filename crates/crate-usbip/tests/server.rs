@@ -515,3 +515,16 @@ fn survives_random_clients() {
     drop(server);
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+/// Data that fills its last packet ends a longer read all the same.
+#[test]
+fn a_full_last_packet_ends_a_read() {
+    let (server, _d, _) = with(Chip::CdcAcm);
+    let mut c = import(&server, "1-1").ok().unwrap();
+    for size in [64, 128, 192] {
+        c.write(1, &vec![9; size]);
+        c.reply(false);
+        c.read(2, 256);
+        assert_eq!(c.reply(true).data.len(), size);
+    }
+}

@@ -57,10 +57,15 @@ def plug(name):
     return int(n), dev, time.monotonic() - t0
 
 
+def gone(dev):
+    """The node goes before the entry in /sys, which plug() looks at."""
+    until(dev + " going away", lambda: dev not in ttys() and not os.path.exists(dev))
+
+
 def unplug(n, dev=None):
     hub(f"unplug {n}")
     if dev:
-        until(dev + " going away", lambda: not os.path.exists(dev))
+        gone(dev)
 
 
 def open_raw(dev, speed=termios.B115200):
@@ -185,7 +190,7 @@ def replug():
             raise TimeoutError("the reader still waits")
         gone = time.monotonic() - t0
         os.close(fd)
-        until(dev + " going away", lambda: not os.path.exists(dev))
+        gone(dev)
         n, dev, dt = plug("ch340")
     fd = open_raw(dev)
     yield f"{REPLUGS} times; the reader got '{out[0]}' after {gone:.2f} s, back in {dt:.2f} s; " + echo(fd, 3000)
@@ -216,7 +221,7 @@ def pull_midway():
             raise
         yield f"after {moved} bytes: {e}"
     os.close(fd)
-    until(dev + " going away", lambda: not os.path.exists(dev))
+    gone(dev)
 
 
 def two_at_once():
@@ -248,7 +253,7 @@ def server_restart():
     """The app is closed and opened again."""
     n, dev, _ = plug("ch340")
     hub("quit")
-    until(dev + " going away", lambda: not os.path.exists(dev))
+    gone(dev)
     n, dev, dt = plug("ch340")
     fd = open_raw(dev)
     yield f"back {dt:.2f} s after the new server's plug; " + echo(fd, 3000)
