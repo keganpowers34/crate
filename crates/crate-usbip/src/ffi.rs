@@ -7,7 +7,7 @@
 //! Every pointer is checked, enumerations arrive as plain integers and are
 //! checked too, and no panic crosses into C.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -91,9 +91,34 @@ pub struct Handle {
 
 struct Shared {
     callbacks: Callbacks,
-    /// Transfers the app has been given and not yet completed.
-    started: Mutex<HashMap<u64, (u32, PipeDone)>>,
+    table: Mutex<Table>,
     last_id: AtomicU64,
+}
+
+#[derive(Default)]
+struct Table {
+    /// Transfers the app has been given and not yet completed.
+    started: HashMap<u64, (u32, PipeDone)>,
+    /// Devices the app still has. The transfers of others end here.
+    plugged: HashSet<u32>,
+}
+
+impl Shared {
+    /// Forgets a device, or all of them, and ends what the app has of it.
+    fn unplug(&self, device: Option<u32>) {
+        let mut table = lock(&self.table);
+        table.plugged.retain(|d| device.is_some_and(|x| x != *d));
+        let ids: Vec<u64> = table
+            .started
+            .iter()
+            .filter(|(_, t)| device.is_none_or(|x| x == t.0))
+            .map(|(id, _)| *id)
+            .collect();
+        let gone: Vec<_> = ids.iter().filter_map(|id| table.started.remove(id)).collect();
+        drop(table);
+        // Each ends as gone, which starts the next one, which start() ends.
+        drop(gone);
+    }
 }
 
 struct Remote {
@@ -159,7 +184,15 @@ impl Pipe for Remote {
             t.data = bytes.as_ptr();
             t.length = bytes.len() as u32;
         }
-        lock(&self.shared.started).insert(t.id, (device, done));
+        {
+            let mut table = lock(&self.shared.table);
+            if !table.plugged.contains(&device) {
+                drop(table);
+                drop(done);
+                return;
+            }
+            table.started.insert(t.id, (device, done));
+        }
         if let Some(start) = self.shared.callbacks.start {
             // SAFETY: the transfer and its data live until the call returns.
             unsafe { start(self.shared.callbacks.context, &t) };
@@ -218,7 +251,7 @@ pub unsafe extern "C" fn crate_usbip_server_new(
             unsafe { explain(error, error_size, "start, abort and max_length (at least 1024) are needed") };
             return std::ptr::null_mut();
         }
-        let shared = Arc::new(Shared { callbacks, started: Mutex::default(), last_id: AtomicU64::new(0) });
+        let shared = Arc::new(Shared { callbacks, table: Mutex::default(), last_id: AtomicU64::new(0) });
         let server = Server::new(port, move |event| {
             // Taken whole, so that the closure is Send as Callbacks is.
             let callbacks = &{ callbacks };
@@ -254,15 +287,9 @@ pub unsafe extern "C" fn crate_usbip_server_free(server: *mut Handle) {
     // SAFETY: it came from Box::into_raw, once.
     let handle = unsafe { Box::from_raw(server) };
     guard((), || {
-        let shared = handle.shared.clone();
         // What the app hasn't completed ends as gone, or the server would wait
         // for it.
-        let numbers: Vec<_> = handle.server.devices().iter().map(|(d, _)| d.number).collect();
-        for n in numbers {
-            handle.server.remove(n);
-        }
-        let started = std::mem::take(&mut *lock(&shared.started));
-        drop(started);
+        handle.shared.unplug(None);
         drop(handle);
     });
 }
@@ -307,6 +334,7 @@ pub unsafe extern "C" fn crate_usbip_server_add(
         let remote = Remote { shared: h.shared.clone(), number: number.clone(), packets };
         let added = h.server.add_with(info, Arc::new(Pipes::new(remote)), |n| {
             number.store(u32::from(n), Ordering::Release);
+            lock(&h.shared.table).plugged.insert(u32::from(n));
         });
         let Ok(n) = added else { return -1 };
         if !busid.is_null() {
@@ -327,12 +355,7 @@ pub unsafe extern "C" fn crate_usbip_server_remove(server: *mut Handle, device: 
         if let Ok(n) = u16::try_from(device) {
             h.server.remove(n);
         }
-        let gone: Vec<_> = {
-            let mut started = lock(&h.shared.started);
-            let ids: Vec<u64> = started.iter().filter(|(_, t)| t.0 == device).map(|(id, _)| *id).collect();
-            ids.iter().filter_map(|id| started.remove(id)).collect()
-        };
-        drop(gone);
+        h.shared.unplug(Some(device));
     })
 }
 
@@ -362,7 +385,7 @@ pub unsafe extern "C" fn crate_usbip_server_complete(
     guard((), || {
         // SAFETY: null or live, as the caller promises.
         let Some(h) = (unsafe { server.as_ref() }) else { return };
-        let Some((_, done)) = lock(&h.shared.started).remove(&id) else { return };
+        let Some((_, done)) = lock(&h.shared.table).started.remove(&id) else { return };
         let status = match status {
             0 => Status::Ok,
             1 => Status::Cancelled,

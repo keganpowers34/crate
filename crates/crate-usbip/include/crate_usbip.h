@@ -86,7 +86,9 @@ typedef struct crate_usbip_callbacks {
        in pieces. A multiple of 1024. */
     uint32_t max_length;
     /* Start a transfer and return. Every one must be completed, exactly once,
-       from any thread, or from inside the call. */
+       from any thread, or from inside the call; those of one pipe in the
+       order they end, by one thread at a time, or the guest gets data out of
+       order. */
     void (*start)(void *context, const crate_usbip_transfer *transfer);
     /* End everything started on a pipe with CRATE_USBIP_CANCELLED. Must not
        end what is started after it returned. */

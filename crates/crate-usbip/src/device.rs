@@ -200,7 +200,9 @@ impl Request {
 
 /// Ends one transfer, exactly once: dropping it without a result ends it with
 /// [`Status::Gone`].
-pub struct Completion(Option<Box<dyn FnOnce(Status, usize, Vec<u8>) + Send>>);
+pub struct Completion(Option<Finish>);
+
+type Finish = Box<dyn FnOnce(Status, usize, Vec<u8>) + Send>;
 
 impl Completion {
     pub fn new(f: impl FnOnce(Status, usize, Vec<u8>) + Send + 'static) -> Completion {

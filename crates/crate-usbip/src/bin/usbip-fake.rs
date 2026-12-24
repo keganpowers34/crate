@@ -76,7 +76,7 @@ struct App {
 
 impl App {
     fn handle(&self) -> *mut Handle {
-        *self.handle.wait() as *mut Handle
+        *self.handle.get().expect("no device before the server") as *mut Handle
     }
 }
 
