@@ -33,6 +33,7 @@ struct pending {
     uint8_t setup;
 };
 
+const mach_port_t kIOMainPortDefault = 0;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_queue_t queue;
 static IOServiceMatchingCallback found, lost;
@@ -178,8 +179,10 @@ kern_return_t IOConnectUnmapMemory64(io_connect_t c, uint32_t type, task_port_t 
 
 /* The iterators: 1 finds the new service once, 2 the lost one. */
 io_object_t IOIteratorNext(io_iterator_t i) {
+    pthread_mutex_lock(&lock);
     uint32_t s = notified[i - 1];
     notified[i - 1] = 0;
+    pthread_mutex_unlock(&lock);
     return s;
 }
 

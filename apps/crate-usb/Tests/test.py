@@ -106,21 +106,24 @@ def take():
         got.extend(x)
     else:
         assert status == 0, status
+    return seq
 
 
-outstanding = 0
 for i in range(3000):
     while len(waiting) < 12:
         waiting.append(d.submit(2, None, random.choice([64, 512, 4096, 100000])))
     if random.random() < 0.3:
         t = random.choice(waiting)
         if t not in unlinks.values():
-            unlinks[d.unlink(t)] = t
-            take()
+            u = d.unlink(t)
+            unlinks[u] = t
+            while take() != u:
+                pass
     data = os.urandom(random.choice([1, 63, 64, 65, 1000, 70000 if i % 100 == 0 else 200]))
     sent += data
-    d.submit(1, data)
-    take()
+    w = d.submit(1, data)
+    while take() != w:
+        pass
 while len(got) < len(sent):
     if not waiting:
         waiting.append(d.submit(2, None, 100000))
