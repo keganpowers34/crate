@@ -2298,6 +2298,7 @@ impl CodeCache {
             self.forget_shared_guards();
         }
         self.churn.resets += 1;
+        crate::timeline::ev(crate::timeline::K::Reset, 0, self.blocks.len() as u64);
         // What was written before is gone; the stubs written next are dirty.
         self.dirty.clear();
         self.epoch += 1;

@@ -419,6 +419,7 @@ impl Smp {
                     if q.tlb.len() >= 64 {
                         q.tlb_all = true;
                         q.tlb.clear();
+                        crate::timeline::ev(crate::timeline::K::Overflow, 0, cpu as u64);
                     } else if !q.tlb.contains(&op) {
                         q.tlb.push(op);
                     }
@@ -466,6 +467,7 @@ impl Smp {
                 self.kick(cpu);
             }
         }
+        let (tl0, tln) = (crate::timeline::now(), running.len());
         for (cpu, g) in running {
             let slot = &self.slots[cpu];
             let mut spins = 0u32;
@@ -480,6 +482,9 @@ impl Smp {
                     std::thread::yield_now();
                 }
             }
+        }
+        if tln > 0 {
+            crate::timeline::ev(crate::timeline::K::Wait, tl0, tln as u64);
         }
     }
 

@@ -19,6 +19,7 @@ pub mod pcache;
 pub mod sha256;
 pub mod smp;
 pub mod state;
+pub mod timeline;
 pub mod translate;
 
 /// Fastmem for the next machine, and what it found (see `fastmem`).

@@ -1078,7 +1078,9 @@ impl Cpu {
                 }
                 self.counters.translated += 1;
                 let started = self.trace.stats.then(std::time::Instant::now);
+                let tl0 = tl::now();
                 let e = cache.translate(key, pc, &words[..n], ctx);
+                tl::ev(K::Translate, tl0, pc & ((1 << 48) - 1) | (key.mode as u64) << 60 | ((pc >> 63) << 48));
                 if let Some(t) = started {
                     self.counters.translate_us += t.elapsed().as_micros() as u64;
                 }
@@ -1307,6 +1309,7 @@ impl Cpu {
         if !fm.owns(addr) {
             return None;
         }
+        let tl0 = tl::now();
         // SAFETY: set while translated code runs, which is where we are.
         let (slow, code_pa) = unsafe { self.cache_ptr.as_ref() }?.fm_slow_site(pc)?;
         let va = fm.va_of(addr);
@@ -1351,6 +1354,8 @@ impl Cpu {
                 }
             }
         }
+        tl::thread(self.state.banked.tpidr_el0);
+        tl::ev(K::Fault, tl0, va.unwrap_or(0) << 1 | mapped as u64);
         let fm = self.fm.as_deref_mut().unwrap();
         fm.stats.faults += 1;
         if mapped {
@@ -1728,11 +1733,13 @@ impl Cpu {
     /// change).
     pub(crate) fn flush_all(&mut self) {
         self.counters.jc_flush_reason[0] += 1;
+        tl::ev(K::FlushAll, 0, 0);
         for t in 0..4 {
             self.tlb_empty(t);
         }
         if let Some(fm) = self.fm.as_deref_mut() {
             fm.invalidate_all();
+            tl::ev(K::Forget, 0, fm.context_count());
             fm.forget_contexts();
         }
         self.fetch.clear();
@@ -1780,6 +1787,7 @@ impl Cpu {
         let asid = (ttbr >> 48) as u16 & width;
         let key = (asid, m.ttbr0_el1 & 0x0000_ffff_ffff_fffe | !on as u64);
         self.asid = on.then_some(asid);
+        tl::ev(K::Space, 0, self.asid.map_or(u64::MAX, |a| a as u64));
         if let Some(smp) = self.smp() {
             smp.set_asid(self.cpu, self.asid);
         }
@@ -1850,6 +1858,7 @@ impl Cpu {
     /// Retires the context numbers of address space `asid` (every one with
     /// `None`), so their EL0 jump-cache entries never match again.
     fn retire_contexts(&mut self, asid: Option<u16>) {
+        tl::ev(K::Retire, 0, asid.map_or(u64::MAX, |a| a as u64));
         match asid {
             Some(a) => {
                 self.jc.contexts.retain(|&(ctx_asid, _), _| ctx_asid != a);
@@ -2083,15 +2092,20 @@ impl Cpu {
             Some(smp) => smp.take(self.cpu),
             None => return,
         };
+        let (tl0, n) = (tl::now(), ops.len());
         for op in ops {
             self.counters.remote += 1;
             self.apply(op, cache, false);
+        }
+        if n > 0 {
+            tl::ev(K::Remote, tl0, n as u64);
         }
     }
 }
 
 // ---------------------------------------------------------------- the EL1 machine
 
+use crate::timeline::{self as tl, K};
 use crate_core::cpu::SysReg;
 use crate_core::psci::Effect;
 use crate_core::run::StopReason;
@@ -2185,10 +2199,12 @@ impl Cpu {
         let board = unsafe { &*board };
         let mut chain: Option<(u64, u64)> = None;
         self.service_timer(board);
+        tl::begin(self.cpu);
         loop {
             if board.run.is_stopped() {
                 return Flow::Stop;
             }
+            tl::thread(self.state.banked.tpidr_el0);
             // Whatever another thread asked for: remote maintenance, the timer.
             let kicked = self.state.exit_request().swap(0, Ordering::Acquire) != 0;
             if self.state.sync_request().swap(0, Ordering::Acquire) != 0 && !kicked {
@@ -2520,6 +2536,7 @@ impl Cpu {
         match self.poll_interrupts(board) {
             Some(ExcKind::Irq) => {
                 self.counters.irq += 1;
+                tl::ev(K::Irq, 0, pc & ((1 << 60) - 1) | (self.el() as u64) << 60);
                 self.take_exception_kind(ExcKind::Irq, Some(0), None, pc);
                 true
             }
@@ -2609,7 +2626,9 @@ impl Cpu {
             let deadline = self.timer_deadline();
             let smp = self.smp;
             // SAFETY: set for the whole run.
+            let tl0 = tl::now();
             unsafe { &*smp }.sleep(self.cpu, deadline);
+            tl::ev(K::Sleep, tl0, 0);
         }
     }
 
@@ -3474,6 +3493,7 @@ impl Cpu {
             crate_core::debug!("CPU {} starts at {pc:#x}", self.cpu);
             self.reset(pc, x);
             let flow = self.dispatch(cache);
+            tl::end(self.cpu);
             if self.trace.stats {
                 let top: Vec<String> = {
                     let mut v: Vec<_> = self.counters.sysregs.iter().collect();
@@ -3770,7 +3790,14 @@ impl Cpu {
         let xt = if rt == 31 { 0 } else { self.state.x[rt] };
         let (op, broadcast) = self.tlbi_op(word, xt);
         self.counters.tlbi_calls += 1;
+        let tl0 = tl::now();
         self.apply_tlb(op);
+        tl::thread(self.state.banked.tpidr_el0);
+        tl::ev(K::Tlbi, tl0, match op {
+            Remote::FlushVa(va, _, _) => va >> 12 << 4 | 1,
+            Remote::FlushUser(a) => (a as u64) << 4 | 2,
+            _ => 3,
+        });
         if broadcast {
             let smp = self.smp;
             if !smp.is_null() {

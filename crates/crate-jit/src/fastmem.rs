@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Mutex, OnceLock};
 
 use crate::cache::FastHasher;
+use crate::timeline::{self as tl, K};
 use crate_core::memory::GuestMemory;
 
 /// log2 of a window's size (default: the guest's EL0 range with TCR_EL1.T0SZ
@@ -758,6 +759,7 @@ fn os_read_only(at: u64, len: u64) -> bool {
 /// Reserves `len` bytes at `at` with no access, or aborts: a window must
 /// never be left unreserved, where another mapping could land.
 fn reserve(at: u64, len: u64) {
+    let tl0 = tl::now();
     timed(&UNMAP_NS, || {
         if os_reserve(Some(at), len).is_none() {
             crate_core::error!(
@@ -766,7 +768,8 @@ fn reserve(at: u64, len: u64) {
             );
             std::process::abort();
         }
-    })
+    });
+    tl::ev(K::Unmap, tl0, len);
 }
 
 // ------------------------------------------- the layout (window size, count)
@@ -1274,11 +1277,13 @@ impl Fastmem {
             }
             if !e.promoted {
                 e.promote();
+                tl::ev(K::Promote, 0, k.0 as u64);
                 self.stats.promotions += 1;
                 *fm_base = self.select(Some(k));
             } else {
                 e.active = true;
                 self.stats.wakes += 1;
+                tl::ev(K::Wake, 0, k.0 as u64);
             }
             return Some(k);
         }
@@ -1295,6 +1300,7 @@ impl Fastmem {
         e.rest = (e.rest * 2).clamp(rest_min_ns(), rest_min_ns() * 32);
         e.until = e.ns + e.rest;
         self.stats.rests += 1;
+        tl::ev(K::Rest, 0, k.0 as u64);
         Some(k)
     }
 
@@ -1433,9 +1439,11 @@ impl Fastmem {
         let at = self.wins[i].base + hva;
         // One host page inside our own window (hva < win_size()), replaced by
         // a page of the guest RAM object inside a RAM region.
+        let tl0 = tl::now();
         let ok = timed(&MAP_NS, || {
             os_map(at, h, handle, foff + (hpa - gbase), writable)
         });
+        tl::ev(K::Map, tl0, hva);
         if !ok {
             // Whatever the host left there, it is reserved again.
             reserve(at, h);
@@ -1543,6 +1551,10 @@ impl Fastmem {
     /// which physical page, and if so whether writable). A host page stays
     /// only if every piece still maps to the same place; it is made
     /// read-only if any piece became so; the rest go.
+    pub fn context_count(&self) -> u64 {
+        self.contexts.len() as u64
+    }
+
     pub fn revalidate(&mut self, mut still: impl FnMut(u64) -> Option<(u64, bool)>) {
         let i = self.current;
         let base = self.wins[i].base;
@@ -1617,6 +1629,7 @@ impl Fastmem {
         }
         self.stats.clears += 1;
         let n = w.pages.len();
+        tl::ev(K::Clear, 0, n as u64);
         MAPPED.fetch_sub(n, Ordering::Relaxed);
         let base = w.base;
         if n <= 16 && w.blocks.is_empty() {
