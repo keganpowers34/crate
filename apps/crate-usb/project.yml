@@ -1,0 +1,88 @@
+# crate USB: USB devices of an M-series iPad for Linux in crate. See README.md.
+name: CrateUSB
+options:
+  createIntermediateGroups: true
+settings:
+  base:
+    # Both ids are the user's own; the driver's has to begin with the app's.
+    CRATE_USB_ID: io.github.keganpowers34.crateusb
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    GCC_WARN_UNUSED_VARIABLE: YES
+    CLANG_WARN_DOCUMENTATION_COMMENTS: NO
+
+targets:
+  CrateUSB:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App
+        excludes: [App.entitlements, Info.plist]
+      - path: Settings.bundle
+        type: folder
+        buildPhase: resources
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: crate USB
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # To go on serving behind crate.
+        UIBackgroundModes: [audio]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRATE_USB_ID)
+        PRODUCT_NAME: CrateUSB
+        # DriverKit is for iPads.
+        TARGETED_DEVICE_FAMILY: "2"
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
+        SWIFT_VERSION: "5.0"
+        HEADER_SEARCH_PATHS: $(SRCROOT)/Shared $(SRCROOT)/../../crates/crate-usbip/include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../../target/aarch64-apple-ios/release
+        OTHER_LDFLAGS: -lcrate_usbip
+    dependencies:
+      - sdk: IOKit.framework
+      - target: CrateUSBDriver
+        embed: true
+        codeSign: true
+        copy:
+          destination: productsDirectory
+          subpath: $(SYSTEM_EXTENSIONS_FOLDER_PATH)
+
+  CrateUSBDriver:
+    type: driver-extension
+    platform: macOS
+    sources:
+      - path: Driver
+        excludes: [Info.plist, Driver.entitlements, make-info.py]
+    settings:
+      base:
+        SDKROOT: driverkit
+        SUPPORTED_PLATFORMS: driverkit
+        # iPadOS 18
+        DRIVERKIT_DEPLOYMENT_TARGET: "24.0"
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRATE_USB_ID).driver
+        # A dext has to be named as its id.
+        PRODUCT_NAME: $(PRODUCT_BUNDLE_IDENTIFIER)
+        INFOPLIST_FILE: Driver/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Driver/Driver.entitlements
+        HEADER_SEARCH_PATHS: $(SRCROOT)/Shared
+        CLANG_CXX_LANGUAGE_STANDARD: gnu++20
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: System/DriverKit/System/Library/Frameworks/DriverKit.framework
+        embed: false
+      - sdk: System/DriverKit/System/Library/Frameworks/USBDriverKit.framework
+        embed: false
