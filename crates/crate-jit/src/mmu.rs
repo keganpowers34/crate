@@ -154,6 +154,13 @@ const CACHED_LEVEL: i32 = 2;
 /// entries (or, freeing an address space's tables, all of its entries), so
 /// emptying this on those invalidations keeps it right; lower-half entries
 /// are tagged with TTBR0's table, so a context switch keeps them.
+///
+/// A last-level TLBI (VALE1, VAALE1) leaves the tables' descriptors here, but
+/// a block descriptor at this level *is* the last level: Linux unmaps a huge
+/// page (2 MiB with 4 KiB pages, 32 MiB with 16 KiB ones) with one such TLBI.
+/// So the lower half's blocks are not kept (a TLBI may be for an address
+/// space whose table this CPU does not know, so it could not find them), and
+/// the upper half's go by `forget_upper_block`.
 /// It holds no permissions of its own: the walk checks them at the leaf.
 pub struct WalkCache {
     tags: [u64; WALK_ENTRIES],
@@ -181,6 +188,16 @@ impl WalkCache {
     /// Forgets every descriptor.
     pub fn clear(&mut self) {
         self.tags.fill(u64::MAX);
+    }
+
+    /// A last-level TLBI of the upper-half address `va`: the descriptor of its
+    /// region goes if it is a block.
+    pub fn forget_upper_block(&mut self, regs: &MmuRegs, va: u64) {
+        let region = va >> (2 * page_shift_of(regs, va) - 3);
+        let i = Self::index(region, 0);
+        if self.tags[i] == region && self.ctxs[i] == 0 && self.descs[i] & 2 == 0 {
+            self.tags[i] = u64::MAX;
+        }
     }
 
     fn index(region: u64, ctx: u64) -> usize {
@@ -315,7 +332,9 @@ fn walk(
                 let desc = mem
                     .read_u64(entry_addr)
                     .map_err(|_| Fault::at(Fault::ADDRESS_SIZE, level, write))?;
-                if level == CACHED_LEVEL && desc & 1 != 0 {
+                let is_table = desc & 3 == 3;
+                let upper_block = desc & 3 == 1 && top == 1;
+                if level == CACHED_LEVEL && (is_table || upper_block) {
                     if let Some(c) = cache.as_mut() {
                         c.insert(region, ctx, desc);
                     }

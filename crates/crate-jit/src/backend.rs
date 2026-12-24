@@ -1922,7 +1922,8 @@ impl Cpu {
     /// `flush_va`; with `leaf` (TLBI VALE1, VAALE1) the table descriptors the
     /// walk cache holds stay, as the architecture lets them (those forms need
     /// not reach any level but the last, so the guest uses them only when it
-    /// changed a last-level entry). Otherwise the walk cache is emptied.
+    /// changed a last-level entry). A block is a last-level entry too, and
+    /// does not stay (`mmu::WalkCache`). Otherwise the walk cache is emptied.
     /// `cache`: this CPU's, for the chains into the page (without it, every
     /// chain and jump-cache entry of the address space goes instead).
     fn flush_va_level(
@@ -1983,6 +1984,8 @@ impl Cpu {
         self.fetch.forget(va);
         if !leaf {
             self.walk.clear();
+        } else if half == 1 {
+            self.walk.forget_upper_block(&self.state.mmu, va);
         }
         for el in 0..2 {
             let in_large = match &self.jc.large[el] {
@@ -4777,6 +4780,41 @@ mod tests {
         cpu.flush_va(block + 0x5123, None);
         assert!((0..512).all(|p| !holds(&cpu, t, block + (p << 12))));
         assert!(holds(&cpu, t, other));
+    }
+
+    /// Linux unmaps a huge page with one last-level TLBI (VALE1IS): the
+    /// block descriptor is the last level, so no walk may use it afterwards.
+    #[test]
+    fn a_last_level_tlbi_of_a_block_reaches_the_walk_cache() {
+        for upper in [false, true] {
+            let (mut cpu, _, _, _) = two_page_cpu();
+            let (l0, l1, l2, l3) = (0x4010_0000u64, 0x4010_1000, 0x4010_2000, 0x4010_3000);
+            let sign = if upper { 0xffffu64 << 48 } else { 0 };
+            if upper {
+                cpu.state.mmu.ttbr1_el1 = l0;
+                cpu.state.mmu.tcr_el1 |= 16 << 16 | 0b10 << 30; // T1SZ, TG1 = 4 KiB
+            }
+            let block = 0x20_0000u64;
+            let set = |cpu: &Cpu, desc: u64| cpu.mem.write_u64(l2 + 8, desc).unwrap();
+            let at = |cpu: &mut Cpu, va: u64| {
+                let regs = cpu.state.mmu;
+                mmu::translate_cached(&cpu.mem, &regs, 1, va, Access::Write, &mut cpu.walk)
+                    .map(|t| t.pa)
+                    .ok()
+            };
+            assert_eq!(cpu.mem.read_u64(l1).unwrap(), l2 | 3);
+            // A 2 MiB block (AF, EL1 read-write), walked into the cache.
+            set(&cpu, 0x4020_0000 | 1 | 1 << 10);
+            let va = sign | block;
+            assert_eq!(at(&mut cpu, va + 0x5000), Some(0x4020_5000));
+            // Unmapped, with a TLBI of its first address alone; then pages.
+            set(&cpu, 0);
+            cpu.flush_va_level(va, None, true, None);
+            assert_eq!(at(&mut cpu, va + 0x5000), None, "upper {upper}: the block is gone");
+            cpu.mem.write_u64(l3 + 5 * 8, 0x4030_7000 | 3 | 1 << 10).unwrap();
+            set(&cpu, l3 | 3);
+            assert_eq!(at(&mut cpu, va + 0x5000), Some(0x4030_7000), "upper {upper}");
+        }
     }
 
     #[test]
