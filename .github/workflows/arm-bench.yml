@@ -1,0 +1,57 @@
+name: arm-bench
+# usb18: emulated USB devices for a guest on crate's engine, natively on arm64 (small guest and Ubuntu 26.04 GNOME).
+# gh workflow run arm-bench.yml -R keganpowers34/crate --ref kegan-usb18-ci -f suite=all -f n=3
+on:
+  workflow_dispatch:
+    inputs:
+      suite: { description: "small | ubuntu | all", default: "all" }
+      n: { description: "runs of the small guest", default: "3" }
+jobs:
+  usb18:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: deps, engine, assets
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd xz-utils kmod cpio meson ninja-build libglib2.0-dev pkg-config
+          curl -sSfL -o slirp.tgz https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.7/libslirp-v4.9.7.tar.gz
+          echo "d2567fa06a6357c7755d61c67293b2c0bf069b3f2173bde6b76cf768529a1938  slirp.tgz" | sha256sum -c
+          mkdir s && tar xzf slirp.tgz -C s --strip-components=1
+          (cd s && meson setup b -Ddefault_library=static --buildtype=release >/dev/null && ninja -C b libslirp.a >/dev/null)
+          export SLIRP_LIB_DIR=$PWD/s/b RUSTFLAGS="-C link-arg=-lglib-2.0"
+          cargo build -q --release -p crate-run -p crate-usbip --features crate-usbip/fake
+          unset RUSTFLAGS
+          ROUNDS=2000 cargo test --release -p crate-usbip --features fake 2>&1 | grep -E '^test |error|panicked' | tee -a $GITHUB_STEP_SUMMARY
+          mkdir a && cd a
+          base=https://github.com/${{ github.repository }}/releases/download/bench-assets
+          for f in fm16k3-vmlinuz fm16k2-modules.tar.zst bench-initrd.cpio.zst ubuntu-lean-initrd.raw.zst; do curl -sSfLO $base/$f; done
+          zstd -q -d ubuntu-lean-initrd.raw.zst bench-initrd.cpio.zst
+          mkdir m root && zstd -dc fm16k2-modules.tar.zst | tar -x -C m
+          (cd root && sudo cpio -idm --quiet < ../bench-initrd.cpio); sudo chown -R $(id -u) root; chmod -R u+rwX root
+          cd .. && bash tools/guest-usb/test/mkinitrd.sh a/root a/m/lib/modules/* a/usb18.cpio
+      - name: small guest
+        if: inputs.suite != 'ubuntu'
+        run: |
+          set -o pipefail; bad=0; export CRATE_JIT_FASTMEM=1
+          run() { t=$1; shift; echo "== $t"; python3 tools/guest-usb/test/run.py --crate target/release/crate-run --fake target/release/usbip-fake --kernel a/fm16k3-vmlinuz --initrd a/usb18.cpio --log log-$t.txt "$@" | tee -a out-small.txt || bad=1; }
+          for i in $(seq ${{ inputs.n }}); do run c4-$i --cpus 4; done
+          run c1 --cpus 1
+          run small-buffers --cpus 4 --max-length 1024
+          run line-speed --cpus 4 --rate 11520 --checks quick
+          (echo '```'; grep -E 'USB18|run:|==' out-small.txt | cut -c1-260; echo '```') >> $GITHUB_STEP_SUMMARY
+          exit $bad
+      - name: Ubuntu 26.04 GNOME
+        if: always() && inputs.suite != 'small'
+        run: |
+          set -o pipefail
+          bash ci/usb18/prep.sh a/fm16k2-modules.tar.zst
+          CRATE_JIT_FASTMEM=1 python3 tools/guest-usb/test/run.py --crate "target/release/crate-run --display 2d --modes 1368x1024 --balloon" --fake target/release/usbip-fake \
+            --kernel a/fm16k3-vmlinuz --initrd a/ubuntu-lean-initrd.raw --disk disk.img --cpus 4 --memory 6144 --port 3240 --timeout 900 --log log-ubuntu.txt \
+            --cmdline "console=ttyAMA0 root=/dev/vda rw quiet init_on_alloc=0 kpti=0 systemd.mask=serial-getty@ttyAMA0.service" | tee out-ubuntu.txt || r=$?
+          (echo '```'; cut -c1-260 out-ubuntu.txt; echo '```') >> $GITHUB_STEP_SUMMARY
+          ! grep -q 'USB18 FAIL' out-ubuntu.txt && exit ${r:-0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs, path: "*-*.txt*" }
