@@ -1,0 +1,26 @@
+[package]
+name = "crate-usbip"
+description = "A USB/IP server for apps: real or emulated USB devices for a Linux guest's vhci_hcd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Emulated serial adapters and the test server that plugs them in.
+fake = []
+
+[[bin]]
+name = "usbip-fake"
+required-features = ["fake"]
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

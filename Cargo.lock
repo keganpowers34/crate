@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crate-usbip"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crate-virt"
 version = "0.2.0"
 dependencies = [
