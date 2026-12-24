@@ -1,0 +1,31 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#ifndef CrateUSBDriver_h
+#define CrateUSBDriver_h
+
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+
+class IOUSBHostDevice;
+
+/* Takes a whole USB device, and leaves what to do with it to the app. */
+class CrateUSBDriver : public IOService
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+    virtual kern_return_t Start(IOService* provider) override;
+    virtual kern_return_t Stop(IOService* provider) override;
+    virtual kern_return_t NewUserClient(uint32_t type, IOUserClient** userClient) override;
+
+    IOUSBHostDevice* Device() LOCALONLY;
+    uint8_t Configuration() LOCALONLY;
+    kern_return_t Configure(uint8_t value) LOCALONLY;
+    /* One app at a time. */
+    bool Claim(IOService* client) LOCALONLY;
+    void Release(IOService* client) LOCALONLY;
+};
+
+#endif

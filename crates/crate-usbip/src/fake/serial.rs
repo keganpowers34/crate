@@ -49,6 +49,9 @@ pub struct Serial {
     moved: Instant,
     reported: Instant,
     line_coding: Vec<u8>,
+    /// The last packet was full and there is no more: an empty one says so, or a
+    /// longer read would wait for the rest.
+    empty: bool,
 }
 
 impl Serial {
@@ -62,6 +65,7 @@ impl Serial {
             moved: Instant::now(),
             reported: Instant::now(),
             line_coding: vec![0x80, 0x25, 0, 0, 0, 0, 8],
+            empty: false,
         }
     }
 
@@ -178,10 +182,12 @@ impl Model for Serial {
             packet.extend(self.take(size - 2));
             return Answer::Data(packet);
         }
-        if self.received.is_empty() {
+        if self.received.is_empty() && !self.empty {
             return Answer::Nak;
         }
-        Answer::Data(self.take(size))
+        let packet = self.take(size);
+        self.empty = packet.len() == size && self.received.is_empty();
+        Answer::Data(packet)
     }
 
     fn write(&mut self, _endpoint: u8, data: &[u8], now: Instant) -> Option<usize> {
