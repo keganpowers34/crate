@@ -134,7 +134,7 @@ def report(p, errpath, what, k):
 
 def blobs(text):
     r = {}
-    for m in re.finditer(r"BLOB-BEGIN (\S+)\s(.*?)BLOB-END", text, re.S):
+    for m in re.finditer(r"BLOB-BEGIN (\S+)\s(.*?)(?:BLOB-END|MARK \S+ (?:begin|end))", text, re.S):
         try:
             r[m[1]] = gzip.decompress(base64.b64decode(re.sub(r"[^A-Za-z0-9+/=]", "", m[2]))).decode("utf-8", "replace")
         except Exception as e:
@@ -246,7 +246,8 @@ def session(i, tag, path, env, fl, rnd, extra=""):
     for raw in p.stdout:
         line = raw.decode("utf-8", "replace").rstrip()
         text.append(line)
-        inblob = (inblob or "BLOB-BEGIN" in line) and "BLOB-END" not in line
+        # (a dump cut short by its phase's end has no BLOB-END: the next MARK ends it)
+        inblob = (inblob or "BLOB-BEGIN" in line) and "BLOB-END" not in line and not re.search(r"MARK \S+ (begin|end)", line)
         if inblob:
             continue
         if m := re.search(r"MARK (\S+) (begin|end)", line):
