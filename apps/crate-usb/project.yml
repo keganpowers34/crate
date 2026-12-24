@@ -70,6 +70,7 @@ targets:
       base:
         SDKROOT: driverkit
         SUPPORTED_PLATFORMS: driverkit
+        ARCHS: arm64
         # iPadOS 18
         DRIVERKIT_DEPLOYMENT_TARGET: "24.0"
         PRODUCT_BUNDLE_IDENTIFIER: $(CRATE_USB_ID).driver
